@@ -31,6 +31,7 @@ from elsewhere); this page is the navigation layer.
 - [gemini-web-routes.md](./gemini-web-routes.md) — Gemini Web (`gemini.google.com`) via-Chrome JS bridge, trusted CDP composer & media generation, and `/gemini` Web UI
 - [antigravity-sessions.md](./antigravity-sessions.md) — local Antigravity Desktop/CLI session reader, `/antigravity-sessions` REST API, and `antigravity_list_sessions` / `antigravity_get_session` MCP tools
 - [gemini-autonomy-workflow.md](./gemini-autonomy-workflow.md) — starter prompt, Windows/Linux host-execution cheat-sheet, and end-to-end engineering workflow for Gemini chat (`gemini` MCP profile)
+- [workspace-tools.md](./workspace-tools.md) — non-Claude cross-platform workspace tools (`shell_exec`, `fs_write`, `fs_edit`, `fs_grep`, `git_query`, `git_mutate`, `http_probe`, `web_check`) and `/workspace/*` REST API
 - [github-routes.md](./github-routes.md) — GitHub integration routes
 - [colab-routes.md](./colab-routes.md) — Google Colab CLI (`google-colab-cli`) REST & MCP API (`colab_query`, `colab_mutate`), `/colab` Web UI, and `lm-assist colab` CLI
 - [terminal-api.md](./terminal-api.md) — web terminal + tmux driving API

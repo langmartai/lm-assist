@@ -202,3 +202,37 @@ export interface AntigravitySessionDetail {
   subagents?: AntigravitySubagentSummary[];
   warnings: string[];
 }
+
+export interface AntigravitySearchOptions {
+  query: string;
+  scope?: AntigravityScope | string;
+  project?: string;
+  app?: AntigravityAppFilter | string;
+  includeSubagents?: boolean;
+  limit?: number;
+  dataDirs?: Partial<Record<AntigravityAppId, string>>;
+  disableSqlite?: boolean;
+  nowMs?: number;
+}
+
+export interface AntigravitySearchHit {
+  sessionId: string;
+  title: string;
+  app: AntigravityAppId;
+  project: string | null;
+  repo: string | null;
+  lastModifiedAt: string | null;
+  stepCount: number;
+  source: 'fts' | 'jsonl';
+  field: 'user' | 'assistant' | 'title' | 'transcript';
+  snippet: string;
+}
+
+export interface AntigravitySearchResult {
+  query: string;
+  hits: AntigravitySearchHit[];
+  total: number;
+  searchSource: 'fts' | 'jsonl-fallback' | 'none';
+  sqliteDriver: AntigravitySqliteDriver;
+  warnings: string[];
+}

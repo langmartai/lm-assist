@@ -244,6 +244,16 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   // antigravity local session reader (separate from Claude Code sessions)
   antigravity_list_sessions: 'read',
   antigravity_get_session: 'read',
+  antigravity_search_sessions: 'read',
+  // non-Claude cross-platform workspace tools
+  shell_exec: 'admin',
+  fs_write: 'write',
+  fs_edit: 'write',
+  fs_grep: 'read',
+  git_query: 'read',
+  git_mutate: 'write',
+  http_probe: 'read',
+  web_check: 'read',
   // ccr — Claude Code remote support
   cc_sessions: 'read',
   ccr_preflight: 'read',

@@ -10,6 +10,7 @@
 import { ok, err, workerGetRaw, type McpToolResult } from './_passthrough';
 import type {
   AntigravityListResult,
+  AntigravitySearchResult,
   AntigravitySessionDetail,
   AntigravitySessionSummary,
 } from '../../antigravity/types';
@@ -236,9 +237,30 @@ export const antigravityGetSessionToolDef = {
   },
 };
 
+export const antigravitySearchSessionsToolDef = {
+  name: 'antigravity_search_sessions',
+  description:
+    'Full-text search across local Antigravity session bodies (FTS5 BM25 with JSONL fallback). ' +
+    'Finds prior decisions/errors/code inside past conversations. Read-only.',
+  annotations: { readOnlyHint: true },
+  inputSchema: {
+    type: 'object' as const,
+    properties: {
+      query: { type: 'string', description: 'Search terms (AND-matched).' },
+      scope: { type: 'string', enum: ['24h', '3d', '7d', '30d', 'all'], description: 'Recency (default all).' },
+      project: { type: 'string', description: 'Filter by workspace, project, or owner/repo.' },
+      app: { type: 'string', enum: ['desktop', 'cli', 'all'], description: 'Store filter (default all).' },
+      include_subagents: { type: 'boolean', description: 'Include nested subagents (default false).' },
+      limit: { type: 'number', description: 'Max hits 1-50 (default 15).' },
+    },
+    required: ['query'],
+  },
+};
+
 export const ANTIGRAVITY_SESSION_TOOL_DEFS = [
   antigravityListSessionsToolDef,
   antigravityGetSessionToolDef,
+  antigravitySearchSessionsToolDef,
 ] as const;
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
@@ -281,10 +303,38 @@ async function handleAntigravityGetSession(args: Record<string, unknown>): Promi
   return ok(formatDetail(raw.data as AntigravitySessionDetail));
 }
 
+async function handleAntigravitySearchSessions(args: Record<string, unknown>): Promise<McpToolResult> {
+  const query = String(args.query || '').trim();
+  if (!query) return err('query is required.');
+  const qs = new URLSearchParams({ query });
+  if (args.scope) qs.set('scope', String(args.scope));
+  if (args.project) qs.set('project', String(args.project));
+  if (args.app) qs.set('app', String(args.app));
+  if (args.include_subagents === true) qs.set('includeSubagents', 'true');
+  if (args.limit !== undefined) qs.set('limit', String(args.limit));
+  const raw = await workerGetRaw(`/antigravity-sessions/search?${qs}`, 25_000);
+  if (!raw.success || !raw.data) return err(formatRawErr(raw));
+  const data = raw.data as AntigravitySearchResult;
+  if (data.hits.length === 0) {
+    return ok(`No Antigravity session matches for "${data.query}" (source=${data.searchSource}, sqlite=${data.sqliteDriver}).`);
+  }
+  const lines = [`Antigravity search "${data.query}" (${data.hits.length} hit${data.hits.length === 1 ? '' : 's'}, source=${data.searchSource}, sqlite=${data.sqliteDriver}):`, ''];
+  for (const h of data.hits) {
+    const loc = h.repo || h.project || '';
+    lines.push(`- ${h.sessionId} · ${fmtRelative(h.lastModifiedAt)} · ${h.field}${loc ? ` · ${loc}` : ''}`);
+    lines.push(`  title: ${h.title || '(untitled)'}`);
+    lines.push(`  snippet: ${h.snippet}`);
+    lines.push(`  → antigravity_get_session(id="${h.sessionId}", section="conversation")`);
+  }
+  if (data.warnings.length) lines.push('', `Warnings: ${data.warnings.join(' | ')}`);
+  return ok(lines.join('\n'));
+}
+
 export const ANTIGRAVITY_SESSION_HANDLERS: Record<
   string,
   (args: Record<string, unknown>) => Promise<McpToolResult>
 > = {
   antigravity_list_sessions: handleAntigravityListSessions,
   antigravity_get_session: handleAntigravityGetSession,
+  antigravity_search_sessions: handleAntigravitySearchSessions,
 };

@@ -32,6 +32,9 @@ import {
   type AntigravityListOptions,
   type AntigravityListResult,
   type AntigravityScope,
+  type AntigravitySearchHit,
+  type AntigravitySearchOptions,
+  type AntigravitySearchResult,
   type AntigravitySection,
   type AntigravitySessionDetail,
   type AntigravitySessionSummary,
@@ -1180,4 +1183,221 @@ export async function getAntigravitySession(
   }
 
   return out;
+}
+
+// ─── Full-text search across Antigravity sessions ────────────────────────────
+
+const SQL_FTS_SEARCH = `
+  SELECT
+    conversation_id,
+    chunk_index,
+    title,
+    user_body,
+    agent_body,
+    bm25(conversations_fts) AS rank
+  FROM conversations_fts
+  WHERE conversations_fts MATCH ?
+  ORDER BY rank ASC
+  LIMIT ?
+`;
+
+interface RawFtsSearchRow {
+  conversation_id: string;
+  chunk_index: number;
+  title?: string;
+  user_body?: string;
+  agent_body?: string;
+  rank?: number;
+}
+
+/** Build a safe FTS5 MATCH query by double-quoting every whitespace-separated term. */
+export function buildSafeFtsQuery(raw: string): string {
+  const terms = String(raw || '')
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, '""'))
+    .filter(Boolean)
+    .slice(0, 12);
+  if (terms.length === 0) return '';
+  return terms.map((t) => `"${t}"`).join(' ');
+}
+
+function makeSnippet(text: string, terms: string[], maxLen = 220): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  let hitIdx = -1;
+  for (const t of terms) {
+    const i = lower.indexOf(t.toLowerCase());
+    if (i >= 0 && (hitIdx < 0 || i < hitIdx)) hitIdx = i;
+  }
+  if (hitIdx < 0) return clean.length > maxLen ? clean.slice(0, maxLen - 1) + '…' : clean;
+  const start = Math.max(0, hitIdx - 60);
+  const end = Math.min(clean.length, start + maxLen);
+  return (start > 0 ? '…' : '') + clean.slice(start, end) + (end < clean.length ? '…' : '');
+}
+
+/**
+ * Search across local Antigravity sessions using `conversations_fts` (BM25),
+ * falling back to streaming `transcript.jsonl` scan when SQLite/FTS is
+ * unavailable. Deduplicates to the best hit per session.
+ */
+export async function searchAntigravitySessions(
+  opts: AntigravitySearchOptions,
+): Promise<AntigravitySearchResult> {
+  const query = String(opts.query || '').trim();
+  if (!query) {
+    throw new AntigravityError('BAD_ARGS', '`query` is required.');
+  }
+  const scope = normalizeScope(opts.scope ?? 'all');
+  const appFilter = normalizeAppFilter(opts.app ?? 'all');
+  const includeSubagents = opts.includeSubagents === true;
+  const limit = clampInt(opts.limit, 15, 1, 50);
+  const projectFilter = typeof opts.project === 'string' ? opts.project.trim().toLowerCase() : '';
+  const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const cutoff = scope === 'all' ? 0 : nowMs - SCOPE_MS[scope];
+  const terms = query.split(/\s+/).filter(Boolean).slice(0, 12);
+
+  const inv = collectInventory({ dataDirs: opts.dataDirs, disableSqlite: opts.disableSqlite });
+  const warnings = [...inv.warnings];
+  const sessionById = new Map<string, AntigravitySessionSummary>();
+  for (const s of inv.sessions) sessionById.set(s.id.toLowerCase(), s);
+
+  const passesFilter = (s: AntigravitySessionSummary): boolean => {
+    if (appFilter === 'desktop' && s.app !== 'antigravity') return false;
+    if (appFilter === 'cli' && s.app !== 'antigravity-cli') return false;
+    if (!includeSubagents && (s.parentConversationId || s.nestingDepth > 0)) return false;
+    if (scope !== 'all' && (s.lastModifiedMs === null || s.lastModifiedMs < cutoff)) return false;
+    if (projectFilter) {
+      const hay = [s.project || '', s.repo || '', ...s.workspaces].join(' ').toLowerCase();
+      if (!hay.includes(projectFilter)) return false;
+    }
+    return true;
+  };
+
+  // 1. Try conversations_fts when SQLite is available.
+  const ftsQuery = buildSafeFtsQuery(query);
+  if (!opts.disableSqlite && inv.sqliteDriver !== 'none' && ftsQuery) {
+    const seen = new Set<string>();
+    const hits: AntigravitySearchHit[] = [];
+    let ftsWorked = false;
+    for (const app of ['antigravity', 'antigravity-cli'] as AntigravityAppId[]) {
+      const dir = inv.appDirs[app];
+      if (!dir) continue;
+      const opened = openReadonlySqlite(path.join(dir, 'conversation_summaries.db'));
+      if (!opened.db) continue;
+      try {
+        const rows = opened.db.all<RawFtsSearchRow>(SQL_FTS_SEARCH, ftsQuery, limit * 8);
+        ftsWorked = true;
+        for (const r of rows) {
+          if (hits.length >= limit) break;
+          const key = String(r.conversation_id || '').toLowerCase();
+          if (!key || seen.has(key)) continue;
+          const s = sessionById.get(key);
+          if (!s || !passesFilter(s)) continue;
+          seen.add(key);
+
+          const u = r.user_body || '';
+          const a = r.agent_body || '';
+          const t = r.title || s.title || '';
+          const lowerTerms = terms.map((x) => x.toLowerCase());
+          let field: AntigravitySearchHit['field'] = 'assistant';
+          let srcText = a || u || t;
+          if (u && lowerTerms.some((lt) => u.toLowerCase().includes(lt))) {
+            field = 'user';
+            srcText = u;
+          } else if (a && lowerTerms.some((lt) => a.toLowerCase().includes(lt))) {
+            field = 'assistant';
+            srcText = a;
+          } else if (t && lowerTerms.some((lt) => t.toLowerCase().includes(lt))) {
+            field = 'title';
+            srcText = t;
+          }
+
+          hits.push({
+            sessionId: s.id,
+            title: s.title,
+            app: s.app,
+            project: s.project,
+            repo: s.repo,
+            lastModifiedAt: s.lastModifiedAt,
+            stepCount: s.stepCount,
+            source: 'fts',
+            field,
+            snippet: makeSnippet(srcText, terms),
+          });
+        }
+      } catch (e) {
+        warnings.push(`${app}: FTS search unavailable (${e instanceof Error ? e.message : String(e)}).`);
+      } finally {
+        opened.db.close();
+      }
+    }
+    if (ftsWorked) {
+      return {
+        query,
+        hits,
+        total: hits.length,
+        searchSource: 'fts',
+        sqliteDriver: inv.sqliteDriver,
+        warnings,
+      };
+    }
+  }
+
+  // 2. Filesystem JSONL transcript fallback (newest first, bounded).
+  const lowerTerms = terms.map((x) => x.toLowerCase());
+  const candidates = inv.sessions
+    .filter(passesFilter)
+    .sort((a, b) => (b.lastModifiedMs ?? 0) - (a.lastModifiedMs ?? 0))
+    .slice(0, 100);
+  const hits: AntigravitySearchHit[] = [];
+
+  for (const s of candidates) {
+    if (hits.length >= limit) break;
+    const tPaths = transcriptPaths(s.storage.appDir, s.id);
+    const chosen = fs.existsSync(tPaths.compact) ? tPaths.compact : fs.existsSync(tPaths.full) ? tPaths.full : null;
+    if (!chosen || !isInsideDir(s.storage.appDir, chosen)) continue;
+    const stream = fs.createReadStream(chosen, { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const rawLine of rl) {
+        if (!rawLine.trim()) continue;
+        let obj: RawTranscriptLine;
+        try { obj = JSON.parse(rawLine) as RawTranscriptLine; } catch { continue; }
+        const txt = obj.type === 'USER_INPUT' ? extractUserPrompt(obj.content) : (obj.content || '');
+        if (!txt) continue;
+        const lower = txt.toLowerCase();
+        if (lowerTerms.every((lt) => lower.includes(lt))) {
+          hits.push({
+            sessionId: s.id,
+            title: s.title,
+            app: s.app,
+            project: s.project,
+            repo: s.repo,
+            lastModifiedAt: s.lastModifiedAt,
+            stepCount: s.stepCount,
+            source: 'jsonl',
+            field: obj.type === 'USER_INPUT' ? 'user' : obj.type === 'PLANNER_RESPONSE' ? 'assistant' : 'transcript',
+            snippet: makeSnippet(txt, terms),
+          });
+          break;
+        }
+      }
+    } catch {
+      // skip unreadable transcript
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
+  }
+
+  return {
+    query,
+    hits,
+    total: hits.length,
+    searchSource: hits.length > 0 ? 'jsonl-fallback' : 'none',
+    sqliteDriver: inv.sqliteDriver,
+    warnings,
+  };
 }

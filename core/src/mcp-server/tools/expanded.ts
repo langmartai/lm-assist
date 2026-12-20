@@ -84,6 +84,7 @@ import { ELEVATED_TOOL_DEFS, ELEVATED_HANDLERS } from './elevated';
 import { VM_TOOL_DEFS, VM_HANDLERS } from './vm';
 import { CONTAINER_TOOL_DEFS, CONTAINER_HANDLERS } from './container';
 import { ANTIGRAVITY_SESSION_TOOL_DEFS, ANTIGRAVITY_SESSION_HANDLERS } from './antigravity-sessions';
+import { WORKSPACE_TOOL_DEFS, WORKSPACE_HANDLERS } from './workspace';
 import { coworkCreateTaskDef, handleCoworkCreateTask } from './cowork';
 
 // ─── Tool definitions ────────────────────────────────────────────
@@ -1253,6 +1254,8 @@ export const EXPANDED_TOOL_DEFS = [
   ...CONTAINER_TOOL_DEFS,
   // antigravity local desktop/CLI session reader (read-only, separate from Claude Code sessions)
   ...ANTIGRAVITY_SESSION_TOOL_DEFS,
+  // non-Claude cross-platform workspace tools (shell_exec, fs_write/edit/grep, git_query/mutate, http_probe, web_check)
+  ...WORKSPACE_TOOL_DEFS,
   // ccr — Claude Code remote support
   ccSessionsToolDef,
   ccrPreflightToolDef,
@@ -2575,6 +2578,8 @@ export const EXPANDED_HANDLERS: Record<
   ...CONTAINER_HANDLERS,
   // antigravity local sessions — wrap /antigravity-sessions* loopback routes
   ...ANTIGRAVITY_SESSION_HANDLERS,
+  // non-Claude cross-platform workspace tools — wrap /workspace/* loopback routes
+  ...WORKSPACE_HANDLERS,
   // ccr — Claude Code remote support
   cc_sessions: (a) => handleCcSessions(a),
   ccr_preflight: handleCcrPreflight,

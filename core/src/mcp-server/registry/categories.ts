@@ -18,7 +18,7 @@
 export const CATEGORY_ORDER: string[] = [
   'core', 'session', 'mission', 'backlog', 'worker', 'agent', 'terminal', 'memory', 'data',
   'transfer', 'fleet', 'cluster', 'machine-access', 'ccr', 'claudeai', 'auth',
-  'github', 'colab', 'whatsapp', 'linkedin', 'gmail', 'desktop', 'backup', 'elevated', 'vm', 'container', 'antigravity', 'ui',
+  'github', 'colab', 'whatsapp', 'linkedin', 'gmail', 'desktop', 'backup', 'elevated', 'vm', 'container', 'antigravity', 'workspace', 'ui',
 ];
 
 /** Source dir prefix for the module paths recorded above. */
@@ -187,7 +187,12 @@ mod('container.ts', 'container', [
 ]);
 // --- antigravity local sessions (separate from Claude Code sessions) ---
 mod('antigravity-sessions.ts', 'antigravity', [
-  'antigravity_list_sessions', 'antigravity_get_session',
+  'antigravity_list_sessions', 'antigravity_get_session', 'antigravity_search_sessions',
+]);
+// --- cross-platform workspace engineering tools (non-Claude) ---
+mod('workspace.ts', 'workspace', [
+  'shell_exec', 'fs_write', 'fs_edit', 'fs_grep',
+  'git_query', 'git_mutate', 'http_probe', 'web_check',
 ]);
 // --- pluggable UI pages ---
 mod('ui-pages.ts', 'ui', [

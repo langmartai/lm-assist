@@ -9,4 +9,6 @@ export {
   extractUserPrompt,
   listAntigravitySessions,
   getAntigravitySession,
+  buildSafeFtsQuery,
+  searchAntigravitySessions,
 } from './sessions';

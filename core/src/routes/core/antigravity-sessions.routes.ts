@@ -10,6 +10,7 @@ import {
   AntigravityError,
   getAntigravitySession,
   listAntigravitySessions,
+  searchAntigravitySessions,
 } from '../../antigravity';
 
 function fail(e: unknown): { success: false; error: { code: string; message: string } } {
@@ -47,6 +48,25 @@ export function createAntigravitySessionsRoutes(_ctx: RouteContext): RouteHandle
             includeSubagents: truthy(req.query.includeSubagents),
             limit: optInt(req.query.limit),
             offset: optInt(req.query.offset),
+          });
+          return { success: true, data };
+        } catch (e) {
+          return fail(e);
+        }
+      },
+    },
+    {
+      method: 'GET',
+      pattern: /^\/antigravity-sessions\/search$/,
+      handler: async (req: ParsedRequest) => {
+        try {
+          const data = await searchAntigravitySessions({
+            query: req.query.query || req.query.q || '',
+            scope: req.query.scope,
+            project: req.query.project,
+            app: req.query.app,
+            includeSubagents: truthy(req.query.includeSubagents),
+            limit: optInt(req.query.limit),
           });
           return { success: true, data };
         } catch (e) {

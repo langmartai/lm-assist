@@ -7,7 +7,7 @@ import { PROFILE_DEFINITIONS, resolveProfileTools } from '../mcp-server/registry
 
 test('antigravity session MCP tools are wired as read-only under antigravity category and gemini profile only', () => {
   const names = LM_ASSIST_TOOL_DEFS.map((d) => d.name);
-  const tools = ['antigravity_list_sessions', 'antigravity_get_session'];
+  const tools = ['antigravity_list_sessions', 'antigravity_get_session', 'antigravity_search_sessions'];
 
   for (const t of tools) {
     assert.ok(names.includes(t), `${t} must be advertised in LM_ASSIST_TOOL_DEFS`);

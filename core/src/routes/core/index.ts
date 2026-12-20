@@ -85,6 +85,7 @@ import { createElevatedRoutes } from './elevated.routes';
 import { createVmRoutes } from './vm.routes';
 import { createContainerRoutes } from './container.routes';
 import { createAntigravitySessionsRoutes } from './antigravity-sessions.routes';
+import { createWorkspaceRoutes } from './workspace.routes';
 import { createCoworkRoutes } from './cowork.routes';
 import { createMachineAccessRoutes } from './machine-access.routes';
 import { createVoiceRoutes } from './voice.routes';
@@ -174,6 +175,7 @@ export function createCoreRoutes(ctx: RouteContext): RouteHandler[] {
     ...createVmRoutes(ctx),
     ...createContainerRoutes(ctx),
     ...createAntigravitySessionsRoutes(ctx),
+    ...createWorkspaceRoutes(ctx),
     ...createCoworkRoutes(ctx),
     ...createMachineAccessRoutes(ctx),
     ...createVoiceRoutes(ctx),

@@ -28,13 +28,15 @@ Never reads credential or account files (`oauth_creds.json`, `google_accounts.js
 ## REST API
 
 - `GET /antigravity-sessions` — query params: `scope` (`24h|3d|7d|30d|all`, default `30d`), `project`, `query`, `app` (`desktop|cli|all`, default `desktop`), `includeSubagents` (`true|1`), `limit` (1–100, default 20), `offset` (default 0).
+- `GET /antigravity-sessions/search` — query params: `query` (required), `scope` (default `all`), `project`, `app` (default `all`), `includeSubagents`, `limit` (1–50, default 15). Searches `conversations_fts` (BM25) with safe quoted terms, falling back to JSONL transcript scan.
 - `GET /antigravity-sessions/:id` — query params: `section` (`summary|conversation|steps|artifacts|subagents|all`, default `summary`), `offset` (default 0), `limit` (1–200, default 20), `full` (`true|1`), `maxChars` (200–20000, default 4000), `includeThinking` (`true|1`), `includeToolCalls` (`true|1`).
 
 Returns `{ success: true, data }` or `{ success: false, error: { code, message } }` (`BAD_ID`, `NOT_FOUND`, `READ_FAILED`).
 
 ## MCP Tools
 
-Both tools are `read`-scoped and carry the fleet `node` selector:
+All three tools are `read`-scoped and carry the fleet `node` selector:
 
 - `antigravity_list_sessions` — list local Antigravity sessions (`scope`, `project`, `query`, `app`, `include_subagents`, `limit`, `offset`).
+- `antigravity_search_sessions` — full-text BM25 search across Antigravity session bodies (`query`, `scope`, `project`, `app`, `include_subagents`, `limit`).
 - `antigravity_get_session` — inspect a session by UUID (`id`, `section`, `offset`, `limit`, `full`, `max_chars`, `include_thinking`, `include_tool_calls`).
