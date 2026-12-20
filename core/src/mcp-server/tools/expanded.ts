@@ -83,6 +83,7 @@ import { BACKUP_TOOL_DEFS, BACKUP_HANDLERS } from './backup';
 import { ELEVATED_TOOL_DEFS, ELEVATED_HANDLERS } from './elevated';
 import { VM_TOOL_DEFS, VM_HANDLERS } from './vm';
 import { CONTAINER_TOOL_DEFS, CONTAINER_HANDLERS } from './container';
+import { ANTIGRAVITY_SESSION_TOOL_DEFS, ANTIGRAVITY_SESSION_HANDLERS } from './antigravity-sessions';
 import { coworkCreateTaskDef, handleCoworkCreateTask } from './cowork';
 
 // ─── Tool definitions ────────────────────────────────────────────
@@ -1250,6 +1251,8 @@ export const EXPANDED_TOOL_DEFS = [
   ...VM_TOOL_DEFS,
   // container management (Docker: status+logs read; run/power write; delete admin)
   ...CONTAINER_TOOL_DEFS,
+  // antigravity local desktop/CLI session reader (read-only, separate from Claude Code sessions)
+  ...ANTIGRAVITY_SESSION_TOOL_DEFS,
   // ccr — Claude Code remote support
   ccSessionsToolDef,
   ccrPreflightToolDef,
@@ -2570,6 +2573,8 @@ export const EXPANDED_HANDLERS: Record<
   ...VM_HANDLERS,
   // container management — each wraps a /container/* loopback route
   ...CONTAINER_HANDLERS,
+  // antigravity local sessions — wrap /antigravity-sessions* loopback routes
+  ...ANTIGRAVITY_SESSION_HANDLERS,
   // ccr — Claude Code remote support
   cc_sessions: (a) => handleCcSessions(a),
   ccr_preflight: handleCcrPreflight,

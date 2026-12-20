@@ -241,6 +241,9 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   container_power: 'write',
   container_logs: 'read',
   container_delete: 'admin',
+  // antigravity local session reader (separate from Claude Code sessions)
+  antigravity_list_sessions: 'read',
+  antigravity_get_session: 'read',
   // ccr — Claude Code remote support
   cc_sessions: 'read',
   ccr_preflight: 'read',

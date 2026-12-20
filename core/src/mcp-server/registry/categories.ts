@@ -18,7 +18,7 @@
 export const CATEGORY_ORDER: string[] = [
   'core', 'session', 'mission', 'backlog', 'worker', 'agent', 'terminal', 'memory', 'data',
   'transfer', 'fleet', 'cluster', 'machine-access', 'ccr', 'claudeai', 'auth',
-  'github', 'colab', 'whatsapp', 'linkedin', 'gmail', 'desktop', 'backup', 'elevated', 'vm', 'container', 'ui',
+  'github', 'colab', 'whatsapp', 'linkedin', 'gmail', 'desktop', 'backup', 'elevated', 'vm', 'container', 'antigravity', 'ui',
 ];
 
 /** Source dir prefix for the module paths recorded above. */
@@ -184,6 +184,10 @@ mod('vm.ts', 'vm', ['vm_status', 'vm_create', 'vm_power', 'vm_snapshot', 'vm_del
 // --- container management (Docker) ---
 mod('container.ts', 'container', [
   'container_status', 'container_run', 'container_power', 'container_logs', 'container_delete',
+]);
+// --- antigravity local sessions (separate from Claude Code sessions) ---
+mod('antigravity-sessions.ts', 'antigravity', [
+  'antigravity_list_sessions', 'antigravity_get_session',
 ]);
 // --- pluggable UI pages ---
 mod('ui-pages.ts', 'ui', [
