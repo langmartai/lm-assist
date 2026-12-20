@@ -17,7 +17,7 @@ test('gemini profile excludes Claude surfaces, unrelated connectors, and ext plu
   const keep = resolveProfileTools(PROFILE_DEFINITIONS.gemini, AVAILABLE);
 
   const excludedCategories = [
-    'ccr', 'claudeai', 'auth', 'mission', 'worker',
+    'memory', 'ccr', 'claudeai', 'auth', 'mission', 'worker',
     'whatsapp', 'linkedin', 'gmail', 'backup', 'ui',
   ];
   for (const cat of excludedCategories) {

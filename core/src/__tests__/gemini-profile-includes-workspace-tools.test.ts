@@ -19,7 +19,7 @@ test('gemini profile includes expected workspace, node, file/dir, GitHub, Colab,
   }
 
   const expectedCategories = [
-    'core', 'memory', 'backlog', 'transfer', 'fleet', 'cluster',
+    'core', 'backlog', 'transfer', 'fleet', 'cluster',
     'data', 'terminal', 'machine-access', 'github', 'colab', 'desktop', 'elevated', 'vm', 'container',
   ];
   for (const cat of expectedCategories) {
@@ -33,5 +33,5 @@ test('gemini profile includes expected workspace, node, file/dir, GitHub, Colab,
   for (const tool of ['list_projects', 'browser_task', 'list_executions', 'get_execution', 'agent_abort']) {
     assert.ok(keep.has(tool), `gemini must include "${tool}"`);
   }
-  assert.equal(keep.size, 128, `expected 128 tools in gemini profile, got ${keep.size}`);
+  assert.equal(keep.size, 113, `expected 113 tools in gemini profile, got ${keep.size}`);
 });

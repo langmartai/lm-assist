@@ -84,12 +84,12 @@ export const PROFILE_DEFINITIONS: Record<string, ProfileDefinition> = {
   },
   gemini: {
     description:
-      'Non-Claude workspace for Gemini & Antigravity: core, projects, memory, backlog, ' +
+      'Non-Claude workspace for Gemini & Antigravity: core, projects, backlog, ' +
       'files/transfer, fleet, clusters, data, terminals, machine-access, GitHub, Colab, ' +
       'desktop, elevated, VM (Hyper-V/KVM), Docker containers, browser_task (+ execution poll/abort). ' +
-      'Excludes ccr, claudeai, auth, missions, workers, backup, connectors.',
+      'Excludes memory (Claude memory/rules), ccr, claudeai, auth, missions, workers, backup, connectors.',
     selectors: [
-      'core', 'list_projects', 'memory', 'backlog', 'transfer',
+      'core', 'list_projects', 'backlog', 'transfer',
       'fleet', 'cluster', 'data', 'terminal', 'machine-access',
       'github', 'colab', 'desktop', 'elevated', 'vm', 'container',
       'browser_task', 'list_executions', 'get_execution', 'agent_abort',
