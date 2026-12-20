@@ -121,8 +121,10 @@ dozen. A narrower profile therefore saves context and improves tool choice.
 `bootstrap`, `guide`, `mcp_profile` and `session_status` are listed under every profile, so a
 session on a narrow connector can always find out what it is missing. Under `gemini`, `initialize`
 instructions, `bootstrap`, its identity header, and `guide` serve dedicated Gemini/Antigravity
-playbooks (`core/src/mcp-server/tools/gemini-guide.ts`) without Claude Code, `claude.ai`, memory,
-auth, worker `set_role`, or mission content. To see the current tool
+playbooks (`core/src/mcp-server/tools/gemini-guide.ts`, including `autopilot` and `host-execution`
+for autonomous end-to-end Windows/Linux/GitHub/Antigravity engineering — starter prompt in
+[`docs/gemini-autonomy-workflow.md`](./gemini-autonomy-workflow.md)) without Claude Code,
+`claude.ai`, memory, auth, worker `set_role`, or mission content. To see the current tool
 count of each profile on a node, open the MCP Tools page (*Profile*) or call
 `GET /mcp-tools/profile`.
 

@@ -30,6 +30,7 @@ from elsewhere); this page is the navigation layer.
 - [claude-ai-routes.md](./claude-ai-routes.md) — claude.ai web-session proxy surface (28 endpoints, cookie + via-Chrome paths)
 - [gemini-web-routes.md](./gemini-web-routes.md) — Gemini Web (`gemini.google.com`) via-Chrome JS bridge, trusted CDP composer & media generation, and `/gemini` Web UI
 - [antigravity-sessions.md](./antigravity-sessions.md) — local Antigravity Desktop/CLI session reader, `/antigravity-sessions` REST API, and `antigravity_list_sessions` / `antigravity_get_session` MCP tools
+- [gemini-autonomy-workflow.md](./gemini-autonomy-workflow.md) — starter prompt, Windows/Linux host-execution cheat-sheet, and end-to-end engineering workflow for Gemini chat (`gemini` MCP profile)
 - [github-routes.md](./github-routes.md) — GitHub integration routes
 - [colab-routes.md](./colab-routes.md) — Google Colab CLI (`google-colab-cli`) REST & MCP API (`colab_query`, `colab_mutate`), `/colab` Web UI, and `lm-assist colab` CLI
 - [terminal-api.md](./terminal-api.md) — web terminal + tmux driving API
