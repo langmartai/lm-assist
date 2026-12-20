@@ -17,7 +17,7 @@ test('gemini profile excludes Claude surfaces, unrelated connectors, and ext plu
   const keep = resolveProfileTools(PROFILE_DEFINITIONS.gemini, AVAILABLE);
 
   const excludedCategories = [
-    'memory', 'ccr', 'claudeai', 'auth', 'mission', 'worker',
+    'memory', 'ccr', 'claudeai', 'auth', 'mission', 'worker', 'agent',
     'whatsapp', 'linkedin', 'gmail', 'backup', 'ui',
   ];
   for (const cat of excludedCategories) {
@@ -31,10 +31,16 @@ test('gemini profile excludes Claude surfaces, unrelated connectors, and ext plu
     assert.ok(!keep.has(tool), `gemini must exclude session tool "${tool}"`);
   }
 
-  const allowedAgentTools = new Set(['browser_task', 'list_executions', 'get_execution', 'agent_abort']);
-  for (const tool of toolsInCategory('agent')) {
-    if (allowedAgentTools.has(tool)) continue;
-    assert.ok(!keep.has(tool), `gemini must exclude agent tool "${tool}"`);
+  const excludedClaudeLinkedTools = [
+    'search', 'detail', 'feedback',
+    'windows_terminal_list', 'windows_terminal_capture', 'windows_terminal_state',
+    'windows_terminal_create', 'windows_terminal_send', 'windows_terminal_restart',
+    'windows_terminal_auto_handle', 'windows_terminal_close',
+    'terminal_prompt', 'terminal_slash', 'terminal_interrupt',
+    'browser_task', 'list_executions', 'get_execution', 'agent_abort',
+  ];
+  for (const tool of excludedClaudeLinkedTools) {
+    assert.ok(!keep.has(tool), `gemini must exclude Claude-linked tool "${tool}"`);
   }
 
   assert.ok(!keep.has('ext__langmart__models_list'), 'gemini must exclude ext__langmart plugin tools');

@@ -8,7 +8,7 @@ import { toolsInCategory } from '../mcp-server/registry/categories';
 
 const AVAILABLE = LM_ASSIST_TOOL_DEFS.map((d) => d.name);
 
-test('gemini profile includes expected workspace, node, file/dir, GitHub, Colab, desktop, elevated, and browser tools', () => {
+test('gemini profile includes expected non-Claude workspace, node, file/dir, GitHub, Colab, desktop, elevated, VM, container, and generic terminal tools', () => {
   const def = PROFILE_DEFINITIONS.gemini;
   assert.ok(def, 'gemini profile must exist');
   assert.deepEqual(unmatchedSelectors(def, AVAILABLE), [], 'all gemini selectors must resolve');
@@ -19,8 +19,8 @@ test('gemini profile includes expected workspace, node, file/dir, GitHub, Colab,
   }
 
   const expectedCategories = [
-    'core', 'backlog', 'transfer', 'fleet', 'cluster',
-    'data', 'terminal', 'machine-access', 'github', 'colab', 'desktop', 'elevated', 'vm', 'container',
+    'backlog', 'transfer', 'fleet', 'cluster',
+    'data', 'machine-access', 'github', 'colab', 'desktop', 'elevated', 'vm', 'container',
   ];
   for (const cat of expectedCategories) {
     const tools = toolsInCategory(cat);
@@ -30,8 +30,11 @@ test('gemini profile includes expected workspace, node, file/dir, GitHub, Colab,
     }
   }
 
-  for (const tool of ['list_projects', 'browser_task', 'list_executions', 'get_execution', 'agent_abort']) {
+  for (const tool of [
+    'list_projects',
+    'terminal_list', 'terminal_capture', 'terminal_send', 'terminal_open_tab', 'windows_terminal_launch',
+  ]) {
     assert.ok(keep.has(tool), `gemini must include "${tool}"`);
   }
-  assert.equal(keep.size, 113, `expected 113 tools in gemini profile, got ${keep.size}`);
+  assert.equal(keep.size, 95, `expected 95 tools in gemini profile, got ${keep.size}`);
 });

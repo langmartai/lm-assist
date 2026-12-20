@@ -208,13 +208,18 @@ export const listRecentSessionsToolDef = {
 export const listProjectsToolDef = {
   name: 'list_projects',
   description:
-    'List the projects (codebases / repos / directories) the user has CODE SESSIONS in. ' +
-    'Sorted by most-recent activity. Trigger words: "what projects", "what repos am I ' +
-    'working on", "list my projects", "last project I touched". Each entry shows the ' +
-    'project path, total code-session count, last-activity time. Follow up with ' +
-    '`list_recent_sessions(project="...")` or `search(..., project="...")`.\n\n' +
-    'Aggregates only LOCAL code sessions. claude.ai web conversations have their own ' +
-    'project concept; use `list_claudeai_conversations` for those.',
+    'List local projects (codebases / git & GitHub repos / directories) on this node, ' +
+    'combining directories with indexed local code sessions AND local git/GitHub checkouts ' +
+    'discovered under configured CWD roots (LM_ASSIST_CWD_ROOTS, <dataDir>/cwd-roots), ' +
+    '<dataDir>/github-workdirs, common workspace folders under the home directory, and ' +
+    'C:\\home on Windows. Sorted by most-recent activity. Trigger words: "what projects", ' +
+    '"what repos am I working on", "list my projects", "last project I touched". Each entry ' +
+    'shows the path, origin `owner/repo` (when git remote is configured), session count and/or ' +
+    'git repo marker, and last-activity time. Follow up with `fs_list(path="...")`, ' +
+    '`list_recent_sessions(project="...")`, or `github_query(action="repo/list")` for uncloned ' +
+    'remote GitHub repos.\n\n' +
+    'Respects `excludedPaths` in project-settings.json. claude.ai web conversations have their ' +
+    'own project concept; use `list_claudeai_conversations` for those.',
   annotations: { readOnlyHint: true },
   inputSchema: {
     type: 'object' as const,
@@ -223,6 +228,11 @@ export const listProjectsToolDef = {
         type: 'string',
         enum: ['24h', '3d', '7d', '30d', 'all'],
         description: 'Only count projects with activity within this window (default 30d).',
+      },
+      source: {
+        type: 'string',
+        enum: ['all', 'sessions', 'repos'],
+        description: 'Which sources to include: "all" (default, sessions + local git/GitHub repos), "sessions" (indexed code sessions only), or "repos" (local git/GitHub repos only).',
       },
       limit: { type: 'number', description: 'Max projects to return (default 20, max 100).' },
     },
