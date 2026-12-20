@@ -61,7 +61,7 @@ export interface MissionChange {
   changes: Record<string, FieldDiff>;
 }
 
-export type ActorKind = 'local-session' | 'ccr' | 'claudeai-conversation' | 'controller' | 'user';
+export type ActorKind = 'local-session' | 'ccr' | 'claudeai-conversation' | 'antigravity-session' | 'gemini-conversation' | 'controller' | 'user';
 export type ActorChannel = 'mcp' | 'controller' | 'user' | 'api';
 export interface MissionActor {
   kind: ActorKind;

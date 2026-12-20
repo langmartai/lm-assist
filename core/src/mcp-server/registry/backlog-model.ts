@@ -30,9 +30,9 @@ export type BacklogPriority = (typeof BACKLOG_PRIORITIES)[number];
 export const BACKLOG_EDGE_KINDS = ['depends-on', 'blocks', 'relates-to', 'parent-of', 'duplicate-of', 'spawned-mission'] as const;
 export type BacklogEdgeKind = (typeof BACKLOG_EDGE_KINDS)[number];
 
-/** `conversation|code|remote` are what MCP callers resolve/declare (the mission schema);
+/** `conversation|code|remote|antigravity|gemini` are what MCP callers resolve/declare;
  *  `web|api` cover management-UI / plain-API notes so entries never misattribute. */
-export const SESSION_KINDS = ['conversation', 'code', 'remote', 'web', 'api'] as const;
+export const SESSION_KINDS = ['conversation', 'code', 'remote', 'web', 'api', 'antigravity', 'gemini'] as const;
 export type BacklogSessionKind = (typeof SESSION_KINDS)[number];
 
 export interface BacklogEdge { to: string; kind: BacklogEdgeKind }

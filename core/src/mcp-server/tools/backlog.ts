@@ -38,7 +38,13 @@ export function coerceTags(v: unknown): string[] | undefined {
 const flag = (v: unknown): boolean => v === true || v === 'true';
 
 function hinted(a: Record<string, unknown>): Record<string, unknown> {
-  return withActorHint(a, currentMcpContext()?.toolUseId);
+  const ctx = currentMcpContext();
+  const base = withActorHint(a, ctx?.toolUseId);
+  if (ctx?.profile?.name) {
+    const actor = (base._actor ?? { channel: 'mcp', toolUseId: null }) as Record<string, unknown>;
+    base._actor = { ...actor, profile: ctx.profile.name };
+  }
+  return base;
 }
 
 // ── collection projections (MCP layer only — the /backlog web page keeps the full routes) ──
@@ -131,7 +137,7 @@ export const BACKLOG_TOOL_DEFS = [
   { name: 'backlog_link', description: 'Add a typed edge between backlog items: {from, to, kind: depends-on|blocks|relates-to|parent-of|duplicate-of|spawned-mission}. depends-on means FROM depends on TO. Duplicate edges no-op; the target must exist.', inputSchema: obj({ from: S, to: S, kind: { ...S, enum: EDGE_KINDS } }, ['from', 'to', 'kind']) },
   { name: 'backlog_unlink', description: 'Remove edge(s) from→to: {from, to, kind?} — omit kind to remove every edge to that target.', inputSchema: obj({ from: S, to: S, kind: { ...S, enum: EDGE_KINDS } }, ['from', 'to']) },
   { name: 'backlog_review', description: 'Attach a review to a backlog item: {id, verdict: approve|reject|concerns, note?, by?}. `by` defaults to the calling session/conversation id.', inputSchema: obj({ id: S, verdict: { ...S, enum: ['approve', 'reject', 'concerns'] }, note: S, by: S }, ['id', 'verdict']) },
-  { name: 'backlog_discuss', description: 'Attach a discussion note to a backlog item: {id, note}. The CALLER session is auto-attached (Claude Code sessions are pinned by tool-call id; claude.ai conversations by recency). Remote/CCR sessions should self-declare with {sessionId, sessionKind:"remote"}.', inputSchema: obj({ id: S, note: S, sessionId: S, sessionKind: { ...S, enum: ['conversation', 'code', 'remote'] } }, ['id', 'note']) },
+  { name: 'backlog_discuss', description: 'Attach a discussion note to a backlog item: {id, note}. Caller session is auto-attached (Claude Code by tool-call id, claude.ai by recency; gemini profile attributes to Gemini without cross-attributing to Claude). Pass {sessionId, sessionKind} to self-declare (remote|antigravity|gemini).', inputSchema: obj({ id: S, note: S, sessionId: S, sessionKind: { ...S, enum: ['conversation', 'code', 'remote', 'antigravity', 'gemini'] } }, ['id', 'note']) },
   { name: 'backlog_remove', description: 'Soft-remove a backlog item (kept in history, excluded from list/graph): {id}. {id, restore:true} brings it back. Rev-tracked like every write.', inputSchema: obj({ id: S, restore: B }, ['id']) },
   { name: 'backlog_graph', description: 'The drawable backlog graph: {nodes (id/title/type/status/priority/tags), edges:[{from,to,kind}]}. Nodes are paged recent-first and edges are those within the page (edgesTotal reports the rest). {includeRemoved?, limit?, offset?}.', annotations: { readOnlyHint: true }, inputSchema: obj({ includeRemoved: B, limit: { ...N, description: 'Node page size (default 50).' }, offset: N }) },
 ] as const;

@@ -54,22 +54,38 @@ export function actorFromCandidates(c: CallerCandidates, node: string, now: numb
 }
 
 /** Resolve the writing actor from the `_actor` transport hint (the mission.routes
- *  pattern): MCP callers resolve to their precise session/conversation; a web
- *  conversation (no tool-call id) resolves by RECENCY (the mcp-session-resolver
- *  heuristic); everything else is a coarse api actor. Consumes (deletes) the hint. */
-async function actorFor(b: Record<string, unknown>): Promise<MissionActor> {
-  const hint = b._actor as { channel?: string; toolUseId?: string | null } | undefined;
+ *  pattern): `gemini` profile callers never fall back to Claude recency candidates
+ *  (preventing cross-attribution to an unrelated claude.ai / Claude Code session) and
+ *  attribute to `gemini-conversation` (or `antigravity-session` when self-declared via
+ *  `session.kind="antigravity"`). Other MCP callers resolve via tool-call id or Claude
+ *  recency; everything else is a coarse api actor. Consumes (deletes) the hint. */
+export async function actorFor(b: Record<string, unknown>): Promise<MissionActor> {
+  const hint = b._actor as { channel?: string; toolUseId?: string | null; profile?: string | null } | undefined;
   delete (b as Record<string, unknown>)._actor;
+  const now = Date.now();
+  const node = thisNode();
   if (hint && hint.channel === 'mcp') {
-    const resolved = await resolveMcpActor(hint.toolUseId, thisNode(), Date.now());
+    if (hint.profile === 'gemini') {
+      const explicit = b.session as { id?: unknown; kind?: unknown; label?: unknown } | undefined;
+      const expId = typeof explicit?.id === 'string' ? explicit.id.trim() : '';
+      const expLabel = typeof explicit?.label === 'string' ? explicit.label.slice(0, 200) : undefined;
+      if (explicit?.kind === 'antigravity' && expId) {
+        return { kind: 'antigravity-session', id: expId, node, channel: 'mcp', ...(expLabel ? { label: expLabel } : {}), toolUseId: null, at: now };
+      }
+      if (explicit?.kind === 'gemini' && expId) {
+        return { kind: 'gemini-conversation', id: expId, node, channel: 'mcp', ...(expLabel ? { label: expLabel } : {}), toolUseId: null, at: now };
+      }
+      return { kind: 'gemini-conversation', id: 'gemini', node, channel: 'mcp', label: 'Gemini', toolUseId: null, at: now };
+    }
+    const resolved = await resolveMcpActor(hint.toolUseId, node, now);
     if (resolved.kind !== 'user') return resolved;
     try {
-      const fallback = actorFromCandidates(await resolveCallerCandidates(), thisNode(), Date.now());
+      const fallback = actorFromCandidates(await resolveCallerCandidates(), node, now);
       if (fallback) return fallback;
     } catch { /* recency resolution is best-effort */ }
     return resolved;
   }
-  return coarseActor('api', thisNode(), Date.now());
+  return coarseActor('api', node, now);
 }
 
 /** The caller session a discussion note attaches to: explicit `session` from the body
@@ -95,6 +111,12 @@ function sessionFrom(
   }
   if (actor.kind === 'claudeai-conversation' && actor.id) {
     return { ok: true, session: { id: actor.id, kind: 'conversation', ...(actor.label ? { label: actor.label } : {}) } };
+  }
+  if (actor.kind === 'antigravity-session' && actor.id) {
+    return { ok: true, session: { id: actor.id, kind: 'antigravity', ...(actor.label ? { label: actor.label } : {}) } };
+  }
+  if (actor.kind === 'gemini-conversation' && actor.id) {
+    return { ok: true, session: { id: actor.id, kind: 'gemini', ...(actor.label ? { label: actor.label } : {}) } };
   }
   return { ok: true, session: { id: actor.channel === 'api' ? 'api' : (actor.id ?? 'unknown'), kind: 'api' } };
 }
