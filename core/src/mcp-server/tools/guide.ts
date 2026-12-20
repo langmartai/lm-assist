@@ -21,7 +21,13 @@ import { TOPIC_TOOLS } from '../tool-topics';
 import { CATEGORY_ORDER, categoryMeta, toolsInCategory } from '../registry/categories';
 import { getProfile, resolveProfileTools, resolveEffectiveProfile, type EffectiveProfile } from '../registry/profiles';
 import { currentEffectiveProfile } from '../principal-context';
-import { buildGeminiBootstrapPage, buildGeminiGuideResponse, isGeminiProfile } from './gemini-guide';
+import {
+  buildGeminiBootstrapPage,
+  buildGeminiGuideResponse,
+  formatRecentAntigravityBlock,
+  isGeminiProfile,
+  type RecentAntigravityItem,
+} from './gemini-guide';
 
 // Ordered so the multi-node model + combination workflows surface first in the index.
 const GUIDES: Record<string, string> = {
@@ -1457,12 +1463,53 @@ async function clusterBlock(): Promise<string> {
   } catch { return ''; }
 }
 
+async function recentAntigravityBlock(limit = 5): Promise<string> {
+  try {
+    const { listAntigravitySessions, getAntigravitySession } =
+      require('../../antigravity') as typeof import('../../antigravity');
+    let list = listAntigravitySessions({ scope: '30d', app: 'desktop', includeSubagents: false, limit });
+    if (list.sessions.length === 0) {
+      list = listAntigravitySessions({ scope: 'all', app: 'desktop', includeSubagents: false, limit });
+    }
+    const items: RecentAntigravityItem[] = await Promise.all(
+      list.sessions.map(async (s) => {
+        let lastPrompt: string | null = null;
+        try {
+          const detail = await getAntigravitySession(s.id, { section: 'summary' });
+          const prompts = detail.recentPrompts || [];
+          if (prompts.length > 0) lastPrompt = prompts[prompts.length - 1].text;
+        } catch {
+          // Keep metadata row even if transcript summary fails.
+        }
+        return {
+          id: s.id,
+          title: s.title,
+          project: s.project,
+          repo: s.repo,
+          status: s.status,
+          stepCount: s.stepCount,
+          lastModifiedAt: s.lastModifiedAt,
+          lastPrompt,
+        };
+      }),
+    );
+    return formatRecentAntigravityBlock(items);
+  } catch {
+    return formatRecentAntigravityBlock([]);
+  }
+}
+
 async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolResult> {
   const ep = profileForThisCall();
   const view = viewFor(ep);
   if (isGeminiProfile(ep)) {
-    const cluster = await clusterBlock();
-    return ok(buildGeminiBootstrapPage(args.page, { identity: fleetIdentity(ep ?? undefined), cluster, view }));
+    const [cluster, recentAntigravity] = await Promise.all([clusterBlock(), recentAntigravityBlock(5)]);
+    return ok(buildGeminiBootstrapPage(args.page, {
+      identity: fleetIdentity(ep ?? undefined),
+      recentAntigravity,
+      cluster,
+      view,
+    }));
   }
   const [lookup, auth, cluster] = await Promise.all([contentLookup(), authBlock(), clusterBlock()]);
   const entries = bootstrapEntries(lookup, view, ep);

@@ -13,7 +13,7 @@ Task: <describe feature, bug fix, or follow-up project goal>
 Target repo / host (optional): <owner/repo or hostname, or "discover it">
 
 Operating rules:
-1. Call `bootstrap()` first (no arguments) so you have the exact tool contracts.
+1. Call `bootstrap()` first (no arguments) — it loads the exact tool contracts and auto-lists the 5 most recent local Antigravity sessions so you can offer continuation options if no task was given yet.
 2. Orient completely before coding:
    - `list_nodes()` to get authoritative hostIds and platforms (`win32` vs `linux`).
    - `list_projects({ source: "all", scope: "all" })` to locate the repo path and `owner/repo`.

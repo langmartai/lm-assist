@@ -5,6 +5,8 @@ import * as os from 'os';
 import * as path from 'path';
 
 process.env.LM_ASSIST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-bprof-'));
+process.env.LM_ASSIST_ANTIGRAVITY_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-bprof-ag-'));
+delete process.env.LM_ASSIST_ANTIGRAVITY_CLI_DIR;
 
 import {
   GUIDE_HANDLERS, bootstrapProfileView,

@@ -124,7 +124,9 @@ instructions, `bootstrap`, its identity header, and `guide` serve dedicated Gemi
 playbooks (`core/src/mcp-server/tools/gemini-guide.ts`, including `autopilot` and `host-execution`
 for autonomous end-to-end Windows/Linux/GitHub/Antigravity engineering — starter prompt in
 [`docs/gemini-autonomy-workflow.md`](./gemini-autonomy-workflow.md)) without Claude Code,
-`claude.ai`, memory, auth, worker `set_role`, or mission content. To see the current tool
+`claude.ai`, memory, auth, worker `set_role`, or mission content; `bootstrap` also auto-retrieves
+the 5 most recent local Antigravity sessions (with each session's latest prompt and resume call)
+so Gemini can proactively offer continuation options. To see the current tool
 count of each profile on a node, open the MCP Tools page (*Profile*) or call
 `GET /mcp-tools/profile`.
 

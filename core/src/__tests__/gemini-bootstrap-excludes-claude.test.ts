@@ -5,6 +5,8 @@ import * as os from 'os';
 import * as path from 'path';
 
 process.env.LM_ASSIST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-boot-'));
+process.env.LM_ASSIST_ANTIGRAVITY_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-boot-ag-'));
+delete process.env.LM_ASSIST_ANTIGRAVITY_CLI_DIR;
 
 import { GUIDE_HANDLERS } from '../mcp-server/tools/guide';
 import { runWithMcpContext } from '../mcp-server/principal-context';
