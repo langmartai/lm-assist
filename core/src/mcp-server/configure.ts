@@ -569,6 +569,7 @@ import { hubHostOf, envLabelOf, shouldNameProfile, profilePhrase, type Connector
 import {
   applyProfileToToolDefs, liveEffectiveProfile, profileNeedsExtTools, type EffectiveProfile,
 } from './registry/profiles';
+import { GEMINI_INSTRUCTIONS_BODY, isGeminiProfile } from './tools/gemini-guide';
 import { currentEffectiveProfile, currentMcpContext, runWithMcpContext } from './principal-context';
 
 /**
@@ -618,7 +619,8 @@ function profileBanner(env: ConnectorEnv, hub: string | null, p: EffectiveProfil
 export function formatLmAssistInstructions(hub: string | null, hostname: string, profile?: EffectiveProfile): string {
   const env = envLabelOf(hub, hostname);
   const banner = shouldNameProfile(profile) ? profileBanner(env, hub, profile) : legacyBanner(env, hub);
-  return `${banner}\n\n${LM_ASSIST_INSTRUCTIONS_BODY}`;
+  const body = isGeminiProfile(profile) ? GEMINI_INSTRUCTIONS_BODY : LM_ASSIST_INSTRUCTIONS_BODY;
+  return `${banner}\n\n${body}`;
 }
 
 /**

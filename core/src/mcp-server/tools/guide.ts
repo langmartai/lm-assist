@@ -21,6 +21,7 @@ import { TOPIC_TOOLS } from '../tool-topics';
 import { CATEGORY_ORDER, categoryMeta, toolsInCategory } from '../registry/categories';
 import { getProfile, resolveProfileTools, resolveEffectiveProfile, type EffectiveProfile } from '../registry/profiles';
 import { currentEffectiveProfile } from '../principal-context';
+import { buildGeminiBootstrapPage, buildGeminiGuideResponse, isGeminiProfile } from './gemini-guide';
 
 // Ordered so the multi-node model + combination workflows surface first in the index.
 const GUIDES: Record<string, string> = {
@@ -1459,6 +1460,10 @@ async function clusterBlock(): Promise<string> {
 async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolResult> {
   const ep = profileForThisCall();
   const view = viewFor(ep);
+  if (isGeminiProfile(ep)) {
+    const cluster = await clusterBlock();
+    return ok(buildGeminiBootstrapPage(args.page, { identity: fleetIdentity(ep ?? undefined), cluster, view }));
+  }
   const [lookup, auth, cluster] = await Promise.all([contentLookup(), authBlock(), clusterBlock()]);
   const entries = bootstrapEntries(lookup, view, ep);
   const contentBudget = maxResultBytes() - BOOTSTRAP_WRAP_RESERVE;
@@ -1472,9 +1477,12 @@ async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolRe
 
 async function handleGuide(args: Record<string, unknown>): Promise<McpToolResult> {
   const raw = String((args.topic ?? args.use_case ?? args.tool ?? '') as string).trim().toLowerCase();
-  const lookup = await contentLookup();
   const ep = profileForThisCall();
   const view = viewFor(ep);
+  if (isGeminiProfile(ep)) {
+    return ok(buildGeminiGuideResponse(raw, { ep, view }));
+  }
+  const lookup = await contentLookup();
   if (!raw || raw === 'index' || raw === 'help' || raw === 'list' || raw === 'topics') return ok(buildIndex(lookup, view));
   const key = (GUIDES[raw] ? raw : undefined) ?? ALIASES[raw];
   // Registry override ?? code default, resolved per call (live, no restart). Under a

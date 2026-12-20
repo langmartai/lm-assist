@@ -119,7 +119,10 @@ dozen. A narrower profile therefore saves context and improves tool choice.
 | `admin` | everything, including every connector and plugin. The default |
 
 `bootstrap`, `guide`, `mcp_profile` and `session_status` are listed under every profile, so a
-session on a narrow connector can always find out what it is missing. To see the current tool
+session on a narrow connector can always find out what it is missing. Under `gemini`, `initialize`
+instructions, `bootstrap`, its identity header, and `guide` serve dedicated Gemini/Antigravity
+playbooks (`core/src/mcp-server/tools/gemini-guide.ts`) without Claude Code, `claude.ai`, memory,
+auth, worker `set_role`, or mission content. To see the current tool
 count of each profile on a node, open the MCP Tools page (*Profile*) or call
 `GET /mcp-tools/profile`.
 

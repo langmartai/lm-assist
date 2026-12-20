@@ -581,6 +581,9 @@ export function isBootstrappedFor(id: string, profile?: EffectiveProfile): boole
 
 /** The full identity block prefixed onto a bootstrap result. Pure; exported for tests. */
 export function identityHeader(c: CallerCandidates, profile?: EffectiveProfile): string {
+  if (profile?.name === 'gemini') {
+    return '[lm-assist — gemini profile]\nThis session is now recorded as BOOTSTRAPPED for profile `gemini` (Gemini / Antigravity workspace — Claude surfaces excluded).\n\n';
+  }
   const callerId = (c.precise ? c.claudeCode?.id : undefined) ?? c.claudeAi?.id ?? c.claudeCode?.id;
   const roleSection = renderRoleSection(callerId ? getRecord(callerId) : null, Date.now());
   const body = describeCandidates(c);
