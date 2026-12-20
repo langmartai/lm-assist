@@ -1207,7 +1207,7 @@ if (command === 'mcp') {
         process.exit(1);
       }
       const profileFlag = cfgMod.readFlagValue(args.slice(2), '--profile');
-      const profile = (profileFlag.value || 'basic').trim();
+      const profile = (profileFlag.value || 'gemini').trim();
       const modeFlag = cfgMod.readFlagValue(args.slice(2), '--mode');
       const mode = (modeFlag.value || 'both').trim(); // 'stdio' | 'hub' | 'both'
 
@@ -1351,7 +1351,7 @@ if (command === 'mcp') {
         process.exit(1);
       }
       let mode = 'both';
-      let profile = 'basic';
+      let profile = 'gemini';
       for (let i = 2; i < args.length; i++) {
         if (args[i] === '--mode' && args[i + 1]) {
           mode = args[i + 1];

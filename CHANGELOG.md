@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Added `gemini` MCP tool-loading profile (115 tools).** Added `PROFILE_DEFINITIONS.gemini` in `core/src/mcp-server/registry/profiles.ts` targeting Gemini and Antigravity: includes `core`, `list_projects`, `memory`, `backlog`, `transfer` (`fs_*`, `transfer_*`, port-forwards), `fleet`, `cluster`, `data`, `terminal`, `machine-access`, `github`, `colab`, `desktop`, `elevated`, and `browser_task` (note: `browser_task` currently runs `claude --chrome`). Excludes `ccr`, `claudeai`, `auth`, `mission`, `worker`, `agent` (except `browser_task`), `session` (except `list_projects`), `whatsapp`, `linkedin`, `gmail`, `backup`, `vm`, `container`, `ui`, and `ext__*` plugins. Updated `mcp_profile` tool schema description, `docs/mcp-connector.md`, `docs/mcp-surfaces.md`, `README.md`, and `profile-connectors-routes.test.ts` (`WIRE_FIXTURE`).
+
+### Changed
+- **Default Antigravity & Gemini IDE/CLI MCP activation profile is now `gemini`.** Updated `activateAntigravityMcp`, `activateGeminiCliMcp`, and `ensureAutoActivatedIdeMcp` in `core/src/routes/core/claude-code.routes.ts`, CLI commands `lm-assist mcp antigravity` and `lm-assist mcp gemini` in `bin/lm-assist.js`, and web dashboard defaults in `web/src/app/(dashboard)/antigravity/page.tsx` and `web/src/app/(dashboard)/gemini/page.tsx` to default to `gemini` instead of `basic`.
+
 ## [0.2.6] - 2026-11-23
 
 ### Upgrade notes

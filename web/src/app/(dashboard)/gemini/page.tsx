@@ -96,7 +96,7 @@ export default function GeminiPage() {
   const [overview, setOverview] = useState<GeminiOverviewData | null>(null);
   const [mcpStatus, setMcpStatus] = useState<IdeMcpStatus | null>(null);
   const [mcpMode, setMcpMode] = useState<'both' | 'stdio' | 'hub'>('both');
-  const [mcpProfile, setMcpProfile] = useState('');
+  const [mcpProfile, setMcpProfile] = useState('gemini');
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);

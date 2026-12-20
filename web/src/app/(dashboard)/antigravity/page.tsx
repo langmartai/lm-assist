@@ -36,7 +36,7 @@ export default function AntigravityPage() {
 
   const [status, setStatus] = useState<AntigravityMcpStatus | null>(null);
   const [mode, setMode] = useState<'both' | 'stdio' | 'hub'>('both');
-  const [profile, setProfile] = useState('basic');
+  const [profile, setProfile] = useState('gemini');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

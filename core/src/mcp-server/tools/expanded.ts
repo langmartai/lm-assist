@@ -1179,7 +1179,7 @@ export const mcpProfileToolDef = {
     properties: {
       set: {
         type: 'string',
-        description: 'basic | platform | extended | admin ("langmart" = platform). Sets the node default. Omit to read.',
+        description: 'basic | platform | gemini | extended | admin ("langmart" = platform). Sets the node default. Omit to read.',
       },
     },
     required: [] as string[],

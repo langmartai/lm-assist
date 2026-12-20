@@ -82,6 +82,17 @@ export const PROFILE_DEFINITIONS: Record<string, ProfileDefinition> = {
       'For working on the platform itself rather than on this fleet.',
     selectors: ['core', 'session', 'memory', 'backlog', 'list_nodes', 'ext__langmart'],
   },
+  gemini: {
+    description:
+      'Non-Claude workspace for Gemini & Antigravity: core, projects, memory, backlog, ' +
+      'files/transfer, fleet, clusters, data, terminals, machine-access, GitHub, Colab, ' +
+      'desktop, elevated, browser_task. Excludes ccr, claudeai, auth, missions, workers, connectors.',
+    selectors: [
+      'core', 'list_projects', 'memory', 'backlog', 'transfer',
+      'fleet', 'cluster', 'data', 'terminal', 'machine-access',
+      'github', 'colab', 'desktop', 'elevated', 'browser_task',
+    ],
+  },
   extended: {
     description:
       'basic + the working surface: missions, agents, terminals, CCR, data, fleet, ' +

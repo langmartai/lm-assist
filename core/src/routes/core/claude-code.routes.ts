@@ -648,7 +648,11 @@ export function activateAntigravityMcp(body: any = {}): { success: boolean; data
       data = { mcpServers: {} };
     }
 
-    const finalMode = applyLmAssistMcpServers(data, body, mcpServerPath);
+    const normalizedBody = {
+      ...body,
+      profile: typeof body?.profile === 'string' && body.profile.trim() ? body.profile.trim() : 'gemini',
+    };
+    const finalMode = applyLmAssistMcpServers(data, normalizedBody, mcpServerPath);
     const dir = path.dirname(configPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify(data, null, 2), 'utf-8');
@@ -697,7 +701,11 @@ export function activateGeminiCliMcp(body: any = {}): { success: boolean; data?:
       data = { mcpServers: {} };
     }
 
-    const finalMode = applyLmAssistMcpServers(data, body, mcpServerPath);
+    const normalizedBody = {
+      ...body,
+      profile: typeof body?.profile === 'string' && body.profile.trim() ? body.profile.trim() : 'gemini',
+    };
+    const finalMode = applyLmAssistMcpServers(data, normalizedBody, mcpServerPath);
     const dir = path.dirname(configPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify(data, null, 2), 'utf-8');
@@ -762,7 +770,7 @@ export function ensureAutoActivatedIdeMcp() {
       detected: Boolean(findAgyBinaryPath() || fs.existsSync(agyConfig)),
       installed: hasLmAssistEntry(agyConfig),
       activate: () => {
-        activateAntigravityMcp({ mode: 'both', profile: 'basic' });
+        activateAntigravityMcp({ mode: 'both', profile: 'gemini' });
       },
     },
     {
@@ -770,7 +778,7 @@ export function ensureAutoActivatedIdeMcp() {
       detected: Boolean(findGeminiCliPath() || findGeminiAppPath()),
       installed: hasLmAssistEntry(gemCliConfig) || hasLmAssistEntry(gemDesktopConfig),
       activate: () => {
-        activateGeminiCliMcp({ mode: 'both', profile: 'basic' });
+        activateGeminiCliMcp({ mode: 'both', profile: 'gemini' });
       },
     },
   ]);

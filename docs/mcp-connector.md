@@ -114,6 +114,7 @@ dozen. A narrower profile therefore saves context and improves tool choice.
 |---|---|
 | `basic` | search, sessions, memory, backlog and `list_nodes`. The smallest surface that can still find things (about 40 tools) |
 | `platform` | `basic` + the LangMart platform plugin (`ext__langmart__*`, and `ext__langmart-design__*` from a node or peer still carrying the plugin's old name). This profile was called `langmart`; it was renamed so that a connector would not be called "lm-assist langmart langmart". `langmart` is still accepted |
+| `gemini` | non-Claude workspace for Gemini & Antigravity (115 tools): `core`, `list_projects`, `memory`, `backlog`, `transfer` (`fs_*`, `transfer_*`, port-forwards), `fleet`, `cluster`, `data`, `terminal`, `machine-access`, `github`, `colab`, `desktop`, `elevated`, and `browser_task` (note: `browser_task` currently runs `claude --chrome`). Excludes `ccr`, `claudeai`, `auth`, `mission`, `worker`, `agent` (except `browser_task`), `session` (except `list_projects`), `whatsapp`, `linkedin`, `gmail`, `backup`, `vm`, `container`, `ui`, and `ext__*` plugins |
 | `extended` | `basic` + missions, agents, workers, terminals, CCR, data, fleet, clusters, machine access, transfer, auth and GitHub. It leaves out claude.ai management, the service connectors, desktop, VM, container, backup, elevated, UI panes and plugins |
 | `admin` | everything, including every connector and plugin. The default |
 

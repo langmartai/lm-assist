@@ -39,7 +39,7 @@ So the remote MCP is live as soon as **(a) Core is started** (prod via `lm-assis
 > `docs/superpowers/specs/2026-09-23-mcp-profile-connectors-design.md`.
 
 A profile (`core/src/mcp-server/registry/profiles.ts`) names the subset of tools that
-`tools/list` advertises: `basic`, `platform`, `extended` or `admin`. `platform` used to be
+`tools/list` advertises: `basic`, `platform`, `gemini`, `extended` or `admin`. `platform` used to be
 called `langmart`, and `PROFILE_ALIASES` keeps that name working, both in a pin and in an
 existing node-default file. Two things can choose the profile for a request:
 

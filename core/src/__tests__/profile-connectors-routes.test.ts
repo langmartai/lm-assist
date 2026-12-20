@@ -114,6 +114,7 @@ const WIRE_FIXTURE = {
       duplicates: 0,
     },
     { profile: 'platform', url: 'https://mcp.langmart.ai/mcp/platform', suggestedName: 'lm-assist langmart platform', connector: null, duplicates: 0 },
+    { profile: 'gemini', url: 'https://mcp.langmart.ai/mcp/gemini', suggestedName: 'lm-assist langmart gemini', connector: null, duplicates: 0 },
     { profile: 'extended', url: 'https://mcp.langmart.ai/mcp/extended', suggestedName: 'lm-assist langmart extended', connector: null, duplicates: 0 },
     { profile: 'admin', url: 'https://mcp.langmart.ai/mcp/admin', suggestedName: 'lm-assist langmart admin', connector: null, duplicates: 0 },
   ],
