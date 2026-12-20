@@ -18,7 +18,7 @@ test('gemini profile excludes Claude surfaces, unrelated connectors, and ext plu
 
   const excludedCategories = [
     'ccr', 'claudeai', 'auth', 'mission', 'worker',
-    'whatsapp', 'linkedin', 'gmail', 'backup', 'vm', 'container', 'ui',
+    'whatsapp', 'linkedin', 'gmail', 'backup', 'ui',
   ];
   for (const cat of excludedCategories) {
     for (const tool of toolsInCategory(cat)) {
@@ -31,8 +31,9 @@ test('gemini profile excludes Claude surfaces, unrelated connectors, and ext plu
     assert.ok(!keep.has(tool), `gemini must exclude session tool "${tool}"`);
   }
 
+  const allowedAgentTools = new Set(['browser_task', 'list_executions', 'get_execution', 'agent_abort']);
   for (const tool of toolsInCategory('agent')) {
-    if (tool === 'browser_task') continue;
+    if (allowedAgentTools.has(tool)) continue;
     assert.ok(!keep.has(tool), `gemini must exclude agent tool "${tool}"`);
   }
 
