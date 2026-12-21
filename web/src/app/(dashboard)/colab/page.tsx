@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { detectAppMode, workerFetch } from '@/lib/api-client';
+import { ColabWebPanel } from '@/components/colab/ColabWebPanel';
 
 interface ColabDoctorData {
   platform: string;
@@ -86,8 +87,9 @@ export default function ColabPage() {
       ? detectAppMode().baseUrl || `http://${window.location.hostname}:3100`
       : 'http://localhost:3100';
 
+  const [mode, setMode] = useState<'web' | 'cli'>('web');
   const [overview, setOverview] = useState<ColabOverviewData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -120,8 +122,10 @@ export default function ColabPage() {
   }, [apiBase, authMode]);
 
   useEffect(() => {
-    fetchOverview();
-  }, [fetchOverview]);
+    if (mode === 'cli') {
+      fetchOverview();
+    }
+  }, [mode, fetchOverview]);
 
   const copyText = async (text: string, label: string) => {
     try {
@@ -289,26 +293,46 @@ export default function ColabPage() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: 'var(--color-bg-root)' }}>
       {/* Header */}
-      <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border-default)', display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border-default)', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <Cloud size={20} style={{ color: 'var(--color-accent)' }} />
         <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--color-text-primary)' }}>Google Colab</div>
-        {doc?.version && (
+        {mode === 'cli' && doc?.version && (
           <span className="badge" style={{ fontSize: 11 }}>{doc.version}</span>
         )}
+        <div style={{ display: 'flex', gap: 4, marginLeft: 8 }}>
+          <button
+            type="button"
+            className={mode === 'web' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
+            onClick={() => { setError(null); setNotice(null); setMode('web'); }}
+          >
+            Web (Multi-Account)
+          </button>
+          <button
+            type="button"
+            className={mode === 'cli' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
+            onClick={() => { setError(null); setNotice(null); setMode('cli'); }}
+          >
+            CLI (Linux/macOS)
+          </button>
+        </div>
         <div style={{ flex: 1 }} />
-        <select
-          className="input"
-          style={{ width: 'auto', fontSize: 12 }}
-          value={authMode}
-          onChange={(e) => setAuthMode(e.target.value as 'oauth2' | 'adc')}
-          aria-label="Colab auth strategy"
-        >
-          <option value="oauth2">Auth: OAuth2</option>
-          <option value="adc">Auth: ADC (gcloud)</option>
-        </select>
-        <button className="btn btn-ghost btn-sm" onClick={fetchOverview} disabled={loading || busy} title="Refresh">
-          <RefreshCw size={14} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} /> Refresh
-        </button>
+        {mode === 'cli' && (
+          <>
+            <select
+              className="input"
+              style={{ width: 'auto', fontSize: 12 }}
+              value={authMode}
+              onChange={(e) => setAuthMode(e.target.value as 'oauth2' | 'adc')}
+              aria-label="Colab auth strategy"
+            >
+              <option value="oauth2">Auth: OAuth2</option>
+              <option value="adc">Auth: ADC (gcloud)</option>
+            </select>
+            <button className="btn btn-ghost btn-sm" onClick={fetchOverview} disabled={loading || busy} title="Refresh">
+              <RefreshCw size={14} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} /> Refresh
+            </button>
+          </>
+        )}
       </div>
 
       {error && (
@@ -328,6 +352,10 @@ export default function ColabPage() {
       )}
 
       <div style={{ flex: 1, overflow: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {mode === 'web' ? (
+          <ColabWebPanel apiBase={apiBase} onError={setError} onNotice={setNotice} />
+        ) : (
+        <>
         {/* Top grid: Auth + Credits */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
           {/* Auth & Login Card */}
@@ -643,6 +671,8 @@ export default function ColabPage() {
             </form>
           )}
         </div>
+        </>
+        )}
       </div>
     </div>
   );

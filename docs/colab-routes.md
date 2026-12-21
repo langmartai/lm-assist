@@ -96,7 +96,7 @@ Global parameters accepted by `POST /colab/:action` (placed **before** the subco
 
 ## Web UI & CLI
 
-- **Web Dashboard (`/colab`, `:3848/colab`):** Provided by `web/src/app/(dashboard)/colab/page.tsx` and linked from the sidebar (**Colab**). Supports self-service OAuth2/ADC sign-in (`login-start` → clickable Google auth link → paste code → `login-complete`), `logout`, live compute-unit balance & burn rate cards, and runtime lifecycle controls (`new`, `restart-kernel`, `stop`, `stop --all`).
+- **Web Dashboard (`/colab`, `:3848/colab`):** Provided by `web/src/app/(dashboard)/colab/page.tsx` and linked from the sidebar (**Colab**). Defaults to the **Web (Multi-Account)** tab (`web/src/components/colab/ColabWebPanel.tsx`) covering aggregate CCU balance/burn rate, per-account cards & GPU/TPU eligibility, runtime switching/connect (`Connect + SSH`), cached `cloudflared`/`ngrok` SSH tunnel setup & remote shell runner, and quick notebook cell execution on Windows and Linux. Switch to the **CLI (Linux/macOS)** tab for `google-colab-cli` OAuth2/ADC login, `logout`, and runtime lifecycle controls (`new`, `restart-kernel`, `stop`, `stop --all`).
 - **Node CLI (`lm-assist colab`):**
   - `lm-assist colab status [--auth oauth2|adc]` — prints CLI version/binary, signed-in email, compute units balance/burn rate, and active instances.
   - `lm-assist colab login [--auth oauth2|adc]` — runs guided OAuth2 login interactively in the terminal (prints URL, reads pasted code, completes token exchange) or prints the `gcloud` ADC command.
