@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   parseAntigravityInstances,
   parseAntigravityModels,
+  parseAntigravityQuotaSummary,
   parseAntigravityUserProfile,
   summarizeRateLimits,
   parseAntigravityConvHref,
@@ -100,4 +101,72 @@ test('parseAntigravityConvHref parses remote-control and cloud URLs', () => {
     href: '/remote/c/cloud-conv-42',
   });
   assert.equal(parseAntigravityConvHref(''), null);
+});
+
+test('parseAntigravityQuotaSummary extracts 5h and weekly buckets with reset times per model group', () => {
+  const raw = [
+    [
+      [
+        null,
+        [
+          [
+            [
+              [
+                'gemini-weekly',
+                'Weekly Limit Remaining',
+                'weekly',
+                0.36039346,
+                null,
+                ['1798362661'],
+                'You have used some of your weekly limit, it will fully refresh in 5 days, 12 hours.',
+              ],
+              [
+                'gemini-5h',
+                'Five Hour Limit Remaining',
+                '5h',
+                0.9315696,
+                null,
+                ['1797901611'],
+                'You have used some of your 5-hour limit, it will fully refresh in 4 hours, 25 minutes.',
+              ],
+            ],
+            'Gemini Models',
+            'Models within this group: Gemini Neon, Gemini Carbon',
+          ],
+          [
+            [
+              ['3p-weekly', 'Weekly Limit Remaining', 'weekly', 0.1725276, null, ['1798216032'], 'Refreshes in 3 days.'],
+              ['3p-5h', 'Five Hour Limit Remaining', '5h', 1],
+            ],
+            'Claude and GPT models',
+            'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+          ],
+        ],
+        'Within each group, models share a weekly limit and a 5-hour limit.',
+      ],
+    ],
+  ];
+
+  const parsed = parseAntigravityQuotaSummary(raw);
+  assert.equal(parsed.groups.length, 2);
+  assert.equal(parsed.footnote, 'Within each group, models share a weekly limit and a 5-hour limit.');
+
+  assert.equal(parsed.groups[0].name, 'Gemini Models');
+  assert.equal(parsed.groups[0].fiveHour?.remainingPercent, 93);
+  assert.equal(parsed.groups[0].fiveHour?.resetAt, new Date(1797901611 * 1000).toISOString());
+  assert.equal(parsed.groups[0].weekly?.remainingPercent, 36);
+  assert.equal(parsed.groups[0].weekly?.resetAt, new Date(1798362661 * 1000).toISOString());
+
+  assert.equal(parsed.groups[1].name, 'Claude and GPT models');
+  assert.equal(parsed.groups[1].fiveHour?.remainingPercent, 100);
+  assert.equal(parsed.groups[1].fiveHour?.resetAt, null);
+  assert.equal(parsed.groups[1].weekly?.remainingPercent, 17);
+  assert.equal(parsed.groups[1].weekly?.resetAt, new Date(1798216032 * 1000).toISOString());
+
+  const summary = summarizeRateLimits([], parsed.groups);
+  assert.equal(summary.lowestFiveHourPercent, 93);
+  assert.equal(summary.earliestFiveHourResetAt, new Date(1797901611 * 1000).toISOString());
+  assert.equal(summary.lowestWeeklyPercent, 17);
+  assert.equal(summary.earliestWeeklyResetAt, new Date(1798216032 * 1000).toISOString());
+  assert.equal(summary.lowestRemainingPercent, 17);
 });

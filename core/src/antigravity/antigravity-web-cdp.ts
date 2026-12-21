@@ -96,12 +96,40 @@ export interface AntigravityUserProfile {
   upgradeUrl: string | null;
 }
 
+export interface AntigravityQuotaBucket {
+  id: string;
+  label: string;
+  window: '5h' | 'weekly' | string;
+  remainingFraction: number | null;
+  remainingPercent: number | null;
+  resetAt: string | null;
+  resetMessage: string | null;
+  rateLimited: boolean;
+}
+
+export interface AntigravityQuotaGroup {
+  name: string;
+  modelsDescription: string | null;
+  fiveHour: AntigravityQuotaBucket | null;
+  weekly: AntigravityQuotaBucket | null;
+  buckets: AntigravityQuotaBucket[];
+}
+
+export interface AntigravityQuotaSummary {
+  groups: AntigravityQuotaGroup[];
+  footnote: string | null;
+}
+
 export interface AntigravityRateLimitSummary {
   totalModels: number;
   availableModels: number;
   rateLimitedModels: number;
   lowestRemainingPercent: number | null;
   earliestResetAt: string | null;
+  lowestFiveHourPercent: number | null;
+  earliestFiveHourResetAt: string | null;
+  lowestWeeklyPercent: number | null;
+  earliestWeeklyResetAt: string | null;
 }
 
 export interface AntigravityParsedConvRef {
@@ -187,12 +215,82 @@ export function parseAntigravityUserProfile(raw: unknown): AntigravityUserProfil
   };
 }
 
-/** Summarize model quotas into aggregate rate-limit health metrics. */
-export function summarizeRateLimits(models: ReadonlyArray<AntigravityModelQuota>): AntigravityRateLimitSummary {
+/** Parse `JetskiRemoteAgentProxyService/GetUserQuotaSummary` JSON-protobuf array (5h + weekly buckets per model group). */
+export function parseAntigravityQuotaSummary(raw: unknown): AntigravityQuotaSummary {
+  if (!Array.isArray(raw) || !Array.isArray(raw[0])) {
+    return { groups: [], footnote: null };
+  }
+  const groups: AntigravityQuotaGroup[] = [];
+  let footnote: string | null = null;
+
+  for (const section of raw[0]) {
+    if (!Array.isArray(section)) continue;
+    if (!footnote && typeof section[2] === 'string' && section[2].trim()) {
+      footnote = section[2].trim();
+    }
+    const rawGroups = Array.isArray(section[1]) ? section[1] : [];
+    for (const grp of rawGroups) {
+      if (!Array.isArray(grp)) continue;
+      const rawBuckets = Array.isArray(grp[0]) ? grp[0] : [];
+      const name = typeof grp[1] === 'string' && grp[1].trim() ? grp[1].trim() : 'Models';
+      const modelsDescription = typeof grp[2] === 'string' && grp[2].trim() ? grp[2].trim() : null;
+      const buckets: AntigravityQuotaBucket[] = [];
+
+      for (const b of rawBuckets) {
+        if (!Array.isArray(b) || typeof b[0] !== 'string') continue;
+        const id = b[0].trim();
+        if (!id) continue;
+        const label = typeof b[1] === 'string' && b[1].trim() ? b[1].trim() : id;
+        const rawWindow = typeof b[2] === 'string' && b[2].trim() ? b[2].trim().toLowerCase() : '';
+        const window: AntigravityQuotaBucket['window'] =
+          rawWindow === '5h' || id.endsWith('-5h')
+            ? '5h'
+            : rawWindow === 'weekly' || id.endsWith('-weekly')
+              ? 'weekly'
+              : rawWindow || id;
+        const frac =
+          typeof b[3] === 'number' && Number.isFinite(b[3])
+            ? Math.max(0, Math.min(1, b[3]))
+            : null;
+        const resetArr = Array.isArray(b[5]) ? b[5] : null;
+        const resetAt = resetArr ? epochToIso(resetArr[0]) : null;
+        const resetMessage = typeof b[6] === 'string' && b[6].trim() ? b[6].trim() : null;
+        const remainingPercent = frac !== null ? Math.round(frac * 100) : null;
+        buckets.push({
+          id,
+          label,
+          window,
+          remainingFraction: frac,
+          remainingPercent,
+          resetAt,
+          resetMessage,
+          rateLimited: frac !== null ? frac <= 0 : false,
+        });
+      }
+
+      if (buckets.length === 0) continue;
+      const fiveHour = buckets.find((b) => b.window === '5h') ?? null;
+      const weekly = buckets.find((b) => b.window === 'weekly') ?? null;
+      groups.push({ name, modelsDescription, fiveHour, weekly, buckets });
+    }
+  }
+
+  return { groups, footnote };
+}
+
+/** Summarize model quotas and 5h/weekly quota groups into aggregate rate-limit health metrics. */
+export function summarizeRateLimits(
+  models: ReadonlyArray<AntigravityModelQuota>,
+  quotaGroups: ReadonlyArray<AntigravityQuotaGroup> = [],
+): AntigravityRateLimitSummary {
   let availableModels = 0;
   let rateLimitedModels = 0;
   let lowestRemainingPercent: number | null = null;
   let earliestResetMs: number | null = null;
+  let lowestFiveHourPercent: number | null = null;
+  let earliestFiveHourResetMs: number | null = null;
+  let lowestWeeklyPercent: number | null = null;
+  let earliestWeeklyResetMs: number | null = null;
 
   for (const m of models) {
     if (m.rateLimited) rateLimitedModels += 1;
@@ -209,12 +307,48 @@ export function summarizeRateLimits(models: ReadonlyArray<AntigravityModelQuota>
       }
     }
   }
+
+  for (const g of quotaGroups) {
+    for (const b of g.buckets) {
+      if (b.remainingPercent !== null) {
+        if (lowestRemainingPercent === null || b.remainingPercent < lowestRemainingPercent) {
+          lowestRemainingPercent = b.remainingPercent;
+        }
+      }
+      if (b.window === '5h') {
+        if (b.remainingPercent !== null && (lowestFiveHourPercent === null || b.remainingPercent < lowestFiveHourPercent)) {
+          lowestFiveHourPercent = b.remainingPercent;
+        }
+        if (b.resetAt) {
+          const ms = Date.parse(b.resetAt);
+          if (Number.isFinite(ms) && (earliestFiveHourResetMs === null || ms < earliestFiveHourResetMs)) {
+            earliestFiveHourResetMs = ms;
+          }
+        }
+      } else if (b.window === 'weekly') {
+        if (b.remainingPercent !== null && (lowestWeeklyPercent === null || b.remainingPercent < lowestWeeklyPercent)) {
+          lowestWeeklyPercent = b.remainingPercent;
+        }
+        if (b.resetAt) {
+          const ms = Date.parse(b.resetAt);
+          if (Number.isFinite(ms) && (earliestWeeklyResetMs === null || ms < earliestWeeklyResetMs)) {
+            earliestWeeklyResetMs = ms;
+          }
+        }
+      }
+    }
+  }
+
   return {
     totalModels: models.length,
     availableModels,
     rateLimitedModels,
     lowestRemainingPercent,
     earliestResetAt: earliestResetMs !== null ? new Date(earliestResetMs).toISOString() : null,
+    lowestFiveHourPercent,
+    earliestFiveHourResetAt: earliestFiveHourResetMs !== null ? new Date(earliestFiveHourResetMs).toISOString() : null,
+    lowestWeeklyPercent,
+    earliestWeeklyResetAt: earliestWeeklyResetMs !== null ? new Date(earliestWeeklyResetMs).toISOString() : null,
   };
 }
 
@@ -590,6 +724,7 @@ async function fetchAccountSnapshot(
       profile: AntigravityUserProfile;
       machines: AntigravityMachineProfile[];
       models: AntigravityModelQuota[];
+      quotaSummary: AntigravityQuotaSummary;
       rateLimitSummary: AntigravityRateLimitSummary;
       cloudConversationsRaw: unknown;
       dom?: Awaited<ReturnType<typeof readAntigravityDomState>>;
@@ -605,6 +740,7 @@ async function fetchAccountSnapshot(
   const rpcRes = await callAntigravityRpcs(port, tabRes.tab.id, [
     { key: 'instances', url: 'https://antigravity.google.com/$rpc/devtools_jetski_boq_api_proto.ApiService/ListInstances' },
     { key: 'models', url: 'https://aicode.clients6.google.com/$rpc/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/ListAvailableModels' },
+    { key: 'quota', url: 'https://aicode.clients6.google.com/$rpc/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/GetUserQuotaSummary' },
     { key: 'profile', url: 'https://aicode.clients6.google.com/$rpc/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/GetUserProfile' },
     { key: 'cloudConvs', url: 'https://aicode.clients6.google.com/$rpc/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService/ListConversations', body: '[null,50]' },
   ]);
@@ -612,10 +748,13 @@ async function fetchAccountSnapshot(
 
   const machines = rpcRes.results.instances?.ok ? parseAntigravityInstances(rpcRes.results.instances.json) : [];
   const models = rpcRes.results.models?.ok ? parseAntigravityModels(rpcRes.results.models.json) : [];
+  const quotaSummary = rpcRes.results.quota?.ok
+    ? parseAntigravityQuotaSummary(rpcRes.results.quota.json)
+    : { groups: [], footnote: null };
   const profile = rpcRes.results.profile?.ok
     ? parseAntigravityUserProfile(rpcRes.results.profile.json)
     : { email: null, planId: null, planName: null, upgradeText: null, upgradeUrl: null };
-  const rateLimitSummary = summarizeRateLimits(models);
+  const rateLimitSummary = summarizeRateLimits(models, quotaSummary.groups);
 
   let dom: Awaited<ReturnType<typeof readAntigravityDomState>> | undefined;
   if (opts.includeDom) {
@@ -628,6 +767,7 @@ async function fetchAccountSnapshot(
     profile,
     machines,
     models,
+    quotaSummary,
     rateLimitSummary,
     cloudConversationsRaw: rpcRes.results.cloudConvs?.ok ? rpcRes.results.cloudConvs.json : null,
     ...(dom ? { dom } : {}),
@@ -984,6 +1124,7 @@ export async function antigravityWebAction(
           totalMachines: snap.machines.length,
           machines: snap.machines,
           rateLimitSummary: snap.rateLimitSummary,
+          quotaGroups: snap.quotaSummary.groups,
           pageUrl: snap.tab.url,
         };
       }),
@@ -1025,6 +1166,8 @@ export async function antigravityWebAction(
           upgradeText: snap.profile.upgradeText,
           upgradeUrl: snap.profile.upgradeUrl,
           summary: snap.rateLimitSummary,
+          quotaGroups: snap.quotaSummary.groups,
+          quotaFootnote: snap.quotaSummary.footnote,
           models: snap.models,
         },
       };
@@ -1047,6 +1190,7 @@ export async function antigravityWebAction(
             error: snap.message,
             planName: null,
             summary: null,
+            quotaGroups: [],
             models: [],
           };
         }
@@ -1060,6 +1204,8 @@ export async function antigravityWebAction(
           planId: snap.profile.planId,
           planName: snap.profile.planName,
           summary: snap.rateLimitSummary,
+          quotaGroups: snap.quotaSummary.groups,
+          quotaFootnote: snap.quotaSummary.footnote,
           models: snap.models,
         };
       }),
@@ -1129,6 +1275,8 @@ export async function antigravityWebAction(
         machines: snap.machines,
         onlineMachines: snap.machines.filter((m) => m.online).length,
         rateLimitSummary: snap.rateLimitSummary,
+        quotaGroups: snap.quotaSummary.groups,
+        quotaFootnote: snap.quotaSummary.footnote,
         sessionCount: snap.dom?.sessions.length ?? 0,
       },
     };

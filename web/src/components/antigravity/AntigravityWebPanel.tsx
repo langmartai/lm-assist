@@ -18,12 +18,35 @@ import {
 } from 'lucide-react';
 import { workerFetch } from '@/lib/api-client';
 
+interface QuotaBucket {
+  id: string;
+  label: string;
+  window: '5h' | 'weekly' | string;
+  remainingFraction: number | null;
+  remainingPercent: number | null;
+  resetAt: string | null;
+  resetMessage: string | null;
+  rateLimited: boolean;
+}
+
+interface QuotaGroup {
+  name: string;
+  modelsDescription: string | null;
+  fiveHour: QuotaBucket | null;
+  weekly: QuotaBucket | null;
+  buckets: QuotaBucket[];
+}
+
 interface RateLimitSummary {
   totalModels: number;
   availableModels: number;
   rateLimitedModels: number;
   lowestRemainingPercent: number | null;
   earliestResetAt: string | null;
+  lowestFiveHourPercent?: number | null;
+  earliestFiveHourResetAt?: string | null;
+  lowestWeeklyPercent?: number | null;
+  earliestWeeklyResetAt?: string | null;
 }
 
 interface ModelQuota {
@@ -62,6 +85,7 @@ interface AccountRow {
   onlineMachines?: number;
   totalMachines?: number;
   rateLimitSummary?: RateLimitSummary | null;
+  quotaGroups?: QuotaGroup[];
   error?: string;
 }
 
@@ -74,6 +98,8 @@ interface AllAccountRateLimitRow {
   ok: boolean;
   planName: string | null;
   summary: RateLimitSummary | null;
+  quotaGroups?: QuotaGroup[];
+  quotaFootnote?: string | null;
   models: ModelQuota[];
   error?: string;
 }
@@ -114,7 +140,24 @@ function fmtRelativeTime(iso: string | null | undefined): string {
   if (abs < 60) return `${abs}s ${suffix}`;
   if (abs < 3600) return `${Math.round(abs / 60)}m ${suffix}`;
   if (abs < 86400) return `${(abs / 3600).toFixed(1)}h ${suffix}`;
-  return `${Math.round(abs / 86400)}d ${suffix}`;
+  const days = Math.floor(abs / 86400);
+  const hours = Math.round((abs % 86400) / 3600);
+  return hours > 0 ? `${days}d ${hours}h ${suffix}` : `${days}d ${suffix}`;
+}
+
+function fmtResetLabel(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const abs = d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `resets ${fmtRelativeTime(iso)} (${abs})`;
+}
+
+function quotaColor(pct: number | null | undefined, rateLimited?: boolean): string {
+  if (rateLimited || (pct !== null && pct !== undefined && pct <= 0)) return 'var(--color-status-red)';
+  if (pct !== null && pct !== undefined && pct < 25) return '#f59e0b';
+  return 'var(--color-status-green)';
 }
 
 export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
@@ -123,6 +166,8 @@ export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
   const [viewMode, setViewMode] = useState<'workspace' | 'all-quotas'>('workspace');
 
   const [models, setModels] = useState<ModelQuota[]>([]);
+  const [quotaGroups, setQuotaGroups] = useState<QuotaGroup[]>([]);
+  const [quotaFootnote, setQuotaFootnote] = useState<string | null>(null);
   const [quotaSummary, setQuotaSummary] = useState<RateLimitSummary | null>(null);
   const [planName, setPlanName] = useState<string | null>(null);
   const [allQuotas, setAllQuotas] = useState<AllAccountRateLimitRow[]>([]);
@@ -195,6 +240,8 @@ export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
         ]);
         setPlanName(rlData.planName || null);
         setQuotaSummary(rlData.summary || null);
+        setQuotaGroups((rlData.quotaGroups || []) as QuotaGroup[]);
+        setQuotaFootnote(rlData.quotaFootnote || null);
         setModels((rlData.models || []) as ModelQuota[]);
         const defModel = ((rlData.models || []) as ModelQuota[]).find((m) => m.isDefault);
         if (defModel) setSelectedModel((prev) => prev || defModel.label);
@@ -532,10 +579,15 @@ export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
                       <span
                         style={{
                           fontSize: 10,
-                          color: limited ? 'var(--color-status-red)' : 'var(--color-status-green)',
+                          color: limited
+                            ? 'var(--color-status-red)'
+                            : quotaColor(acc.rateLimitSummary.lowestWeeklyPercent ?? acc.rateLimitSummary.lowestRemainingPercent),
                         }}
                       >
-                        min {acc.rateLimitSummary.lowestRemainingPercent ?? '—'}%
+                        {typeof acc.rateLimitSummary.lowestFiveHourPercent === 'number' ||
+                        typeof acc.rateLimitSummary.lowestWeeklyPercent === 'number'
+                          ? `5h ${acc.rateLimitSummary.lowestFiveHourPercent ?? '—'}% · wk ${acc.rateLimitSummary.lowestWeeklyPercent ?? '—'}%`
+                          : `min ${acc.rateLimitSummary.lowestRemainingPercent ?? '—'}%`}
                       </span>
                     )}
                     {!acc.hasTab && (
@@ -596,7 +648,7 @@ export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
                     <div style={{ flex: 1 }} />
                     {row.ok && row.summary ? (
                       <span style={{ fontSize: 11, color: row.summary.rateLimitedModels > 0 ? 'var(--color-status-red)' : 'var(--color-status-green)' }}>
-                        {row.summary.availableModels}/{row.summary.totalModels} available · lowest {row.summary.lowestRemainingPercent ?? '—'}%
+                        5h {row.summary.lowestFiveHourPercent ?? '—'}% · weekly {row.summary.lowestWeeklyPercent ?? '—'}% · {row.summary.availableModels}/{row.summary.totalModels} models
                       </span>
                     ) : (
                       <button className="btn btn-ghost btn-sm" onClick={() => handleOpenTab(row.profile)}>
@@ -604,6 +656,53 @@ export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
                       </button>
                     )}
                   </div>
+                  {row.ok && row.quotaGroups && row.quotaGroups.length > 0 && (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 8 }}>
+                      {row.quotaGroups.map((g) => (
+                        <div
+                          key={g.name}
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--color-bg-root)',
+                            border: '1px solid var(--color-border-default)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-primary)' }}>
+                            {g.name}
+                          </div>
+                          {[
+                            { tag: '5-Hour', bucket: g.fiveHour },
+                            { tag: 'Weekly', bucket: g.weekly },
+                          ]
+                            .filter((x): x is { tag: string; bucket: QuotaBucket } => Boolean(x.bucket))
+                            .map(({ tag, bucket }) => {
+                              const pct = bucket.remainingPercent ?? 0;
+                              const color = quotaColor(bucket.remainingPercent, bucket.rateLimited);
+                              return (
+                                <div key={bucket.id} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+                                    <span style={{ fontWeight: 500, minWidth: 50 }}>{tag}</span>
+                                    <span style={{ flex: 1, fontSize: 10, color: 'var(--color-text-secondary)' }}>
+                                      {bucket.resetAt ? fmtResetLabel(bucket.resetAt) : 'Full (no active reset)'}
+                                    </span>
+                                    <strong style={{ color, minWidth: 34, textAlign: 'right' }}>
+                                      {bucket.remainingPercent !== null ? `${bucket.remainingPercent}%` : '—'}
+                                    </strong>
+                                  </div>
+                                  <div style={{ height: 5, borderRadius: 3, background: 'var(--color-bg-elevated)', overflow: 'hidden' }}>
+                                    <div style={{ width: `${pct}%`, height: '100%', background: color }} />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {row.ok && row.models.length > 0 ? (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       {row.models.map((m) => (
@@ -750,12 +849,69 @@ export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
                 )}
               </div>
 
-              {models.length === 0 ? (
+              {quotaGroups.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {quotaGroups.map((g) => (
+                    <div
+                      key={g.name}
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'var(--color-bg-elevated)',
+                        border: '1px solid var(--color-border-default)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <strong style={{ fontSize: 12, color: 'var(--color-text-primary)' }}>{g.name}</strong>
+                      </div>
+                      {g.modelsDescription && (
+                        <div style={{ fontSize: 10, color: 'var(--color-text-secondary)' }}>{g.modelsDescription}</div>
+                      )}
+                      {[
+                        { tag: '5-Hour Limit', bucket: g.fiveHour },
+                        { tag: 'Weekly Limit', bucket: g.weekly },
+                      ]
+                        .filter((x): x is { tag: string; bucket: QuotaBucket } => Boolean(x.bucket))
+                        .map(({ tag, bucket }) => {
+                          const pct = bucket.remainingPercent ?? 0;
+                          const color = quotaColor(bucket.remainingPercent, bucket.rateLimited);
+                          return (
+                            <div key={bucket.id} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+                                <span style={{ fontWeight: 500 }}>{tag}</span>
+                                <div style={{ flex: 1 }} />
+                                <span style={{ fontSize: 10, color: 'var(--color-text-secondary)' }}>
+                                  {bucket.resetAt ? fmtResetLabel(bucket.resetAt) : 'Full'}
+                                </span>
+                                <strong style={{ color, minWidth: 34, textAlign: 'right' }}>
+                                  {bucket.remainingPercent !== null ? `${bucket.remainingPercent}%` : '—'}
+                                </strong>
+                              </div>
+                              <div style={{ height: 5, borderRadius: 3, background: 'var(--color-bg-root)', overflow: 'hidden' }}>
+                                <div style={{ width: `${pct}%`, height: '100%', background: color }} />
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  ))}
+                  {quotaFootnote && (
+                    <div style={{ fontSize: 10, color: 'var(--color-text-secondary)', lineHeight: 1.35 }}>
+                      {quotaFootnote}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {models.length === 0 && quotaGroups.length === 0 ? (
                 <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
                   {loadingWorkspace ? 'Fetching model quotas...' : 'No model quota data available.'}
                 </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 260, overflowY: 'auto' }} className="scrollbar-thin">
+              ) : models.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 200, overflowY: 'auto' }} className="scrollbar-thin">
                   {models.map((m) => {
                     const pct = m.remainingPercent ?? 0;
                     const barColor = m.rateLimited
@@ -795,7 +951,7 @@ export default function AntigravityWebPanel({ apiBase }: { apiBase: string }) {
                     );
                   })}
                 </div>
-              )}
+              ) : null}
             </div>
           </div>
 
