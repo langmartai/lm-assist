@@ -36,7 +36,7 @@ export const GEMINI_BOOTSTRAP_HEADER = [
   '# lm-assist — Gemini & Antigravity bootstrap (`gemini` profile)',
   '',
   'You called `bootstrap` on the `gemini` MCP profile — the non-Claude workspace for Gemini and Antigravity.',
-  'Only playbooks for the 110 tools advertised in this profile are delivered below; Claude Code, claude.ai, memory, rules, CCR, auth, mission, worker, agent, connector, backup, and UI-page surfaces are excluded.',
+  'Only playbooks for the 112 tools advertised in this profile are delivered below; Claude Code, claude.ai, memory, rules, CCR, auth, mission, worker, agent, connector, backup, and UI-page surfaces are excluded.',
   '',
   'Autonomous goal: drive software engineering tasks END-TO-END across Windows and Linux hosts — gather context from existing Antigravity sessions and GitHub repos, implement changes, run builds/tests, validate live behavior (including UI via `desktop_*`), and deliver verified git/PR results with concrete evidence.',
   '',
@@ -193,7 +193,14 @@ Separate from Claude Code sessions. Reads local \`~/.gemini/antigravity\` (deskt
 - \`antigravity_search_sessions({node?, query, scope?, project?, app?, include_subagents?, limit?})\`
   • Full-text BM25 search across \`conversations_fts\` (with JSONL fallback) — finds prior decisions/errors/code inside past session bodies.
 - \`list_projects({node?, scope?, source?, limit?})\`
-  • \`source\`: \`all\` (default) | \`sessions\` | \`repos\` — discovers local git/GitHub checkouts (including linked worktrees and \`C:\\home\` on Windows) tagged with \`owner/repo\`.`,
+  • \`source\`: \`all\` (default) | \`sessions\` | \`repos\` — discovers local git/GitHub checkouts (including linked worktrees and \`C:\\home\` on Windows) tagged with \`owner/repo\`.
+
+### Antigravity Web (multi-account browser CDP, ports 9225+)
+Reuses the signed-in per-account Chrome profiles from \`gemini-web/accounts.json\`. Interactive alternative to local read-only sessions:
+- \`antigravity_web_query({node?, action, account?, port?, all?, probe?, machine?, instanceId?, convId?, href?, query?, limit?})\`
+  • \`accounts\` | \`status\` | \`rate-limits\` (per-model quota %, reset time, plan tier; \`all:true\` aggregates every account) | \`machines\` (remote profiles + cloud) | \`sessions\` | \`session\`.
+- \`antigravity_web_mutate({node?, action, account?, port?, machine?, instanceId?, convId?, href?, createNew?, prompt?, model?, waitForReply?, timeoutMs?})\`
+  • \`open\` | \`connect-machine\` (switch/connect remote machine profile or \`"cloud"\`) | \`send\` (input prompt to existing or new session) | \`create\` | \`switch-model\`.`,
 
   workflows: `# Guide: concrete end-to-end examples (verified parameters)
 
@@ -401,7 +408,10 @@ Node >= 20.9 required; always run npm from the repo root.
 };
 
 const GEMINI_TOPIC_TOOLS: Readonly<Record<string, readonly string[]>> = {
-  antigravity: ['antigravity_list_sessions', 'antigravity_get_session', 'antigravity_search_sessions', 'list_projects'],
+  antigravity: [
+    'antigravity_list_sessions', 'antigravity_get_session', 'antigravity_search_sessions',
+    'antigravity_web_query', 'antigravity_web_mutate', 'list_projects',
+  ],
   'host-execution': ['shell_exec', 'fs_write', 'fs_edit', 'fs_grep', 'git_query', 'git_mutate', 'http_probe', 'web_check'],
   backlog: [
     'backlog_list', 'backlog_get', 'backlog_create', 'backlog_update', 'backlog_link',

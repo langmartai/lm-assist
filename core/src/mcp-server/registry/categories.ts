@@ -190,6 +190,7 @@ mod('container.ts', 'container', [
 mod('antigravity-sessions.ts', 'antigravity', [
   'antigravity_list_sessions', 'antigravity_get_session', 'antigravity_search_sessions',
 ]);
+mod('antigravity-web.ts', 'antigravity', ['antigravity_web_query', 'antigravity_web_mutate']);
 // --- cross-platform workspace engineering tools (non-Claude) ---
 mod('workspace.ts', 'workspace', [
   'shell_exec', 'fs_write', 'fs_edit', 'fs_grep',

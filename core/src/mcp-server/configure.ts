@@ -224,6 +224,8 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   colab_mutate: 'write',
   colab_web_query: 'read',
   colab_web_mutate: 'write',
+  antigravity_web_query: 'read',
+  antigravity_web_mutate: 'write',
   // elevated worker (Windows-only): status reads; exec/grant/revoke are admin
   elevated_status: 'read',
   elevated_exec: 'admin',

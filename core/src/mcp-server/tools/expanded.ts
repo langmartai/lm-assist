@@ -85,6 +85,7 @@ import { ELEVATED_TOOL_DEFS, ELEVATED_HANDLERS } from './elevated';
 import { VM_TOOL_DEFS, VM_HANDLERS } from './vm';
 import { CONTAINER_TOOL_DEFS, CONTAINER_HANDLERS } from './container';
 import { ANTIGRAVITY_SESSION_TOOL_DEFS, ANTIGRAVITY_SESSION_HANDLERS } from './antigravity-sessions';
+import { ANTIGRAVITY_WEB_TOOL_DEFS, ANTIGRAVITY_WEB_HANDLERS } from './antigravity-web';
 import { WORKSPACE_TOOL_DEFS, WORKSPACE_HANDLERS } from './workspace';
 import { GEMINI_WEB_TOOL_DEFS, GEMINI_WEB_HANDLERS } from './gemini-web';
 import { coworkCreateTaskDef, handleCoworkCreateTask } from './cowork';
@@ -1255,8 +1256,9 @@ export const EXPANDED_TOOL_DEFS = [
   ...VM_TOOL_DEFS,
   // container management (Docker: status+logs read; run/power write; delete admin)
   ...CONTAINER_TOOL_DEFS,
-  // antigravity local desktop/CLI session reader (read-only, separate from Claude Code sessions)
+  // antigravity local desktop/CLI session reader (read-only) + Antigravity Web CDP (antigravity_web_query/mutate)
   ...ANTIGRAVITY_SESSION_TOOL_DEFS,
+  ...ANTIGRAVITY_WEB_TOOL_DEFS,
   // non-Claude cross-platform workspace tools (shell_exec, fs_write/edit/grep, git_query/mutate, http_probe, web_check)
   ...WORKSPACE_TOOL_DEFS,
   // gemini web direct CDP tools (read: gemini_web_query, write: gemini_web_mutate)
@@ -2582,8 +2584,9 @@ export const EXPANDED_HANDLERS: Record<
   ...VM_HANDLERS,
   // container management — each wraps a /container/* loopback route
   ...CONTAINER_HANDLERS,
-  // antigravity local sessions — wrap /antigravity-sessions* loopback routes
+  // antigravity local sessions + Antigravity Web CDP — wrap /antigravity-sessions* and /antigravity-web/*
   ...ANTIGRAVITY_SESSION_HANDLERS,
+  ...ANTIGRAVITY_WEB_HANDLERS,
   // non-Claude cross-platform workspace tools — wrap /workspace/* loopback routes
   ...WORKSPACE_HANDLERS,
   // gemini web direct CDP tools — wrap /gemini-web/browser/* loopback routes

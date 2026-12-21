@@ -11,8 +11,10 @@ import {
   Plug,
   Unplug,
   X,
+  Globe,
 } from 'lucide-react';
 import { detectAppMode, workerFetch } from '@/lib/api-client';
+import AntigravityWebPanel from '@/components/antigravity/AntigravityWebPanel';
 
 interface AntigravityMcpStatus {
   installed: boolean;
@@ -34,6 +36,7 @@ export default function AntigravityPage() {
       ? detectAppMode().baseUrl || `http://${window.location.hostname}:3100`
       : 'http://localhost:3100';
 
+  const [activeTab, setActiveTab] = useState<'web' | 'mcp'>('web');
   const [status, setStatus] = useState<AntigravityMcpStatus | null>(null);
   const [mode, setMode] = useState<'both' | 'stdio' | 'hub'>('both');
   const [profile, setProfile] = useState('gemini');
@@ -109,16 +112,38 @@ export default function AntigravityPage() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: 'var(--color-bg-root)' }}>
       {/* Header */}
-      <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border-default)', display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border-default)', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <Rocket size={20} style={{ color: 'var(--color-accent)' }} />
-        <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--color-text-primary)' }}>Antigravity IDE &amp; CLI</div>
-        {status?.mode && <span className="badge" style={{ fontSize: 11 }}>mode: {status.mode}</span>}
+        <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--color-text-primary)' }}>Antigravity</div>
+        <div style={{ display: 'flex', gap: 6, marginLeft: 8 }}>
+          <button
+            className={`btn btn-sm ${activeTab === 'web' ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => setActiveTab('web')}
+          >
+            <Globe size={13} /> Web (Multi-Account)
+          </button>
+          <button
+            className={`btn btn-sm ${activeTab === 'mcp' ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => setActiveTab('mcp')}
+          >
+            <Terminal size={13} /> IDE &amp; CLI MCP
+          </button>
+        </div>
+        {activeTab === 'mcp' && status?.mode && <span className="badge" style={{ fontSize: 11 }}>mode: {status.mode}</span>}
         <div style={{ flex: 1 }} />
-        <button className="btn btn-ghost btn-sm" onClick={loadStatus} disabled={loading || busy}>
-          <RefreshCw size={14} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} /> Refresh
-        </button>
+        {activeTab === 'mcp' && (
+          <button className="btn btn-ghost btn-sm" onClick={loadStatus} disabled={loading || busy}>
+            <RefreshCw size={14} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} /> Refresh
+          </button>
+        )}
       </div>
 
+      {activeTab === 'web' ? (
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 20 }} className="scrollbar-thin">
+          <AntigravityWebPanel apiBase={apiBase} />
+        </div>
+      ) : (
+        <>
       {error && (
         <div style={{ margin: '12px 20px 0', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-bg-elevated)', border: '1px solid var(--color-status-red)', color: 'var(--color-status-red)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
           <XCircle size={14} />
@@ -216,6 +241,8 @@ export default function AntigravityPage() {
         </div>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }
