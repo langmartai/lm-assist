@@ -17,6 +17,80 @@
 
 import { evalInTab, httpPutJSON, listTargets, navigateTab, sendCDP, type CDPTarget } from '../utils/browser-control';
 import { listGeminiAccounts, resolveGeminiAccountPort, type GeminiWebAccountRecord } from '../utils/gemini-web-accounts';
+import {
+  annotateCachePayload,
+  getCachedEntry,
+  isCacheFresh,
+  resolveAccountCacheKey,
+  setCachedEntry,
+} from '../utils/gemini-antigravity-cache';
+
+function parseBoolOpt(v: unknown): boolean {
+  return v === true || v === 'true' || v === '1';
+}
+
+function resolveAgCacheMeta(
+  port: number,
+  account: GeminiWebAccountRecord | null,
+): { accountKey: string; profile: string | null; email: string | null; port: number } {
+  let acc = account;
+  if (!acc) {
+    acc = listGeminiAccounts().accounts.find((a) => a.port === port) ?? null;
+  }
+  const profile = acc?.profile ?? null;
+  const email = acc?.email ?? null;
+  return {
+    accountKey: resolveAccountCacheKey({ profile, email, port }),
+    profile,
+    email,
+    port,
+  };
+}
+
+interface AntigravitySessionItem {
+  title: string;
+  project?: string | null;
+  machine?: string | null;
+  instanceId?: string | null;
+  source?: string | null;
+  [key: string]: unknown;
+}
+
+function filterAntigravitySessions<T extends AntigravitySessionItem>(
+  allSessions: T[],
+  opts: Record<string, unknown>,
+): { total: number; sessions: T[] } {
+  let sessions = [...allSessions];
+  const machineFilter = typeof opts.machine === 'string' ? opts.machine.trim().toLowerCase() : '';
+  const instanceFilter = typeof opts.instanceId === 'string' ? opts.instanceId.trim().toLowerCase() : '';
+  const projectFilter = typeof opts.project === 'string' ? opts.project.trim().toLowerCase() : '';
+  const queryFilter = typeof opts.query === 'string' ? opts.query.trim().toLowerCase() : '';
+  const limit = typeof opts.limit === 'number' && opts.limit > 0 ? Math.min(200, Math.floor(opts.limit)) : 50;
+
+  if (machineFilter) {
+    sessions = sessions.filter(
+      (s) =>
+        (s.machine || '').toLowerCase().includes(machineFilter) ||
+        (s.instanceId || '').toLowerCase() === machineFilter ||
+        (machineFilter === 'cloud' && s.source === 'cloud'),
+    );
+  }
+  if (instanceFilter) {
+    sessions = sessions.filter((s) => (s.instanceId || '').toLowerCase() === instanceFilter);
+  }
+  if (projectFilter) {
+    sessions = sessions.filter((s) => (s.project || '').toLowerCase().includes(projectFilter));
+  }
+  if (queryFilter) {
+    sessions = sessions.filter(
+      (s) =>
+        s.title.toLowerCase().includes(queryFilter) ||
+        (s.project || '').toLowerCase().includes(queryFilter) ||
+        (s.machine || '').toLowerCase().includes(queryFilter),
+    );
+  }
+  return { total: sessions.length, sessions: sessions.slice(0, limit) };
+}
 
 async function evalTab(
   port: number,
@@ -1077,28 +1151,48 @@ export async function antigravityWebAction(
   action: AntigravityWebReadAction | AntigravityWebWriteAction,
   opts: Record<string, unknown> = {},
 ): Promise<AntigravityWebResult> {
+  const cacheOnly = parseBoolOpt(opts.cacheOnly);
+  const preferCache = parseBoolOpt(opts.preferCache);
+  const noCache = parseBoolOpt(opts.noCache);
+  const maxAgeMs =
+    typeof opts.maxAgeMs === 'number' && Number.isFinite(opts.maxAgeMs) && opts.maxAgeMs > 0
+      ? opts.maxAgeMs
+      : undefined;
+
   // ── Multi-account overview: accounts ──────────────────────────────────────
   if (action === 'accounts') {
     const reg = listGeminiAccounts();
-    const probe = opts.probe !== false;
+    const probe = opts.probe !== false && !cacheOnly;
     const openIfMissing = opts.openIfMissing === true;
     const results = await Promise.all(
       reg.accounts.map(async (acc) => {
+        const accountKey = resolveAccountCacheKey({ profile: acc.profile, email: acc.email, port: acc.port });
         if (!probe) {
+          const cachedRl = !noCache ? getCachedEntry<Record<string, unknown>>('antigravity', accountKey, 'rate-limits') : null;
           return {
             profile: acc.profile,
-            email: acc.email,
+            email: cachedRl?.email || acc.email,
             label: acc.label,
             port: acc.port,
             isDefault: acc.isDefault,
             lastLoggedIn: acc.lastLoggedIn,
+            ...(cachedRl
+              ? {
+                  planName: cachedRl.data?.planName ?? null,
+                  rateLimitSummary: cachedRl.data?.summary ?? null,
+                  quotaGroups: cachedRl.data?.quotaGroups ?? [],
+                  lastUpdated: cachedRl.lastUpdated,
+                  fromCache: true,
+                }
+              : {}),
           };
         }
         const snap = await fetchAccountSnapshot(acc.port, { openIfMissing, includeDom: false });
         if (!snap.ok) {
+          const cachedRl = !noCache ? getCachedEntry<Record<string, unknown>>('antigravity', accountKey, 'rate-limits') : null;
           return {
             profile: acc.profile,
-            email: acc.email,
+            email: cachedRl?.email || acc.email,
             label: acc.label,
             port: acc.port,
             isDefault: acc.isDefault,
@@ -1107,8 +1201,39 @@ export async function antigravityWebAction(
             loggedIn: snap.code !== 'NOT_LOGGED_IN' && snap.code !== 'CHROME_UNREACHABLE',
             errorCode: snap.code,
             error: snap.message,
+            ...(cachedRl
+              ? {
+                  planName: cachedRl.data?.planName ?? null,
+                  rateLimitSummary: cachedRl.data?.summary ?? null,
+                  quotaGroups: cachedRl.data?.quotaGroups ?? [],
+                  lastUpdated: cachedRl.lastUpdated,
+                  fromCache: true,
+                  stale: true,
+                }
+              : {}),
           };
         }
+        const rlPayload = {
+          profile: acc.profile,
+          email: snap.profile.email || acc.email,
+          label: acc.label,
+          port: acc.port,
+          planId: snap.profile.planId,
+          planName: snap.profile.planName,
+          upgradeText: snap.profile.upgradeText,
+          upgradeUrl: snap.profile.upgradeUrl,
+          summary: snap.rateLimitSummary,
+          quotaGroups: snap.quotaSummary.groups,
+          quotaFootnote: snap.quotaSummary.footnote,
+          models: snap.models,
+        };
+        const savedRl = !noCache
+          ? setCachedEntry('antigravity', accountKey, 'rate-limits', rlPayload, {
+              profile: acc.profile,
+              email: snap.profile.email || acc.email,
+              port: acc.port,
+            })
+          : null;
         return {
           profile: acc.profile,
           email: snap.profile.email || acc.email,
@@ -1126,6 +1251,9 @@ export async function antigravityWebAction(
           rateLimitSummary: snap.rateLimitSummary,
           quotaGroups: snap.quotaSummary.groups,
           pageUrl: snap.tab.url,
+          lastUpdated: savedRl?.lastUpdated || new Date().toISOString(),
+          fromCache: false,
+          stale: false,
         };
       }),
     );
@@ -1149,27 +1277,79 @@ export async function antigravityWebAction(
     if (hasExplicitAccount && opts.all !== true) {
       const target = await resolveAccountTarget(opts);
       if (!target.ok) return target;
+      const meta = resolveAgCacheMeta(target.port, target.account);
+
+      if (!noCache && (cacheOnly || preferCache)) {
+        const cached = getCachedEntry<Record<string, unknown>>('antigravity', meta.accountKey, 'rate-limits');
+        if (cached && (cacheOnly || isCacheFresh(cached, maxAgeMs))) {
+          return {
+            ok: true,
+            data: annotateCachePayload(cached.data, {
+              fromCache: true,
+              stale: false,
+              lastUpdated: cached.lastUpdated,
+            }),
+          };
+        }
+        if (cacheOnly) {
+          return {
+            ok: false,
+            code: 'CACHE_MISS',
+            message: `No cached Antigravity rate-limits for account "${meta.accountKey}".`,
+          };
+        }
+      }
+
       const snap = await fetchAccountSnapshot(target.port, {
         openIfMissing: opts.openIfMissing !== false,
         includeDom: false,
       });
-      if (!snap.ok) return snap;
+      if (!snap.ok) {
+        if (!noCache) {
+          const cached = getCachedEntry<Record<string, unknown>>('antigravity', meta.accountKey, 'rate-limits');
+          if (cached) {
+            return {
+              ok: true,
+              data: annotateCachePayload(cached.data, {
+                fromCache: true,
+                stale: true,
+                lastUpdated: cached.lastUpdated,
+                liveError: { code: snap.code, message: snap.message },
+              }),
+            };
+          }
+        }
+        return snap;
+      }
+
+      const payload = {
+        profile: target.account?.profile || meta.profile || null,
+        email: snap.profile.email || target.account?.email || meta.email || null,
+        label: target.account?.label || null,
+        port: target.port,
+        planId: snap.profile.planId,
+        planName: snap.profile.planName,
+        upgradeText: snap.profile.upgradeText,
+        upgradeUrl: snap.profile.upgradeUrl,
+        summary: snap.rateLimitSummary,
+        quotaGroups: snap.quotaSummary.groups,
+        quotaFootnote: snap.quotaSummary.footnote,
+        models: snap.models,
+      };
+      const saved = !noCache
+        ? setCachedEntry('antigravity', meta.accountKey, 'rate-limits', payload, {
+            profile: payload.profile,
+            email: payload.email,
+            port: target.port,
+          })
+        : null;
       return {
         ok: true,
-        data: {
-          profile: target.account?.profile || null,
-          email: snap.profile.email || target.account?.email || null,
-          label: target.account?.label || null,
-          port: target.port,
-          planId: snap.profile.planId,
-          planName: snap.profile.planName,
-          upgradeText: snap.profile.upgradeText,
-          upgradeUrl: snap.profile.upgradeUrl,
-          summary: snap.rateLimitSummary,
-          quotaGroups: snap.quotaSummary.groups,
-          quotaFootnote: snap.quotaSummary.footnote,
-          models: snap.models,
-        },
+        data: annotateCachePayload(payload, {
+          fromCache: false,
+          stale: false,
+          lastUpdated: saved?.lastUpdated || new Date().toISOString(),
+        }),
       };
     }
 
@@ -1177,8 +1357,61 @@ export async function antigravityWebAction(
     const openIfMissing = opts.openIfMissing !== false;
     const perAccount = await Promise.all(
       reg.accounts.map(async (acc) => {
+        const accountKey = resolveAccountCacheKey({ profile: acc.profile, email: acc.email, port: acc.port });
+        if (!noCache && (cacheOnly || preferCache)) {
+          const cached = getCachedEntry<Record<string, unknown>>('antigravity', accountKey, 'rate-limits');
+          if (cached && (cacheOnly || isCacheFresh(cached, maxAgeMs))) {
+            return {
+              ...cached.data,
+              profile: acc.profile,
+              email: cached.email || acc.email,
+              label: acc.label,
+              port: acc.port,
+              isDefault: acc.isDefault,
+              ok: true,
+              lastUpdated: cached.lastUpdated,
+              fromCache: true,
+              stale: false,
+            };
+          }
+          if (cacheOnly) {
+            return {
+              profile: acc.profile,
+              email: acc.email,
+              label: acc.label,
+              port: acc.port,
+              isDefault: acc.isDefault,
+              ok: false,
+              errorCode: 'CACHE_MISS',
+              error: `No cached Antigravity rate-limits for account "${accountKey}".`,
+              planName: null,
+              summary: null,
+              quotaGroups: [],
+              models: [],
+            };
+          }
+        }
+
         const snap = await fetchAccountSnapshot(acc.port, { openIfMissing, includeDom: false });
         if (!snap.ok) {
+          if (!noCache) {
+            const cached = getCachedEntry<Record<string, unknown>>('antigravity', accountKey, 'rate-limits');
+            if (cached) {
+              return {
+                ...cached.data,
+                profile: acc.profile,
+                email: cached.email || acc.email,
+                label: acc.label,
+                port: acc.port,
+                isDefault: acc.isDefault,
+                ok: true,
+                lastUpdated: cached.lastUpdated,
+                fromCache: true,
+                stale: true,
+                liveError: { code: snap.code, message: snap.message },
+              };
+            }
+          }
           return {
             profile: acc.profile,
             email: acc.email,
@@ -1194,7 +1427,7 @@ export async function antigravityWebAction(
             models: [],
           };
         }
-        return {
+        const payload = {
           profile: acc.profile,
           email: snap.profile.email || acc.email,
           label: acc.label,
@@ -1208,11 +1441,25 @@ export async function antigravityWebAction(
           quotaFootnote: snap.quotaSummary.footnote,
           models: snap.models,
         };
+        const saved = !noCache
+          ? setCachedEntry('antigravity', accountKey, 'rate-limits', payload, {
+              profile: acc.profile,
+              email: payload.email,
+              port: acc.port,
+            })
+          : null;
+        return {
+          ...payload,
+          lastUpdated: saved?.lastUpdated || new Date().toISOString(),
+          fromCache: false,
+          stale: false,
+        };
       }),
     );
 
-    const healthyAccounts = perAccount.filter((a) => a.ok && (a.summary?.rateLimitedModels ?? 0) === 0).length;
-    const rateLimitedAccounts = perAccount.filter((a) => a.ok && (a.summary?.rateLimitedModels ?? 0) > 0).length;
+    const healthyAccounts = perAccount.filter((a) => a.ok && ((a.summary as { rateLimitedModels?: number } | null)?.rateLimitedModels ?? 0) === 0).length;
+    const rateLimitedAccounts = perAccount.filter((a) => a.ok && ((a.summary as { rateLimitedModels?: number } | null)?.rateLimitedModels ?? 0) > 0).length;
+    const cachedAccounts = perAccount.filter((a) => a.ok && (a as { fromCache?: boolean }).fromCache === true).length;
 
     return {
       ok: true,
@@ -1220,7 +1467,8 @@ export async function antigravityWebAction(
         defaultProfile: reg.defaultProfile,
         totals: {
           totalAccounts: perAccount.length,
-          reachableAccounts: perAccount.filter((a) => a.ok).length,
+          reachableAccounts: perAccount.filter((a) => a.ok && !(a as { fromCache?: boolean }).fromCache).length,
+          cachedAccounts,
           healthyAccounts,
           rateLimitedAccounts,
         },
@@ -1233,6 +1481,7 @@ export async function antigravityWebAction(
   const target = await resolveAccountTarget(opts);
   if (!target.ok) return target;
   const { port, account } = target;
+  const cacheMeta = resolveAgCacheMeta(port, account);
 
   if (action === 'open') {
     const url = typeof opts.url === 'string' && opts.url.trim() ? opts.url.trim() : ANTIGRAVITY_WEB_URL;
@@ -1253,41 +1502,117 @@ export async function antigravityWebAction(
   }
 
   if (action === 'status') {
+    if (!noCache && (cacheOnly || preferCache)) {
+      const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'status');
+      if (cached && (cacheOnly || isCacheFresh(cached, maxAgeMs))) {
+        return {
+          ok: true,
+          data: annotateCachePayload(cached.data, {
+            fromCache: true,
+            stale: false,
+            lastUpdated: cached.lastUpdated,
+          }),
+        };
+      }
+      if (cacheOnly) {
+        return { ok: false, code: 'CACHE_MISS', message: `No cached Antigravity status for account "${cacheMeta.accountKey}".` };
+      }
+    }
     const snap = await fetchAccountSnapshot(port, {
       openIfMissing: opts.openIfMissing !== false,
       includeDom: true,
     });
-    if (!snap.ok) return snap;
+    if (!snap.ok) {
+      if (!noCache) {
+        const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'status');
+        if (cached) {
+          return {
+            ok: true,
+            data: annotateCachePayload(cached.data, {
+              fromCache: true,
+              stale: true,
+              lastUpdated: cached.lastUpdated,
+              liveError: { code: snap.code, message: snap.message },
+            }),
+          };
+        }
+      }
+      return snap;
+    }
+    const payload = {
+      profile: account?.profile || cacheMeta.profile || null,
+      email: snap.profile.email || account?.email || cacheMeta.email || null,
+      label: account?.label || null,
+      port,
+      pageUrl: snap.dom?.href || snap.tab.url,
+      planId: snap.profile.planId,
+      planName: snap.profile.planName,
+      selectedInstance: snap.dom?.selectedInstanceLabel || null,
+      selectedLocation: snap.dom?.selectedLocationLabel || null,
+      selectedProject: snap.dom?.selectedProjectLabel || null,
+      selectedModel: snap.dom?.selectedModelLabel || null,
+      machines: snap.machines,
+      onlineMachines: snap.machines.filter((m) => m.online).length,
+      rateLimitSummary: snap.rateLimitSummary,
+      quotaGroups: snap.quotaSummary.groups,
+      quotaFootnote: snap.quotaSummary.footnote,
+      sessionCount: snap.dom?.sessions.length ?? 0,
+    };
+    const saved = !noCache
+      ? setCachedEntry('antigravity', cacheMeta.accountKey, 'status', payload, {
+          profile: payload.profile,
+          email: payload.email,
+          port,
+        })
+      : null;
     return {
       ok: true,
-      data: {
-        profile: account?.profile || null,
-        email: snap.profile.email || account?.email || null,
-        label: account?.label || null,
-        port,
-        pageUrl: snap.dom?.href || snap.tab.url,
-        planId: snap.profile.planId,
-        planName: snap.profile.planName,
-        selectedInstance: snap.dom?.selectedInstanceLabel || null,
-        selectedLocation: snap.dom?.selectedLocationLabel || null,
-        selectedProject: snap.dom?.selectedProjectLabel || null,
-        selectedModel: snap.dom?.selectedModelLabel || null,
-        machines: snap.machines,
-        onlineMachines: snap.machines.filter((m) => m.online).length,
-        rateLimitSummary: snap.rateLimitSummary,
-        quotaGroups: snap.quotaSummary.groups,
-        quotaFootnote: snap.quotaSummary.footnote,
-        sessionCount: snap.dom?.sessions.length ?? 0,
-      },
+      data: annotateCachePayload(payload, {
+        fromCache: false,
+        stale: false,
+        lastUpdated: saved?.lastUpdated || new Date().toISOString(),
+      }),
     };
   }
 
   if (action === 'machines') {
+    if (!noCache && (cacheOnly || preferCache)) {
+      const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'machines');
+      if (cached && (cacheOnly || isCacheFresh(cached, maxAgeMs))) {
+        return {
+          ok: true,
+          data: annotateCachePayload(cached.data, {
+            fromCache: true,
+            stale: false,
+            lastUpdated: cached.lastUpdated,
+          }),
+        };
+      }
+      if (cacheOnly) {
+        return { ok: false, code: 'CACHE_MISS', message: `No cached Antigravity machines for account "${cacheMeta.accountKey}".` };
+      }
+    }
     const snap = await fetchAccountSnapshot(port, {
       openIfMissing: opts.openIfMissing !== false,
       includeDom: true,
     });
-    if (!snap.ok) return snap;
+    if (!snap.ok) {
+      if (!noCache) {
+        const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'machines');
+        if (cached) {
+          return {
+            ok: true,
+            data: annotateCachePayload(cached.data, {
+              fromCache: true,
+              stale: true,
+              lastUpdated: cached.lastUpdated,
+              liveError: { code: snap.code, message: snap.message },
+            }),
+          };
+        }
+      }
+      return snap;
+    }
     const selectedLoc = (snap.dom?.selectedLocationLabel || '').toLowerCase();
     const selectedInst = (snap.dom?.selectedInstanceLabel || '').toLowerCase();
     const machines = snap.machines.map((m) => ({
@@ -1296,19 +1621,31 @@ export async function antigravityWebAction(
         m.name.toLowerCase() === selectedLoc ||
         m.name.toLowerCase() === selectedInst,
     }));
+    const payload = {
+      profile: account?.profile || cacheMeta.profile || null,
+      email: snap.profile.email || account?.email || cacheMeta.email || null,
+      port,
+      selectedInstance: snap.dom?.selectedInstanceLabel || null,
+      selectedLocation: snap.dom?.selectedLocationLabel || null,
+      onlineCount: machines.filter((m) => m.online).length,
+      totalCount: machines.length,
+      machines,
+      cloudAvailable: true,
+    };
+    const saved = !noCache
+      ? setCachedEntry('antigravity', cacheMeta.accountKey, 'machines', payload, {
+          profile: payload.profile,
+          email: payload.email,
+          port,
+        })
+      : null;
     return {
       ok: true,
-      data: {
-        profile: account?.profile || null,
-        email: snap.profile.email || account?.email || null,
-        port,
-        selectedInstance: snap.dom?.selectedInstanceLabel || null,
-        selectedLocation: snap.dom?.selectedLocationLabel || null,
-        onlineCount: machines.filter((m) => m.online).length,
-        totalCount: machines.length,
-        machines,
-        cloudAvailable: true,
-      },
+      data: annotateCachePayload(payload, {
+        fromCache: false,
+        stale: false,
+        lastUpdated: saved?.lastUpdated || new Date().toISOString(),
+      }),
     };
   }
 
@@ -1348,79 +1685,185 @@ export async function antigravityWebAction(
   }
 
   if (action === 'sessions') {
+    if (!noCache && (cacheOnly || preferCache)) {
+      const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'sessions');
+      if (cached && (cacheOnly || isCacheFresh(cached, maxAgeMs))) {
+        const rawList = Array.isArray(cached.data?.sessions) ? (cached.data.sessions as AntigravitySessionItem[]) : [];
+        const filtered = filterAntigravitySessions(rawList, opts);
+        return {
+          ok: true,
+          data: annotateCachePayload(
+            { ...cached.data, total: filtered.total, sessions: filtered.sessions },
+            { fromCache: true, stale: false, lastUpdated: cached.lastUpdated },
+          ),
+        };
+      }
+      if (cacheOnly) {
+        return { ok: false, code: 'CACHE_MISS', message: `No cached Antigravity sessions for account "${cacheMeta.accountKey}".` };
+      }
+    }
+
     const snap = await fetchAccountSnapshot(port, {
       openIfMissing: opts.openIfMissing !== false,
       includeDom: true,
     });
-    if (!snap.ok) return snap;
-
-    let sessions = [...(snap.dom?.sessions || [])];
-    const machineFilter = typeof opts.machine === 'string' ? opts.machine.trim().toLowerCase() : '';
-    const instanceFilter = typeof opts.instanceId === 'string' ? opts.instanceId.trim().toLowerCase() : '';
-    const projectFilter = typeof opts.project === 'string' ? opts.project.trim().toLowerCase() : '';
-    const queryFilter = typeof opts.query === 'string' ? opts.query.trim().toLowerCase() : '';
-    const limit = typeof opts.limit === 'number' && opts.limit > 0 ? Math.min(200, Math.floor(opts.limit)) : 50;
-
-    if (machineFilter) {
-      sessions = sessions.filter(
-        (s) =>
-          (s.machine || '').toLowerCase().includes(machineFilter) ||
-          (s.instanceId || '').toLowerCase() === machineFilter ||
-          (machineFilter === 'cloud' && s.source === 'cloud'),
-      );
-    }
-    if (instanceFilter) {
-      sessions = sessions.filter((s) => (s.instanceId || '').toLowerCase() === instanceFilter);
-    }
-    if (projectFilter) {
-      sessions = sessions.filter((s) => (s.project || '').toLowerCase().includes(projectFilter));
-    }
-    if (queryFilter) {
-      sessions = sessions.filter(
-        (s) =>
-          s.title.toLowerCase().includes(queryFilter) ||
-          (s.project || '').toLowerCase().includes(queryFilter) ||
-          (s.machine || '').toLowerCase().includes(queryFilter),
-      );
+    if (!snap.ok) {
+      if (!noCache) {
+        const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'sessions');
+        if (cached) {
+          const rawList = Array.isArray(cached.data?.sessions) ? (cached.data.sessions as AntigravitySessionItem[]) : [];
+          const filtered = filterAntigravitySessions(rawList, opts);
+          return {
+            ok: true,
+            data: annotateCachePayload(
+              { ...cached.data, total: filtered.total, sessions: filtered.sessions },
+              {
+                fromCache: true,
+                stale: true,
+                lastUpdated: cached.lastUpdated,
+                liveError: { code: snap.code, message: snap.message },
+              },
+            ),
+          };
+        }
+      }
+      return snap;
     }
 
+    const allSessions = [...(snap.dom?.sessions || [])];
+    const basePayload = {
+      profile: account?.profile || cacheMeta.profile || null,
+      email: snap.profile.email || account?.email || cacheMeta.email || null,
+      port,
+      selectedInstance: snap.dom?.selectedInstanceLabel || null,
+      selectedLocation: snap.dom?.selectedLocationLabel || null,
+      machines: snap.machines,
+      total: allSessions.length,
+      sessions: allSessions,
+    };
+    const saved = !noCache
+      ? setCachedEntry('antigravity', cacheMeta.accountKey, 'sessions', basePayload, {
+          profile: basePayload.profile,
+          email: basePayload.email,
+          port,
+        })
+      : null;
+
+    const filtered = filterAntigravitySessions(allSessions, opts);
     return {
       ok: true,
-      data: {
-        profile: account?.profile || null,
-        email: snap.profile.email || account?.email || null,
-        port,
-        selectedInstance: snap.dom?.selectedInstanceLabel || null,
-        selectedLocation: snap.dom?.selectedLocationLabel || null,
-        machines: snap.machines,
-        total: sessions.length,
-        sessions: sessions.slice(0, limit),
-      },
+      data: annotateCachePayload(
+        { ...basePayload, total: filtered.total, sessions: filtered.sessions },
+        {
+          fromCache: false,
+          stale: false,
+          lastUpdated: saved?.lastUpdated || new Date().toISOString(),
+        },
+      ),
     };
   }
 
   if (action === 'session') {
-    const tabRes = await ensureAntigravityTab(port, { openIfMissing: true, bringToFront: true });
-    if (!tabRes.ok) return tabRes;
     const convId = typeof opts.convId === 'string' ? opts.convId.trim() : undefined;
     const href = typeof opts.href === 'string' ? opts.href.trim() : undefined;
     const url = typeof opts.url === 'string' ? opts.url.trim() : undefined;
     const instanceId = typeof opts.instanceId === 'string' ? opts.instanceId.trim() : undefined;
+    const parsedTarget = parseAntigravityConvHref(url || href || '');
+    const sessionCacheId = convId || parsedTarget?.convId || href || url || 'current';
+
+    if (!noCache && (cacheOnly || preferCache)) {
+      const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'session', sessionCacheId);
+      if (cached && (cacheOnly || isCacheFresh(cached, maxAgeMs))) {
+        return {
+          ok: true,
+          data: annotateCachePayload(cached.data, {
+            fromCache: true,
+            stale: false,
+            lastUpdated: cached.lastUpdated,
+          }),
+        };
+      }
+      if (cacheOnly) {
+        return {
+          ok: false,
+          code: 'CACHE_MISS',
+          message: `No cached Antigravity session "${sessionCacheId}" for account "${cacheMeta.accountKey}".`,
+        };
+      }
+    }
+
+    const tabRes = await ensureAntigravityTab(port, { openIfMissing: true, bringToFront: true });
+    if (!tabRes.ok) {
+      if (!noCache) {
+        const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'session', sessionCacheId);
+        if (cached) {
+          return {
+            ok: true,
+            data: annotateCachePayload(cached.data, {
+              fromCache: true,
+              stale: true,
+              lastUpdated: cached.lastUpdated,
+              liveError: { code: tabRes.code, message: tabRes.message },
+            }),
+          };
+        }
+      }
+      return tabRes;
+    }
 
     if (convId || href || url) {
       const openRes = await openConversationInTab(port, tabRes.tab.id, { convId, href, url, instanceId });
-      if (!openRes.ok) return openRes;
+      if (!openRes.ok) {
+        if (!noCache) {
+          const cached = getCachedEntry<Record<string, unknown>>('antigravity', cacheMeta.accountKey, 'session', sessionCacheId);
+          if (cached) {
+            return {
+              ok: true,
+              data: annotateCachePayload(cached.data, {
+                fromCache: true,
+                stale: true,
+                lastUpdated: cached.lastUpdated,
+                liveError: { code: openRes.code, message: openRes.message },
+              }),
+            };
+          }
+        }
+        return openRes;
+      }
     }
 
     const conv = await readOpenConversationDom(port, tabRes.tab.id);
+    const payload = {
+      profile: account?.profile || cacheMeta.profile || null,
+      email: account?.email || cacheMeta.email || null,
+      port,
+      ...conv,
+    };
+    const canonicalId = conv.convId || sessionCacheId;
+    const saved = !noCache
+      ? setCachedEntry('antigravity', cacheMeta.accountKey, 'session', payload, {
+          profile: payload.profile,
+          email: payload.email,
+          port,
+          itemId: canonicalId,
+        })
+      : null;
+    if (!noCache && canonicalId !== sessionCacheId) {
+      setCachedEntry('antigravity', cacheMeta.accountKey, 'session', payload, {
+        profile: payload.profile,
+        email: payload.email,
+        port,
+        itemId: sessionCacheId,
+        lastUpdated: saved?.lastUpdated,
+      });
+    }
     return {
       ok: true,
-      data: {
-        profile: account?.profile || null,
-        email: account?.email || null,
-        port,
-        ...conv,
-      },
+      data: annotateCachePayload(payload, {
+        fromCache: false,
+        stale: false,
+        lastUpdated: saved?.lastUpdated || new Date().toISOString(),
+      }),
     };
   }
 

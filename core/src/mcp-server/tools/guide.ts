@@ -24,6 +24,7 @@ import { currentEffectiveProfile } from '../principal-context';
 import {
   buildGeminiBootstrapPage,
   buildGeminiGuideResponse,
+  formatCachedWebSnapshotBlock,
   formatRecentAntigravityBlock,
   isGeminiProfile,
   type RecentAntigravityItem,
@@ -1499,14 +1500,26 @@ async function recentAntigravityBlock(limit = 5): Promise<string> {
   }
 }
 
+function cachedWebSnapshotBlock(): string {
+  try {
+    const { readCachedBootstrapSnapshots } =
+      require('../../utils/gemini-antigravity-cache') as typeof import('../../utils/gemini-antigravity-cache');
+    return formatCachedWebSnapshotBlock(readCachedBootstrapSnapshots(3));
+  } catch {
+    return '';
+  }
+}
+
 async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolResult> {
   const ep = profileForThisCall();
   const view = viewFor(ep);
   if (isGeminiProfile(ep)) {
     const [cluster, recentAntigravity] = await Promise.all([clusterBlock(), recentAntigravityBlock(5)]);
+    const cachedWebSnapshot = cachedWebSnapshotBlock();
     return ok(buildGeminiBootstrapPage(args.page, {
       identity: fleetIdentity(ep ?? undefined),
       recentAntigravity,
+      cachedWebSnapshot,
       cluster,
       view,
     }));

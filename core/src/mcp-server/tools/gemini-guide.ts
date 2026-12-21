@@ -592,12 +592,81 @@ export function formatRecentAntigravityBlock(items: RecentAntigravityItem[]): st
   return lines.join('\n');
 }
 
+export interface CachedBootstrapAccountInput {
+  accountKey: string;
+  profile: string | null;
+  email: string | null;
+  antigravityRateLimits: {
+    lastUpdated: string;
+    planName: string | null;
+    summary: Record<string, unknown> | null;
+    quotaGroups: Array<Record<string, unknown>>;
+  } | null;
+  antigravitySessions: {
+    lastUpdated: string;
+    total: number;
+    sessions: Array<{ title: string; project?: string | null; machine?: string | null; convId?: string | null }>;
+  } | null;
+  geminiConversations: {
+    lastUpdated: string;
+    conversations: Array<{ id?: string; title?: string }>;
+  } | null;
+}
+
+/**
+ * Pure formatter for the instant cached Gemini Web + Antigravity Web snapshot
+ * injected into Gemini bootstrap page 1 (zero live CDP wait).
+ */
+export function formatCachedWebSnapshotBlock(accounts: CachedBootstrapAccountInput[]): string {
+  if (!accounts || accounts.length === 0) return '';
+  const lines = [
+    '## Cached Gemini & Antigravity Web snapshot (instant, no live wait)',
+    'Loaded from the independent local cache (`cacheOnly: true` supported on `gemini_web_query` / `antigravity_web_query`; live calls refresh automatically and fall back to cache if disconnected).',
+    '',
+  ];
+  for (const acc of accounts) {
+    const who = acc.email || acc.profile || acc.accountKey;
+    lines.push(`### Account: ${who}`);
+    if (acc.antigravityRateLimits) {
+      const rl = acc.antigravityRateLimits;
+      const plan = rl.planName || 'unknown plan';
+      const totalModels = typeof rl.summary?.totalModels === 'number' ? rl.summary.totalModels : null;
+      const limited = typeof rl.summary?.rateLimitedModels === 'number' ? rl.summary.rateLimitedModels : null;
+      const statusPart =
+        totalModels !== null && limited !== null
+          ? `${totalModels - limited}/${totalModels} models available`
+          : `${rl.quotaGroups.length} quota groups`;
+      lines.push(`- **Antigravity rate limits** (${plan} · ${statusPart} · updated ${fmtRelativeShort(rl.lastUpdated)})`);
+    }
+    if (acc.antigravitySessions && acc.antigravitySessions.sessions.length > 0) {
+      const titles = acc.antigravitySessions.sessions
+        .slice(0, 3)
+        .map((s) => `"${clipPromptLine(s.title, 60)}"${s.project ? ` (${s.project})` : ''}`)
+        .join(', ');
+      lines.push(
+        `- **Antigravity Web sessions** (${acc.antigravitySessions.total} cached · updated ${fmtRelativeShort(acc.antigravitySessions.lastUpdated)}): ${titles}`,
+      );
+    }
+    if (acc.geminiConversations && acc.geminiConversations.conversations.length > 0) {
+      const titles = acc.geminiConversations.conversations
+        .slice(0, 3)
+        .map((c) => `"${clipPromptLine(c.title || '(untitled)', 60)}"`)
+        .join(', ');
+      lines.push(
+        `- **Gemini Web conversations** (updated ${fmtRelativeShort(acc.geminiConversations.lastUpdated)}): ${titles}`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
 /** Build one page of the Gemini/Antigravity bootstrap response. */
 export function buildGeminiBootstrapPage(
   rawPage: unknown,
   opts: {
     identity?: string;
     recentAntigravity?: string;
+    cachedWebSnapshot?: string;
     cluster?: string;
     view?: BootstrapProfileView | null;
     contentBudget?: number;
@@ -613,7 +682,9 @@ export function buildGeminiBootstrapPage(
 
   if (idx === 0) {
     const manifest = buildGeminiManifest(pages, opts.view ?? null);
-    const head = [opts.identity, GEMINI_BOOTSTRAP_HEADER, opts.recentAntigravity, manifest].filter(Boolean).join('\n\n');
+    const head = [opts.identity, GEMINI_BOOTSTRAP_HEADER, opts.recentAntigravity, opts.cachedWebSnapshot, manifest]
+      .filter(Boolean)
+      .join('\n\n');
     return head + SEP + sectionText + (opts.cluster || '') + SEP + footer;
   }
   const contHeader = `# lm-assist Gemini/Antigravity bootstrap — page ${pageNum} of ${pages.length} (continued)\nTopics on this page: ${pages[idx].join(', ')}. Full manifest was on page 1.`;

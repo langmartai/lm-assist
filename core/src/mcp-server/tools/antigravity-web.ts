@@ -56,6 +56,8 @@ export const antigravityWebQueryToolDef = {
       href: { type: 'string' },
       url: { type: 'string' },
       limit: { type: 'number' },
+      cacheOnly: { type: 'boolean', description: 'Return cached value only without live CDP fetch.' },
+      preferCache: { type: 'boolean', description: 'Return cached value if present, else live fetch.' },
     },
     required: ['action'],
   },
@@ -95,7 +97,7 @@ export async function handleAntigravityWebQuery(args: Record<string, unknown>): 
   }
   const route = `/antigravity-web/${action}`;
   const raw = await workerGetRaw(
-    `${route}${qs(pickDefined(args, ['account', 'port', 'all', 'probe', 'openIfMissing', 'machine', 'instanceId', 'project', 'query', 'convId', 'href', 'url', 'limit']))}`,
+    `${route}${qs(pickDefined(args, ['account', 'port', 'all', 'probe', 'openIfMissing', 'machine', 'instanceId', 'project', 'query', 'convId', 'href', 'url', 'limit', 'cacheOnly', 'preferCache']))}`,
   );
   if (!raw.success || raw.data === undefined) return err(fmtErr(raw));
   return ok(pretty(raw.data));

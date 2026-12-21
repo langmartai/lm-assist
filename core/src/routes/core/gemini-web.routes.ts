@@ -67,11 +67,19 @@ function queryInt(q: Record<string, string | undefined>, key: string): number | 
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-function queryAccount(q: Record<string, string | undefined>): { port?: number; account?: string; profile?: string } {
+function queryAccount(q: Record<string, string | undefined>): {
+  port?: number;
+  account?: string;
+  profile?: string;
+  cacheOnly?: boolean;
+  preferCache?: boolean;
+} {
   return {
     port: queryPort(q),
     account: typeof q.account === 'string' && q.account.trim() ? q.account.trim() : undefined,
     profile: typeof q.profile === 'string' && q.profile.trim() ? q.profile.trim() : undefined,
+    ...(q.cacheOnly === '1' || q.cacheOnly === 'true' ? { cacheOnly: true } : {}),
+    ...(q.preferCache === '1' || q.preferCache === 'true' ? { preferCache: true } : {}),
   };
 }
 

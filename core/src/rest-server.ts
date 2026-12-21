@@ -246,6 +246,17 @@ export class TierRestServer {
       } catch (e) {
         console.warn('[Server] Memory harvest daemon init failed:', e);
       }
+
+      // Start the background Gemini/Antigravity Web CDP cache auto-sync daemon.
+      // Independent from claudeai-cache; only polls already-connected browser CDP ports.
+      try {
+        const { getGeminiAntigravitySyncDaemon } = require('./utils/gemini-antigravity-sync');
+        const webSync = getGeminiAntigravitySyncDaemon();
+        webSync.start();
+        console.log(`[Server] Gemini/Antigravity web cache sync: running=${webSync.getStatus().running} intervalMs=${webSync.getStatus().intervalMs}`);
+      } catch (e) {
+        console.warn('[Server] Gemini/Antigravity web cache sync init failed:', e);
+      }
     } catch (err) {
       console.warn('[Server] MemoryCache init failed:', err);
     }
@@ -574,6 +585,11 @@ export class TierRestServer {
         this.claudeTasksWatcher.close();
         this.claudeTasksWatcher = null;
       }
+
+      try {
+        const { getGeminiAntigravitySyncDaemon } = require('./utils/gemini-antigravity-sync');
+        getGeminiAntigravitySyncDaemon().stop();
+      } catch { /* ignore */ }
 
       if (this.httpsServer) {
         try { this.httpsServer.close(); } catch { /* already closed */ }

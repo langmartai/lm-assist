@@ -28,6 +28,8 @@ function queryOpts(q: Record<string, string | undefined>): Record<string, unknow
     ...(q.openIfMissing !== undefined ? { openIfMissing: q.openIfMissing !== '0' && q.openIfMissing !== 'false' } : {}),
     ...(q.probe !== undefined ? { probe: q.probe !== '0' && q.probe !== 'false' } : {}),
     ...(q.all !== undefined ? { all: q.all === '1' || q.all === 'true' } : {}),
+    ...(q.cacheOnly !== undefined ? { cacheOnly: q.cacheOnly === '1' || q.cacheOnly === 'true' } : {}),
+    ...(q.preferCache !== undefined ? { preferCache: q.preferCache === '1' || q.preferCache === 'true' } : {}),
   };
 }
 

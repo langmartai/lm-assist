@@ -28,6 +28,15 @@ import {
   geminiWebLogin,
   geminiWebLoginStatus,
 } from './gemini-web-login';
+import {
+  annotateCachePayload,
+  getCachedEntry,
+  isCacheFresh,
+  removeCachedGeminiConversation,
+  resolveAccountCacheKey,
+  setCachedEntry,
+  updateCachedGeminiConversationTitle,
+} from './gemini-antigravity-cache';
 import { installBanner } from './claudeai-banner';
 import { listChromeProfiles } from './claudeai-browser-profile';
 import type { BrowserKind } from './claudeai-browser-launch';
@@ -790,6 +799,106 @@ function safeSnippet(fn: () => GeminiViaChromeSnippet): { ok: true; snippet: Gem
   }
 }
 
+function parseBoolParam(v: unknown): boolean {
+  return v === true || v === 'true' || v === '1';
+}
+
+function resolveGeminiCacheMeta(resolved: {
+  port: number;
+  profile: string | null;
+  account: { profile: string; email: string | null; port: number } | null;
+}): { accountKey: string; profile: string | null; email: string | null; port: number } {
+  let acc = resolved.account;
+  if (!acc) {
+    const all = listGeminiAccounts().accounts;
+    acc = all.find((a) => a.port === resolved.port) ?? null;
+  }
+  const profile = acc?.profile ?? resolved.profile ?? null;
+  const email = acc?.email ?? null;
+  const accountKey = resolveAccountCacheKey({ profile, email, port: resolved.port });
+  return { accountKey, profile, email, port: resolved.port };
+}
+
+async function withGeminiCache(
+  resource: string,
+  cacheMeta: { accountKey: string; profile: string | null; email: string | null; port: number },
+  params: Record<string, unknown>,
+  fetcher: () => Promise<GeminiWebCdpEvalResult | GeminiCdpSendError>,
+  opts: {
+    itemId?: string | null;
+    transformCached?: (data: unknown) => unknown;
+    skipCache?: boolean;
+  } = {},
+): Promise<GeminiWebCdpEvalResult | GeminiCdpSendError> {
+  const cacheOnly = parseBoolParam(params.cacheOnly);
+  const preferCache = parseBoolParam(params.preferCache);
+  const noCache = parseBoolParam(params.noCache) || opts.skipCache === true;
+  const maxAgeMs =
+    typeof params.maxAgeMs === 'number' && Number.isFinite(params.maxAgeMs) && params.maxAgeMs > 0
+      ? params.maxAgeMs
+      : undefined;
+
+  if (!noCache && (cacheOnly || preferCache)) {
+    const cached = getCachedEntry('gemini', cacheMeta.accountKey, resource, opts.itemId);
+    if (cached && (cacheOnly || isCacheFresh(cached, maxAgeMs))) {
+      const payload = opts.transformCached ? opts.transformCached(cached.data) : cached.data;
+      return {
+        ok: true,
+        data: annotateCachePayload(payload, {
+          fromCache: true,
+          stale: false,
+          lastUpdated: cached.lastUpdated,
+        }),
+      };
+    }
+    if (cacheOnly) {
+      return {
+        ok: false,
+        code: 'CACHE_MISS',
+        message: `No cached Gemini Web "${resource}" entry for account "${cacheMeta.accountKey}".`,
+      };
+    }
+  }
+
+  const live = await fetcher();
+  if (live.ok) {
+    if (!noCache) {
+      const saved = setCachedEntry('gemini', cacheMeta.accountKey, resource, live.data, {
+        profile: cacheMeta.profile,
+        email: cacheMeta.email,
+        port: cacheMeta.port,
+        itemId: opts.itemId,
+      });
+      return {
+        ok: true,
+        data: annotateCachePayload(live.data, {
+          fromCache: false,
+          stale: false,
+          lastUpdated: saved.lastUpdated,
+        }),
+      };
+    }
+    return live;
+  }
+
+  if (!noCache) {
+    const cached = getCachedEntry('gemini', cacheMeta.accountKey, resource, opts.itemId);
+    if (cached) {
+      const payload = opts.transformCached ? opts.transformCached(cached.data) : cached.data;
+      return {
+        ok: true,
+        data: annotateCachePayload(payload, {
+          fromCache: true,
+          stale: true,
+          lastUpdated: cached.lastUpdated,
+          liveError: { code: live.code, message: live.message },
+        }),
+      };
+    }
+  }
+  return live;
+}
+
 /**
  * Execute any Gemini Web read or write action directly against the browser CDP
  * port. Shared by `/gemini-web/browser/*` routes and the MCP tool layer.
@@ -870,11 +979,37 @@ export async function geminiWebCdpAction(
   const resolved = resolveGeminiAccountPort({ port: rawPort, account, profile });
   if (!resolved.ok) return resolved;
   const port = resolved.port;
+  const cacheMeta = resolveGeminiCacheMeta(resolved);
 
   switch (action) {
     case 'overview': {
-      const data = await geminiWebCdpOverview({ port, limit: optNum('limit') });
-      return { ok: true, data };
+      return withGeminiCache('overview', cacheMeta, params, async () => {
+        const data = await geminiWebCdpOverview({ port, limit: optNum('limit') });
+        if (!data.status?.ok || !data.status?.loggedIn) {
+          return {
+            ok: false,
+            code: String(data.status?.reason || 'UNREACHABLE').toUpperCase(),
+            message: data.status?.hint || data.status?.reason || 'Gemini Web overview unavailable',
+            data,
+          };
+        }
+        // Also populate per-resource caches so subsequent calls benefit immediately
+        const meta = {
+          profile: cacheMeta.profile,
+          email: data.status.email || cacheMeta.email,
+          port,
+        };
+        if (Array.isArray(data.conversations) && data.conversations.length > 0) {
+          setCachedEntry('gemini', cacheMeta.accountKey, 'conversations', { ok: true, conversations: data.conversations }, meta);
+        }
+        if (Array.isArray(data.models) && data.models.length > 0) {
+          setCachedEntry('gemini', cacheMeta.accountKey, 'models', { ok: true, models: data.models }, meta);
+        }
+        if (data.usage) {
+          setCachedEntry('gemini', cacheMeta.accountKey, 'usage', { ok: true, ...(data.usage as Record<string, unknown>) }, meta);
+        }
+        return { ok: true, data };
+      });
     }
     case 'login-status': {
       const status = await geminiWebLoginStatus(port);
@@ -897,21 +1032,44 @@ export async function geminiWebCdpAction(
       };
     }
     case 'models':
-      return geminiWebCdpEvalSnippet(snippetListModels(), { port, timeoutMs });
-    case 'conversations':
-      return geminiWebCdpEvalSnippet(
-        snippetListConversations({
-          limit: optNum('limit'),
-          cursor: typeof params.cursor === 'string' ? params.cursor : params.cursor === null ? null : undefined,
-        }),
-        { port, timeoutMs },
+      return withGeminiCache('models', cacheMeta, params, () =>
+        geminiWebCdpEvalSnippet(snippetListModels(), { port, timeoutMs }),
       );
+    case 'conversations': {
+      const limit = optNum('limit');
+      const cursor = typeof params.cursor === 'string' ? params.cursor : params.cursor === null ? null : undefined;
+      return withGeminiCache(
+        'conversations',
+        cacheMeta,
+        params,
+        () => geminiWebCdpEvalSnippet(snippetListConversations({ limit, cursor }), { port, timeoutMs }),
+        {
+          // Only cache page-1 (uncursored) conversation lists
+          skipCache: Boolean(cursor),
+          transformCached: (cachedData) => {
+            if (limit && cachedData && typeof cachedData === 'object' && Array.isArray((cachedData as { conversations?: unknown[] }).conversations)) {
+              const obj = cachedData as Record<string, unknown> & { conversations: unknown[] };
+              return { ...obj, conversations: obj.conversations.slice(0, limit) };
+            }
+            return cachedData;
+          },
+        },
+      );
+    }
     case 'conversation': {
       const convId = str('convId');
       if (!convId.trim()) return { ok: false, code: 'MISSING_CONV_ID', message: 'convId is required' };
       const s = safeSnippet(() => snippetReadConversation(convId, { maxTurns: optNum('maxTurns') }));
       if (!s.ok) return s;
-      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+      let normId = convId;
+      try { normId = normalizeConvId(convId); } catch { /* validated above */ }
+      return withGeminiCache(
+        'conversation',
+        cacheMeta,
+        params,
+        () => geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs }),
+        { itemId: normId },
+      );
     }
     case 'attachments': {
       const convId = str('convId');
@@ -928,9 +1086,13 @@ export async function geminiWebCdpAction(
       return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
     }
     case 'usage':
-      return geminiWebCdpEvalSnippet(snippetGetUsage(), { port, timeoutMs });
+      return withGeminiCache('usage', cacheMeta, params, () =>
+        geminiWebCdpEvalSnippet(snippetGetUsage(), { port, timeoutMs }),
+      );
     case 'profile':
-      return geminiWebCdpEvalSnippet(snippetUserProfile(), { port, timeoutMs });
+      return withGeminiCache('profile', cacheMeta, params, () =>
+        geminiWebCdpEvalSnippet(snippetUserProfile(), { port, timeoutMs }),
+      );
     case 'gems':
       return geminiWebCdpEvalSnippet(snippetListGems(), { port, timeoutMs });
     case 'saved-info':
@@ -942,7 +1104,9 @@ export async function geminiWebCdpAction(
     case 'notebooks':
       return geminiWebCdpEvalSnippet(snippetNotebooks(), { port, timeoutMs });
     case 'subscription':
-      return geminiWebCdpEvalSnippet(snippetSubscriptionBanner(), { port, timeoutMs });
+      return withGeminiCache('subscription', cacheMeta, params, () =>
+        geminiWebCdpEvalSnippet(snippetSubscriptionBanner(), { port, timeoutMs }),
+      );
     case 'turn': {
       const responseId = str('responseId');
       if (!responseId.trim()) return { ok: false, code: 'MISSING_RESPONSE_ID', message: 'responseId is required' };
@@ -1002,13 +1166,20 @@ export async function geminiWebCdpAction(
       if (!title.trim()) return { ok: false, code: 'MISSING_TITLE', message: 'title is required (non-empty string)' };
       const s = safeSnippet(() => snippetRenameConversation(convId, title));
       if (!s.ok) return s;
-      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+      const res = await geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+      if (res.ok) {
+        let normId = convId;
+        try { normId = normalizeConvId(convId); } catch { /* ignore */ }
+        updateCachedGeminiConversationTitle(cacheMeta.accountKey, normId, title);
+      }
+      return res;
     }
     case 'delete': {
       const convId = str('convId');
       if (!convId.trim()) return { ok: false, code: 'MISSING_CONV_ID', message: 'convId is required' };
       const res = await geminiWebCdpDeleteConversation({ port, convId });
       if (!res.ok) return res;
+      removeCachedGeminiConversation(cacheMeta.accountKey, res.conversationId);
       return { ok: true, data: res };
     }
     case 'switch-model': {

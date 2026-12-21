@@ -76,6 +76,8 @@ export const geminiWebQueryToolDef = {
       limit: { type: 'number', description: 'Conversation list cap.' },
       cursor: { type: 'string', description: 'Pagination cursor.' },
       maxTurns: { type: 'number', description: 'Max turns for conversation/attachments.' },
+      cacheOnly: { type: 'boolean', description: 'Return cached value only without live CDP fetch.' },
+      preferCache: { type: 'boolean', description: 'Return cached value if present, else live fetch.' },
     },
     required: ['action'],
   },
@@ -124,11 +126,13 @@ export async function handleGeminiWebQuery(args: Record<string, unknown>): Promi
   }
   const port = args.port;
   const account = args.account;
+  const cacheOnly = args.cacheOnly;
+  const preferCache = args.preferCache;
   switch (action) {
     case 'accounts':
       return getRaw('/gemini-web/browser/accounts');
     case 'overview':
-      return getRaw(`/gemini-web/browser/overview${qs({ port, account, limit: args.limit })}`);
+      return getRaw(`/gemini-web/browser/overview${qs({ port, account, limit: args.limit, cacheOnly, preferCache })}`);
     case 'login-status':
       return getRaw(`/gemini-web/browser/login/status${qs({ port, account })}`);
     case 'health-check':
@@ -136,13 +140,13 @@ export async function handleGeminiWebQuery(args: Record<string, unknown>): Promi
     case 'identify':
       return getRaw(`/gemini-web/browser/identify${qs({ port, account })}`);
     case 'models':
-      return getRaw(`/gemini-web/browser/models${qs({ port, account })}`);
+      return getRaw(`/gemini-web/browser/models${qs({ port, account, cacheOnly, preferCache })}`);
     case 'conversations':
-      return getRaw(`/gemini-web/browser/conversations${qs({ port, account, limit: args.limit, cursor: args.cursor })}`);
+      return getRaw(`/gemini-web/browser/conversations${qs({ port, account, limit: args.limit, cursor: args.cursor, cacheOnly, preferCache })}`);
     case 'conversation': {
       const id = requireStr(args, 'convId');
       if (!id) return err('MISSING_CONV_ID: convId is required');
-      return getRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}${qs({ port, account, maxTurns: args.maxTurns })}`);
+      return getRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}${qs({ port, account, maxTurns: args.maxTurns, cacheOnly, preferCache })}`);
     }
     case 'attachments': {
       const id = requireStr(args, 'convId');
@@ -157,7 +161,7 @@ export async function handleGeminiWebQuery(args: Record<string, unknown>): Promi
       return getRaw(`/gemini-web/browser/turns/${encodeURIComponent(id)}${qs({ port, account })}`);
     }
     default:
-      return getRaw(`/gemini-web/browser/${action}${qs({ port, account })}`);
+      return getRaw(`/gemini-web/browser/${action}${qs({ port, account, cacheOnly, preferCache })}`);
   }
 }
 
