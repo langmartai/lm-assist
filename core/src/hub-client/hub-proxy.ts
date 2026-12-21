@@ -94,3 +94,47 @@ export async function proxyPost(node: string, urlPath: string, body: unknown): P
 export async function proxyGet(node: string, urlPath: string): Promise<unknown> {
   return proxyFetch(node, urlPath);
 }
+
+export interface ProxyRawResponse {
+  status: number;
+  contentType: string;
+  body: string;
+  headers: Record<string, string>;
+}
+
+/**
+ * POST a JSON body to a remote node's local API path via the hub machine-relay and return
+ * the raw response (status, content-type, body text, headers) without assuming JSON.
+ * Needed for endpoints like `POST /mcp` that reply with `text/event-stream` SSE frames.
+ */
+export async function proxyRawPost(
+  node: string,
+  urlPath: string,
+  body: unknown,
+  opts?: { extraHeaders?: Record<string, string>; timeoutMs?: number },
+): Promise<ProxyRawResponse> {
+  const cfg = getHubConfig();
+  const base = getHubHttpUrl();
+  const proxyUrl = `${base}/api/tier-agent/machines/${node}/proxy${urlPath}`;
+  const res = await fetch(proxyUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...(opts?.extraHeaders ?? {}),
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(opts?.timeoutMs ?? 30_000),
+  });
+  const headers: Record<string, string> = {};
+  res.headers.forEach((v, k) => {
+    headers[k] = v;
+  });
+  return {
+    status: res.status,
+    contentType: res.headers.get('content-type') || 'application/json',
+    body: await res.text(),
+    headers,
+  };
+}

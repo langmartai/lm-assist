@@ -54,6 +54,7 @@ import { isToolDisabled, disabledResult } from '../../mcp-server/registry/overla
 import { isPluginToolName } from '../../mcp-server/plugins/model';
 import { getPluginAggregator } from '../../mcp-server/plugins/aggregator';
 import { callExtToolFleetAware, fleetExtToolDefs } from '../../mcp-server/plugins/fleet-plugins';
+import { isHoppedMcpRequest, maybeForwardMcpRequest } from '../../mcp-server/fleet-mcp-router';
 
 // Dispatcher for StreamableHTTP mode — runs each tool in-process against
 // the data stores that already live in this core API process. No HTTP
@@ -183,6 +184,24 @@ export async function handleMcpRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
+  // Stateless mode creates a fresh Server per request, so nothing can ever push
+  // unsolicited notifications onto a GET SSE stream. Holding GET open hangs
+  // until the hub relay times out at 30s with 504. Per MCP StreamableHTTP spec,
+  // reply 405 immediately when standalone SSE GET is unsupported.
+  if (req.method === 'GET') {
+    res.writeHead(405, {
+      'Content-Type': 'application/json',
+      Allow: 'POST, DELETE, OPTIONS',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed: stateless MCP endpoint does not support GET SSE streams.' },
+      id: null,
+    }));
+    return;
+  }
+
   let body: unknown | undefined;
   try {
     if (req.method === 'POST') {
@@ -254,7 +273,62 @@ export async function handleMcpRequest(
   // ONCE, here — no disk beyond activeProfileName()'s 1.5 s cached read — and handed to
   // both consumers: the tools/list filter + instructions (buildServer) and the request
   // context for tool handlers and the result footer (runWithMcpContext below).
-  const effective = resolveEffectiveProfile(parseProfilePin(req.url));
+  const rawPin = parseProfilePin(req.url);
+  const effective = resolveEffectiveProfile(rawPin);
+
+  // The hub's machine-relay proxy strips the Accept header on POST /mcp, which
+  // causes StreamableHTTPServerTransport to reply 406 Not Acceptable on a
+  // hopped cross-node forward. Normalize Accept for hopped requests so the SDK
+  // serves the SSE/JSON response cleanly.
+  if (req.method === 'POST' && isHoppedMcpRequest(req)) {
+    const accept = String(req.headers.accept || '');
+    if (!accept.includes('application/json') || !accept.includes('text/event-stream')) {
+      const normalized = 'application/json, text/event-stream';
+      req.headers.accept = normalized;
+      // @hono/node-server inside StreamableHTTPServerTransport builds a Web Request
+      // from req.rawHeaders rather than req.headers, so update rawHeaders too.
+      if (Array.isArray(req.rawHeaders)) {
+        const nextRaw: string[] = [];
+        for (let i = 0; i < req.rawHeaders.length; i += 2) {
+          if (req.rawHeaders[i]?.toLowerCase() === 'accept') continue;
+          nextRaw.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
+        }
+        nextRaw.push('Accept', normalized);
+        req.rawHeaders = nextRaw;
+      }
+    }
+  }
+
+  // Fleet-aware routing (one-hop, loop-guarded): forward unknown profile pins,
+  // unknown built-in tools, and untargeted read-only OS-mismatched paths to the
+  // right online peer even when the hub picked another node as default.
+  if (req.method === 'POST') {
+    try {
+      const decision = await maybeForwardMcpRequest(req, body, effective, rawPin);
+      if (decision.action === 'proxy') {
+        res.writeHead(decision.response.status, {
+          'Content-Type': decision.response.contentType || 'application/json',
+          'Cache-Control': 'no-cache, no-transform',
+          'x-lm-mcp-forwarded-to': decision.targetGatewayId,
+          'x-lm-mcp-forward-reason': decision.reason,
+        });
+        res.end(decision.response.body);
+        return;
+      }
+      if (decision.action === 'local-error') {
+        const reqId = body && typeof body === 'object' ? (body as { id?: unknown }).id ?? null : null;
+        sendMcpMessage(res, {
+          jsonrpc: '2.0',
+          id: reqId,
+          result: { content: [{ type: 'text', text: decision.message }], isError: true },
+        });
+        return;
+      }
+    } catch {
+      // Routing helper must never take down the local MCP surface — fail open.
+    }
+  }
+
   const server = buildServer(effective);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

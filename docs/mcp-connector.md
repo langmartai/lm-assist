@@ -255,6 +255,17 @@ Governed tools softly refuse once until it has been called; `guide(topic)` answe
 
 Any standard MCP stdio server dropped into a node's plugin directory becomes `ext__<plugin>__<tool>` on this same connector (listed under `admin`, or under a profile that names the plugin) — governed by the loader (disabled until enabled on the node over loopback, checksum-pinned, audited). The whole loop from a single claude.ai prompt with no manual step — an agent on the node builds and enables it, Claude reconnects the connector, sets permissions, and calls it: [`examples/build-your-own-mcp-plugin`](../examples/build-your-own-mcp-plugin/). Contract: [`mcp-plugin-contract.md`](./mcp-plugin-contract.md).
 
+## Multi-node routing & fleet health
+
+Because the hub sends untargeted `/mcp` requests (`initialize`, `tools/list`, and `tools/call` without a `node` argument) to whichever worker connected most recently, Core includes a one-hop, loop-guarded router (`core/src/mcp-server/fleet-mcp-router.ts`) and a cross-cluster diagnostics endpoint (`GET /mcp-tools/fleet-health`):
+
+- **Stateless `GET /mcp` returns `405 Method Not Allowed`** immediately instead of holding an idle SSE stream open until the relay's 30s timeout (`504`).
+- **Unknown profile-pin forwarding:** if `/mcp?profile=<pin>` lands on an older node that does not define `<pin>`, it forwards one hop (`x-lm-mcp-hop: 1` + `?_hop=1`) to an online peer that does.
+- **Unknown built-in tool forwarding:** if a `tools/call` targets a built-in tool absent on the answering node, it forwards one hop to an online peer advertising it (complementing `ext__` forwarding in `plugins/fleet-plugins.ts`).
+- **OS / path affinity:** untargeted read-only path calls (`fs_list`, `fs_read`, `fs_stat`, `fs_grep`, `git_query`) whose absolute path contradicts the answering node's OS auto-forward only when exactly one online peer matches; ambiguous targets and mutating/exec calls (`fs_write`, `fs_edit`, `shell_exec`, `git_mutate`) fail fast with `OS_MISMATCH` naming the candidate `node`.
+- **Hopped `Accept` normalization:** when the hub machine-proxy strips `Accept` on a forwarded `POST /mcp`, the receiving node restores `application/json, text/event-stream` so the SDK transport serves cleanly.
+- **Fleet health (`GET /mcp-tools/fleet-health`):** probes all online nodes across all clusters and reports `likelyDefaultGatewayId`, per-node version/profiles/total tool count, and `skew` warnings (`version_mismatch`, `tool_count_mismatch`, `profile_missing:<name>`, `mixed_os_default`, `probe_failed`).
+
 ## Troubleshooting
 
 | Symptom | Meaning | Do |

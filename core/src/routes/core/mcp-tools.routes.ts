@@ -35,6 +35,7 @@ import type { ToolRegistryDoc } from '../../mcp-server/registry/model';
 import { coarseActor, type MissionActor } from '../../mission/mission-model';
 import { thisNode } from '../../mission/mission-store';
 import { getPluginAggregator } from '../../mcp-server/plugins/aggregator';
+import { getFleetMcpHealth } from '../../mcp-server/fleet-mcp-router';
 import { anchorToOrigin, realOriginAnchor, type OriginAnchorDeps } from './origin-anchor';
 
 interface Envelope { success: boolean; data?: unknown; error?: { code: string; message: string } }
@@ -509,7 +510,8 @@ export function createMcpToolsRoutes(_ctx: RouteContext): RouteHandler[] {
     // MCP process hits it on an interval.
     { method: 'GET', pattern: /^\/mcp-tools\/rev$/, handler: wrapped(async () => ok({ rev: await composedToolsRev() })) },
     // Must precede the /(?<name>)/ patterns below, which would otherwise match "profile"
-    // as a tool name — the same reason /overlay and /rev sit up here.
+    // or "fleet-health" as a tool name — the same reason /overlay and /rev sit up here.
+    { method: 'GET', pattern: /^\/mcp-tools\/fleet-health$/, handler: wrapped(async () => ok(await getFleetMcpHealth())) },
     { method: 'GET', pattern: /^\/mcp-tools\/profile$/, handler: wrapped(() => handleProfileGet()) },
     { method: 'POST', pattern: /^\/mcp-tools\/profile$/, handler: wrapped((req) => handleProfileSet((req.body || {}) as Record<string, unknown>)) },
     { method: 'GET', pattern: /^\/mcp-tools\/(?<name>[^/]+)\/history$/, handler: wrapped((req) => handleToolHistory(req.params.name, req.query ?? {})) },
