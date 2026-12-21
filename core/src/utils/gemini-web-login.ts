@@ -123,6 +123,23 @@ async function waitForPageTab(port: number, timeoutMs = 15_000) {
   return null;
 }
 
+/** Format the account-identifying sign-in banner shown inside a Gemini Web Chrome window. */
+export function formatGeminiLoginBanner(info: {
+  profile: string;
+  port: number;
+  email?: string | null;
+  label?: string | null;
+}): { title: string; status: string; note: string; titleTag: string } {
+  const who = info.email || info.profile;
+  const display = info.label ? `${info.label} — ${who}` : who;
+  return {
+    title: `SIGN IN AS: ${display}`,
+    status: `Account: ${display}  ·  Profile: ${info.profile}  ·  Port: ${info.port}`,
+    note: `Use ONLY ${who} in this Chrome window. Your normal Chrome is untouched, and lm-assist never reads or enters your password.`,
+    titleTag: `[${info.label || info.profile}: ${who}] `,
+  };
+}
+
 /**
  * Check whether the browser on `port` is logged in to Gemini Web.
  * When signed in, updates the `lm-assist-gemini-login` banner to green (`ok`)
@@ -298,12 +315,19 @@ export async function geminiWebLogin(opts: {
   // Brief settle for initial navigation before probing / installing banner.
   await sleep(1500);
 
+  const bannerText = formatGeminiLoginBanner({
+    profile: profileName,
+    port,
+    email: regRecord.email,
+    label: regRecord.label,
+  });
+
   await installBanner(port, {
     id: BANNER_ID,
-    title: 'lm-assist · sign in to Gemini Web',
-    status: 'Please sign in to your Google account at gemini.google.com — lm-assist will detect sign-in automatically.',
+    title: bannerText.title,
+    status: bannerText.status,
     statusKind: 'default',
-    note: 'Why: lm-assist uses this dedicated Chrome profile for Gemini Web via-Chrome access. We never enter your password. Your normal Chrome is untouched.',
+    note: bannerText.note,
     theme: 'info',
     match: BANNER_MATCH,
     onMismatch: { action: 'hide' },
@@ -320,15 +344,19 @@ export async function geminiWebLogin(opts: {
   let pageUrl = status.pageUrl;
   let note = status.loggedIn
     ? `Already logged in${status.email ? ` as ${status.email}` : ''}; Gemini Web bridge is ready.`
-    : 'Sign in to Google / Gemini in the opened Chrome window, then poll GET /gemini-web/browser/login/status.';
+    : `Sign in as ${bannerText.title.replace(/^SIGN IN AS:\s*/, '')} in the opened Chrome window (port ${port}), then poll GET /gemini-web/browser/login/status.`;
 
   if (shouldRedirectToLogin(status)) {
     const nav = await navigateTab(port, tab.id, { url: GEMINI_LOGIN_URL });
     if (nav.ok) {
       pageUrl = GEMINI_LOGIN_URL;
-      note = 'Navigated directly to Google sign-in for Gemini. Complete sign-in in the Chrome window, then poll GET /gemini-web/browser/login/status.';
+      note = `Navigated directly to Google sign-in for ${bannerText.title.replace(/^SIGN IN AS:\s*/, '')} (port ${port}). Complete sign-in in the Chrome window, then poll GET /gemini-web/browser/login/status.`;
     }
   }
+  await evalInTab(port, tab.id, {
+    expression: `(() => { const tag = ${JSON.stringify(bannerText.titleTag)}; if (document && typeof document.title === 'string' && !document.title.startsWith(tag)) document.title = tag + document.title; })()`,
+    timeoutMs: 3000,
+  }).catch(() => undefined);
 
   return {
     ok: true,
