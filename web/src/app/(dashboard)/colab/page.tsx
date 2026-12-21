@@ -351,7 +351,8 @@ export default function ColabPage() {
         </div>
       )}
 
-      <div style={{ flex: 1, overflow: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 20 }} className="scrollbar-thin">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {mode === 'web' ? (
           <ColabWebPanel apiBase={apiBase} onError={setError} onNotice={setNotice} />
         ) : (
@@ -673,6 +674,7 @@ export default function ColabPage() {
         </div>
         </>
         )}
+        </div>
       </div>
     </div>
   );

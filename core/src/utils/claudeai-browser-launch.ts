@@ -21,6 +21,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import treeKill from 'tree-kill';
+import { buildDraggableOverlayHelperJs } from './browser-overlay-drag';
 import {
   DEFAULT_DEBUG_PORT,
   ISOLATED_PROFILE_DIR,
@@ -823,6 +824,7 @@ export async function pollForLogin(opts: {
  * on the freshest text (otherwise the new doc would reset to "waiting").
  */
 function buildOverlayScript(initialStatus: string, initialOk: boolean): string {
+  const dragHelper = buildDraggableOverlayHelperJs();
   return `
 (function() {
   // ALWAYS update the desired-status global so the most recent Page.addScript
@@ -836,32 +838,61 @@ function buildOverlayScript(initialStatus: string, initialOk: boolean): string {
     return;
   }
   window.__lmAssistOverlayInstalled = true;
+  var dismissed = false;
+  ${dragHelper}
 
   function render() {
-    if (document.getElementById('__lm-assist-overlay')) return;
+    if (dismissed || document.getElementById('__lm-assist-overlay')) return;
     var el = document.createElement('div');
     el.id = '__lm-assist-overlay';
+    el.setAttribute('data-lm-movable', '1');
     var d = window.__lmAssistDesiredStatus || { text: 'Working…', ok: false };
     el.innerHTML = [
       '<style>',
-      '  #__lm-assist-overlay { position: fixed; top: 0; left: 0; right: 0; z-index: 2147483647;',
-      '    background: #1a1d29; color: #f8f9fb; padding: 12px 48px 12px 20px;',
+      '  #__lm-assist-overlay { position: fixed; top: 12px; left: 12px; z-index: 2147483647;',
+      '    max-width: min(540px, calc(100vw - 24px)); box-sizing: border-box;',
+      '    background: #1a1d29; color: #f8f9fb; padding: 8px 12px;',
       '    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 13px;',
-      '    line-height: 1.55; border-bottom: 2px solid #d97757; box-shadow: 0 4px 14px rgba(0,0,0,.35); }',
-      '  #__lm-assist-overlay strong { color: #d97757; font-size: 14px; }',
+      '    line-height: 1.45; border: 1px solid rgba(255,255,255,.16); border-left: 3px solid #d97757;',
+      '    border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.45); }',
+      '  #__lm-assist-overlay .lm-hdr { display: flex; align-items: center; gap: 8px; }',
+      '  #__lm-assist-overlay .lm-grip { opacity: .6; font-size: 13px; flex-shrink: 0; user-select: none; }',
+      '  #__lm-assist-overlay strong { color: #d97757; font-size: 13.5px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '  #__lm-assist-overlay .lm-ctrls { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }',
+      '  #__lm-assist-overlay .lm-body { margin-top: 4px; }',
       '  #__lm-assist-overlay p { margin: 2px 0; }',
       '  #__lm-assist-overlay .lm-small { color: #b8bcc7; font-size: 11.5px; }',
-      '  #__lm-assist-overlay .lm-close { position: absolute; top: 8px; right: 12px;',
-      '    background: none; border: none; color: #f8f9fb; cursor: pointer; font-size: 18px; opacity: .7; }',
-      '  #__lm-assist-overlay .lm-close:hover { opacity: 1; }',
+      '  #__lm-assist-overlay .lm-btn { background: none; border: none; color: #f8f9fb; cursor: pointer; font-size: 17px; line-height: 1; padding: 2px 6px; border-radius: 4px; opacity: .75; }',
+      '  #__lm-assist-overlay .lm-btn:hover { opacity: 1; }',
       '  #__lm-assist-overlay .lm-status-ok { color: #4ade80; }',
       '</style>',
-      '<button class="lm-close" onclick="document.getElementById(\\'__lm-assist-overlay\\').style.display=\\'none\\'">×</button>',
-      '<strong>lm-assist · capturing claude.ai session</strong>',
-      '<p id="__lm-assist-status" class="' + (d.ok ? 'lm-status-ok' : '') + '">' + (d.text || '') + '</p>',
-      '<p class="lm-small">Why: lm-assist makes headless /api/* calls (list conversations, projects, etc.) — those need your session cookies. We auto-detect when you finish login (no further action). This is an isolated browser owned by lm-assist; your normal Chrome is untouched.</p>'
+      '<div class="lm-hdr" title="Drag to move">',
+      '  <span class="lm-grip">&#x283f;</span>',
+      '  <strong>lm-assist · capturing claude.ai session</strong>',
+      '  <div class="lm-ctrls">',
+      '    <button type="button" class="lm-btn lm-collapse" title="Minimize banner">&#x2212;</button>',
+      '    <button type="button" class="lm-btn lm-close" title="Dismiss banner">×</button>',
+      '  </div>',
+      '</div>',
+      '<div class="lm-body">',
+      '  <p id="__lm-assist-status" class="' + (d.ok ? 'lm-status-ok' : '') + '">' + (d.text || '') + '</p>',
+      '  <p class="lm-small">Why: lm-assist makes headless /api/* calls (list conversations, projects, etc.) — those need your session cookies. We auto-detect when you finish login (no further action). This is an isolated browser owned by lm-assist; your normal Chrome is untouched.</p>',
+      '</div>'
     ].join('');
     (document.body || document.documentElement).appendChild(el);
+    var closeBtn = el.querySelector('.lm-close');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        dismissed = true;
+        el.remove();
+      });
+    }
+    makeLmOverlayMovable(el, {
+      storageKey: '__lm_assist_overlay_pos_claude_launch',
+      collapseBtn: el.querySelector('.lm-collapse'),
+      bodyEl: el.querySelector('.lm-body'),
+    });
   }
 
   function setStatus(text, ok) {
@@ -881,7 +912,7 @@ function buildOverlayScript(initialStatus: string, initialOk: boolean): string {
   }
   // Re-render if claude.ai's SPA wipes our node during route changes.
   new MutationObserver(function() {
-    if (!document.getElementById('__lm-assist-overlay')) render();
+    if (!dismissed && !document.getElementById('__lm-assist-overlay')) render();
   }).observe(document.documentElement, { childList: true, subtree: true });
 })();
 `;

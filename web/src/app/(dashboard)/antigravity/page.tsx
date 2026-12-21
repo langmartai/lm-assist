@@ -135,7 +135,8 @@ export default function AntigravityPage() {
         </div>
       )}
 
-      <div style={{ flex: 1, overflow: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 20 }} className="scrollbar-thin">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {/* MCP Integration Card */}
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -212,6 +213,7 @@ export default function AntigravityPage() {
               </button>
             </div>
           ))}
+        </div>
         </div>
       </div>
     </div>

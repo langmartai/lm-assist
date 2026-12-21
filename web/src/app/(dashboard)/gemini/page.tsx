@@ -109,6 +109,7 @@ export default function GeminiPage() {
       : 'http://localhost:3100';
 
   const [cdpPort, setCdpPort] = useState(9225);
+  const [portInitialized, setPortInitialized] = useState(false);
   const [profileName, setProfileName] = useState('default');
   const [accounts, setAccounts] = useState<GeminiAccountRow[]>([]);
   const [overview, setOverview] = useState<GeminiOverviewData | null>(null);
@@ -129,6 +130,17 @@ export default function GeminiPage() {
   const [prompt, setPrompt] = useState('');
   const [sendResult, setSendResult] = useState<SendResult | null>(null);
 
+  const selectAccount = useCallback((acc: GeminiAccountRow) => {
+    setPortInitialized(true);
+    setCdpPort(acc.port);
+    setProfileName(acc.profile);
+    setTargetConvId('');
+    setCreateNew(true);
+    setSendResult(null);
+    setSelectedModel('');
+    setOverview(null);
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -148,14 +160,25 @@ export default function GeminiPage() {
       }
       if (accRes) {
         const a = await accRes.json();
-        if (a.success && Array.isArray(a.data?.accounts)) setAccounts(a.data.accounts as GeminiAccountRow[]);
+        if (a.success && Array.isArray(a.data?.accounts)) {
+          const rows = a.data.accounts as GeminiAccountRow[];
+          setAccounts(rows);
+          if (!portInitialized && rows.length > 0) {
+            const def = rows.find((r) => r.isDefault) || rows[0];
+            setPortInitialized(true);
+            setProfileName(def.profile);
+            if (def.port !== cdpPort) {
+              setCdpPort(def.port);
+            }
+          }
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, [apiBase, cdpPort]);
+  }, [apiBase, cdpPort, portInitialized]);
 
   useEffect(() => {
     loadAll();
@@ -305,15 +328,49 @@ export default function GeminiPage() {
   const st = overview?.status;
   const models = overview?.models || [];
   const convs = overview?.conversations || [];
+  const activeAccount = accounts.find((a) => a.port === cdpPort) || null;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: 'var(--color-bg-root)' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden', background: 'var(--color-bg-root)' }}>
       {/* Header */}
-      <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border-default)', display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div style={{ padding: '14px 20px', borderBottom: '1px solid var(--color-border-default)', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', flexShrink: 0 }}>
         <Sparkles size={20} style={{ color: 'var(--color-accent)' }} />
         <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--color-text-primary)' }}>Google Gemini</div>
         {st?.policyName && <span className="badge" style={{ fontSize: 11 }}>{st.policyName}</span>}
         <div style={{ flex: 1 }} />
+        {accounts.length > 0 && (
+          <label style={{ fontSize: 12, color: 'var(--color-text-secondary)', display: 'flex', alignItems: 'center', gap: 6 }}>
+            Account
+            <select
+              className="input"
+              aria-label="Active Gemini Web account"
+              style={{ width: 'auto', minWidth: 220, maxWidth: 320, fontSize: 12 }}
+              value={String(cdpPort)}
+              onChange={(e) => {
+                const nextPort = Number(e.target.value);
+                const found = accounts.find((a) => a.port === nextPort);
+                if (found) selectAccount(found);
+                else {
+                  setPortInitialized(true);
+                  setCdpPort(nextPort || 9225);
+                }
+              }}
+            >
+              {accounts.map((acc) => {
+                const name = acc.label ? `${acc.label} (${acc.email || acc.profile})` : (acc.email || acc.profile);
+                const dot = acc.live?.loggedIn ? '●' : acc.live?.reachable ? '◐' : '○';
+                return (
+                  <option key={acc.profile} value={String(acc.port)}>
+                    {`${dot} ${name} :${acc.port}${acc.isDefault ? ' [default]' : ''}`}
+                  </option>
+                );
+              })}
+              {!activeAccount && (
+                <option value={String(cdpPort)}>{`Custom port :${cdpPort}`}</option>
+              )}
+            </select>
+          </label>
+        )}
         <label style={{ fontSize: 12, color: 'var(--color-text-secondary)', display: 'flex', alignItems: 'center', gap: 6 }}>
           CDP Port
           <input
@@ -321,7 +378,13 @@ export default function GeminiPage() {
             type="number"
             style={{ width: 82, fontSize: 12 }}
             value={cdpPort}
-            onChange={(e) => setCdpPort(Number(e.target.value) || 9225)}
+            onChange={(e) => {
+              const p = Number(e.target.value) || 9225;
+              setPortInitialized(true);
+              setCdpPort(p);
+              const found = accounts.find((a) => a.port === p);
+              if (found) setProfileName(found.profile);
+            }}
           />
         </label>
         <button className="btn btn-ghost btn-sm" onClick={loadAll} disabled={loading || busy}>
@@ -330,7 +393,7 @@ export default function GeminiPage() {
       </div>
 
       {error && (
-        <div style={{ margin: '12px 20px 0', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-bg-elevated)', border: '1px solid var(--color-status-red)', color: 'var(--color-status-red)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ margin: '12px 20px 0', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-bg-elevated)', border: '1px solid var(--color-status-red)', color: 'var(--color-status-red)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
           <XCircle size={14} />
           <span style={{ flex: 1, whiteSpace: 'pre-wrap' }}>{error}</span>
           <button className="btn btn-ghost btn-sm" onClick={() => setError(null)}><X size={12} /></button>
@@ -338,14 +401,15 @@ export default function GeminiPage() {
       )}
 
       {notice && (
-        <div style={{ margin: '12px 20px 0', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-bg-elevated)', border: '1px solid var(--color-status-green)', color: 'var(--color-status-green)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ margin: '12px 20px 0', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-bg-elevated)', border: '1px solid var(--color-status-green)', color: 'var(--color-status-green)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
           <CheckCircle2 size={14} />
           <span style={{ flex: 1 }}>{notice}</span>
           <button className="btn btn-ghost btn-sm" onClick={() => setNotice(null)}><X size={12} /></button>
         </div>
       )}
 
-      <div style={{ flex: 1, overflow: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 20 }} className="scrollbar-thin">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {/* Registered Gemini Web Accounts */}
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
@@ -353,7 +417,7 @@ export default function GeminiPage() {
               Gemini Web Accounts ({accounts.length})
             </strong>
             <span style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
-              Each account uses an isolated Chrome profile and auto-assigned CDP port (9225+).
+              Each account uses an isolated Chrome profile and auto-assigned CDP port (9225+). Click an account to switch.
             </span>
           </div>
           {accounts.length === 0 ? (
@@ -369,6 +433,7 @@ export default function GeminiPage() {
                 return (
                   <div
                     key={acc.profile}
+                    onClick={() => { if (!active && !busy) selectAccount(acc); }}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -378,9 +443,15 @@ export default function GeminiPage() {
                       borderRadius: 'var(--radius-md)',
                       border: `1px solid ${active ? 'var(--color-accent)' : 'var(--color-border-default)'}`,
                       background: active ? 'var(--color-bg-elevated)' : 'transparent',
+                      cursor: active ? 'default' : 'pointer',
                       fontSize: 12,
                     }}
                   >
+                    {acc.label && (
+                      <span className="badge badge-amber" style={{ fontSize: 11 }}>
+                        {acc.label}
+                      </span>
+                    )}
                     <strong style={{ color: 'var(--color-text-primary)', minWidth: 140 }}>
                       {acc.email || acc.profile}
                     </strong>
@@ -401,28 +472,34 @@ export default function GeminiPage() {
                     </span>
                     <div style={{ flex: 1 }} />
                     <button
-                      className="btn btn-ghost btn-sm"
+                      className={active ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
                       disabled={busy || active}
-                      onClick={() => {
-                        setCdpPort(acc.port);
-                        setProfileName(acc.profile);
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        selectAccount(acc);
                       }}
                     >
-                      {active ? 'Selected' : 'Select'}
+                      {active ? 'Active' : 'Switch'}
                     </button>
                     {!acc.isDefault && (
                       <button
                         className="btn btn-ghost btn-sm"
                         disabled={busy}
-                        onClick={() => handleSetDefaultAccount(acc.profile)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSetDefaultAccount(acc.profile);
+                        }}
                       >
                         Set Default
                       </button>
                     )}
                     <button
-                      className="btn btn-primary btn-sm"
+                      className="btn btn-ghost btn-sm"
                       disabled={busy}
-                      onClick={() => handleOpenLogin({ profile: acc.profile, port: acc.port })}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenLogin({ profile: acc.profile, port: acc.port });
+                      }}
                     >
                       {reachable ? 'Focus / Check' : 'Open Browser'}
                     </button>
@@ -671,6 +748,7 @@ export default function GeminiPage() {
             )}
           </div>
         )}
+        </div>
       </div>
     </div>
   );

@@ -20,6 +20,7 @@
  */
 
 import { CDPSession, httpGetJSON } from './browser-control';
+import { buildDraggableOverlayHelperJs } from './browser-overlay-drag';
 
 export type BannerStatusKind = 'ok' | 'err' | 'default';
 export type BannerTheme = 'dark' | 'warning' | 'info';
@@ -103,11 +104,14 @@ interface CDPTarget {
  * Build the per-banner doc-init script. Embeds the config via
  * `JSON.stringify` so caller-controlled text/URLs are safely escaped.
  */
-function buildBannerScript(config: BannerConfig): string {
+export function buildBannerScript(config: BannerConfig): string {
   const cfgJSON = JSON.stringify(config);
+  const dragHelper = buildDraggableOverlayHelperJs();
   return `(function() {
   var CFG = ${cfgJSON};
   var DOM_ID = '__lm-assist-banner-' + CFG.id;
+  var dismissed = false;
+  ${dragHelper}
 
   function hostMatches(host, pattern) {
     if (!pattern || pattern === '*') return true;
@@ -136,30 +140,67 @@ function buildBannerScript(config: BannerConfig): string {
     var T = THEMES[themeKey] || THEMES['dark'];
     var el = document.createElement('div');
     el.id = DOM_ID;
-    el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;'
-      + 'background:' + T.bg + ';color:' + T.fg + ';padding:10px 44px 10px 18px;'
+    el.setAttribute('data-lm-movable', '1');
+    el.style.cssText = 'position:fixed;top:12px;left:12px;z-index:2147483647;'
+      + 'max-width:min(540px,calc(100vw - 24px));box-sizing:border-box;'
+      + 'background:' + T.bg + ';color:' + T.fg + ';padding:8px 12px;'
       + 'font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;font-size:13px;'
-      + 'line-height:1.5;border-bottom:2px solid ' + T.accent + ';'
-      + 'box-shadow:0 4px 14px rgba(0,0,0,.35);';
+      + 'line-height:1.45;border:1px solid rgba(255,255,255,.16);'
+      + 'border-left:3px solid ' + T.accent + ';border-radius:10px;'
+      + 'box-shadow:0 8px 24px rgba(0,0,0,.45);';
+
+    var header = document.createElement('div');
+    header.className = 'lm-banner-header';
+    header.title = 'Drag to move';
+    header.style.cssText = 'display:flex;align-items:center;gap:8px;';
+
+    var grip = document.createElement('span');
+    grip.className = 'lm-banner-grip';
+    grip.textContent = '\\u283f';
+    grip.style.cssText = 'opacity:.6;font-size:13px;letter-spacing:1px;flex-shrink:0;user-select:none;';
+    header.appendChild(grip);
+
+    var title = document.createElement('strong');
+    title.style.cssText = 'color:' + T.accent + ';font-size:13.5px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    title.textContent = CFG.title || '';
+    header.appendChild(title);
+
+    var controls = document.createElement('div');
+    controls.style.cssText = 'display:flex;align-items:center;gap:2px;flex-shrink:0;';
+
+    var collapseBtn = document.createElement('button');
+    collapseBtn.type = 'button';
+    collapseBtn.className = 'lm-banner-collapse';
+    collapseBtn.style.cssText = 'background:none;border:none;color:' + T.fg + ';cursor:pointer;'
+      + 'font-size:16px;line-height:1;padding:2px 6px;border-radius:4px;opacity:.75;';
+    collapseBtn.textContent = '\\u2212';
+    collapseBtn.title = 'Minimize banner';
+    controls.appendChild(collapseBtn);
 
     if (CFG.closable !== false) {
       var btn = document.createElement('button');
-      btn.style.cssText = 'position:absolute;top:6px;right:12px;background:none;border:none;'
-        + 'color:' + T.fg + ';cursor:pointer;font-size:18px;opacity:.7;';
+      btn.type = 'button';
+      btn.className = 'lm-banner-close';
+      btn.style.cssText = 'background:none;border:none;color:' + T.fg + ';cursor:pointer;'
+        + 'font-size:18px;line-height:1;padding:2px 6px;border-radius:4px;opacity:.75;';
       btn.textContent = '\\u00d7';
       btn.title = 'Dismiss banner';
-      btn.addEventListener('click', function() {
+      btn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        dismissed = true;
         var n = document.getElementById(DOM_ID);
         if (n) n.remove();
         if (window.__lmAssistBanners) delete window.__lmAssistBanners[CFG.id];
       });
-      el.appendChild(btn);
+      controls.appendChild(btn);
     }
 
-    var title = document.createElement('strong');
-    title.style.cssText = 'color:' + T.accent + ';font-size:14px;';
-    title.textContent = CFG.title || '';
-    el.appendChild(title);
+    header.appendChild(controls);
+    el.appendChild(header);
+
+    var body = document.createElement('div');
+    body.className = 'lm-banner-body';
+    body.style.cssText = 'margin-top:4px;';
 
     var statusP = document.createElement('p');
     statusP.className = 'lm-banner-status';
@@ -168,19 +209,27 @@ function buildBannerScript(config: BannerConfig): string {
                     : T.fg;
     statusP.style.cssText = 'margin:2px 0;color:' + statusColor + ';';
     statusP.textContent = statusText || '';
-    el.appendChild(statusP);
+    body.appendChild(statusP);
 
     if (CFG.note) {
       var noteP = document.createElement('p');
-      noteP.style.cssText = 'margin:2px 0;color:' + T.small + ';font-size:11.5px;';
+      noteP.style.cssText = 'margin:2px 0 0;color:' + T.small + ';font-size:11.5px;';
       noteP.textContent = CFG.note;
-      el.appendChild(noteP);
+      body.appendChild(noteP);
     }
 
+    el.appendChild(body);
     (document.body || document.documentElement).appendChild(el);
+
+    makeLmOverlayMovable(el, {
+      storageKey: '__lm_assist_banner_pos_' + CFG.id,
+      collapseBtn: collapseBtn,
+      bodyEl: body,
+    });
   }
 
   function install() {
+    if (dismissed) return;
     if (urlMatches()) {
       build(CFG.theme || 'dark', CFG.status || '', CFG.statusKind || 'default');
       return;
@@ -212,6 +261,7 @@ function buildBannerScript(config: BannerConfig): string {
     config: CFG,
     setStatus: setStatus,
     remove: function() {
+      dismissed = true;
       var n = document.getElementById(DOM_ID);
       if (n) n.remove();
       delete window.__lmAssistBanners[CFG.id];
@@ -226,7 +276,7 @@ function buildBannerScript(config: BannerConfig): string {
 
   // Re-install if claude.ai's SPA wipes our node during a route change.
   var mo = new MutationObserver(function() {
-    if (urlMatches() && !document.getElementById(DOM_ID)) install();
+    if (!dismissed && urlMatches() && !document.getElementById(DOM_ID)) install();
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
 })();`;

@@ -18,6 +18,8 @@
  *      reads back the completed turn via `hNvQHb`.
  */
 
+import { buildDraggableOverlayHelperJs } from './browser-overlay-drag';
+
 const CONV_HEX_RE = /^[a-f0-9]{8,32}$/i;
 const RPC_ID_RE = /^[A-Za-z0-9]{4,12}$/;
 
@@ -819,46 +821,85 @@ function buildOverlayHelpers(showOverlay: boolean) {
     }
     var prev = document.getElementById('__lm-assist-via-overlay');
     if (prev) prev.remove();
+    ${buildDraggableOverlayHelperJs()}
     var el = document.createElement('div');
     el.id = '__lm-assist-via-overlay';
+    el.setAttribute('data-lm-movable', '1');
     var styleEl = document.createElement('style');
     styleEl.textContent = ''
-      + '#__lm-assist-via-overlay { position: fixed; top: 0; left: 0; right: 0; z-index: 2147483647;'
-      + ' background: #1a1d29; color: #f8f9fb; padding: 10px 44px 10px 18px;'
+      + '#__lm-assist-via-overlay { position: fixed; top: 12px; left: 12px; z-index: 2147483647;'
+      + ' max-width: min(540px, calc(100vw - 24px)); box-sizing: border-box;'
+      + ' background: #1a1d29; color: #f8f9fb; padding: 8px 12px;'
       + ' font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; font-size: 13px;'
-      + ' line-height: 1.5; border-bottom: 2px solid #60a5fa; box-shadow: 0 4px 14px rgba(0,0,0,.35); }'
-      + '#__lm-assist-via-overlay strong { color: #60a5fa; font-size: 14px; }'
+      + ' line-height: 1.45; border: 1px solid rgba(255,255,255,.16); border-left: 3px solid #60a5fa;'
+      + ' border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.45); }'
+      + '#__lm-assist-via-overlay .lm-hdr { display: flex; align-items: center; gap: 8px; }'
+      + '#__lm-assist-via-overlay .lm-grip { opacity: .6; font-size: 13px; flex-shrink: 0; user-select: none; }'
+      + '#__lm-assist-via-overlay strong { color: #60a5fa; font-size: 13.5px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }'
+      + '#__lm-assist-via-overlay .lm-ctrls { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }'
+      + '#__lm-assist-via-overlay .lm-body { margin-top: 4px; }'
       + '#__lm-assist-via-overlay p { margin: 2px 0; }'
       + '#__lm-assist-via-overlay .lm-small { color: #b8bcc7; font-size: 11.5px; }'
-      + '#__lm-assist-via-overlay .lm-close { position: absolute; top: 6px; right: 12px;'
-      + ' background: none; border: none; color: #f8f9fb; cursor: pointer; font-size: 18px; opacity: .7; }'
-      + '#__lm-assist-via-overlay .lm-close:hover { opacity: 1; }'
+      + '#__lm-assist-via-overlay .lm-btn { background: none; border: none; color: #f8f9fb; cursor: pointer; font-size: 17px; line-height: 1; padding: 2px 6px; border-radius: 4px; opacity: .75; }'
+      + '#__lm-assist-via-overlay .lm-btn:hover { opacity: 1; }'
       + '#__lm-assist-via-overlay .lm-ok { color: #4ade80; }'
       + '#__lm-assist-via-overlay .lm-err { color: #f87171; }';
     el.appendChild(styleEl);
 
-    var btnClose = document.createElement('button');
-    btnClose.className = 'lm-close';
-    btnClose.textContent = '\\u00d7';
-    btnClose.title = 'Dismiss banner (does NOT cancel the in-progress request)';
-    btnClose.addEventListener('click', function() { if (window.__lmAssistViaOverlay) window.__lmAssistViaOverlay.tearDown(); });
-    el.appendChild(btnClose);
+    var hdr = document.createElement('div');
+    hdr.className = 'lm-hdr';
+    hdr.title = 'Drag to move';
+
+    var grip = document.createElement('span');
+    grip.className = 'lm-grip';
+    grip.textContent = '\\u283f';
+    hdr.appendChild(grip);
 
     var title = document.createElement('strong');
     title.textContent = 'lm-assist · running Gemini Web prompt in this tab';
-    el.appendChild(title);
+    hdr.appendChild(title);
+
+    var ctrls = document.createElement('div');
+    ctrls.className = 'lm-ctrls';
+
+    var btnCollapse = document.createElement('button');
+    btnCollapse.type = 'button';
+    btnCollapse.className = 'lm-btn lm-collapse';
+    btnCollapse.textContent = '\\u2212';
+    btnCollapse.title = 'Minimize banner';
+    ctrls.appendChild(btnCollapse);
+
+    var btnClose = document.createElement('button');
+    btnClose.type = 'button';
+    btnClose.className = 'lm-btn lm-close';
+    btnClose.textContent = '\\u00d7';
+    btnClose.title = 'Dismiss banner (does NOT cancel the in-progress request)';
+    btnClose.addEventListener('click', function(e) { e.stopPropagation(); if (window.__lmAssistViaOverlay) window.__lmAssistViaOverlay.tearDown(); });
+    ctrls.appendChild(btnClose);
+
+    hdr.appendChild(ctrls);
+    el.appendChild(hdr);
+
+    var body = document.createElement('div');
+    body.className = 'lm-body';
 
     var statusP = document.createElement('p');
     statusP.id = '__lm-assist-via-status';
     statusP.textContent = 'Sending prompt to Gemini…';
-    el.appendChild(statusP);
+    body.appendChild(statusP);
 
     var noteP = document.createElement('p');
     noteP.className = 'lm-small';
     noteP.textContent = "A Gemini prompt is running in this tab. Please don't navigate away or close this tab until it finishes.";
-    el.appendChild(noteP);
+    body.appendChild(noteP);
 
+    el.appendChild(body);
     (document.body || document.documentElement).appendChild(el);
+    makeLmOverlayMovable(el, {
+      storageKey: '__lm_assist_overlay_pos_gemini_via',
+      collapseBtn: btnCollapse,
+      bodyEl: body,
+    });
 
     function setStatus(text, kind) {
       var p = document.getElementById('__lm-assist-via-status');
