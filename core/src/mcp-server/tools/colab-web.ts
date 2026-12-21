@@ -1,7 +1,7 @@
 /**
  * Multi-account Google Colab Web CDP MCP tools (`colab` category):
- *   - `colab_web_query`  (read)  — accounts, status, sessions, usage, ssh-status
- *   - `colab_web_mutate` (write) — open, connect, change-runtime, disconnect, exec-cell, ssh-setup
+ *   - `colab_web_query`  (read)  — accounts, credits, status, sessions, usage, ssh-status
+ *   - `colab_web_mutate` (write) — open, connect, change-runtime, disconnect, exec-cell, ssh-setup, ssh-exec
  */
 
 import { ok, err, workerGetRaw, workerPostRaw, type McpToolResult } from './_passthrough';
@@ -37,7 +37,7 @@ function pickDefined(a: Record<string, unknown>, keys: string[]): Record<string,
 // Keep descriptions/schemas concise to stay within the 330 KB catalog budget.
 export const colabWebQueryToolDef = {
   name: 'colab_web_query',
-  description: 'Read multi-account Colab Web status via CDP (9225+): accounts, status, sessions, usage, ssh-status. Read-only.',
+  description: 'Read multi-account Colab Web (9225+): accounts, credits (CCU balance/rate/GPUs), status, sessions, usage, ssh-status. Read-only.',
   annotations: { readOnlyHint: true },
   inputSchema: {
     type: 'object' as const,
@@ -54,7 +54,7 @@ export const colabWebQueryToolDef = {
 
 export const colabWebMutateToolDef = {
   name: 'colab_web_mutate',
-  description: 'Control Colab Web via CDP: open, connect, change-runtime (cpu/t4/l4/g4/a100/h100/v5e-1/v6e-1), disconnect, exec-cell, ssh-setup. WRITE.',
+  description: 'Control multi-account Colab Web: open, connect, change-runtime (GPU/TPU+connectAfter/sshAfter), disconnect, exec-cell, ssh-setup, ssh-exec. WRITE.',
   annotations: { readOnlyHint: false },
   inputSchema: {
     type: 'object' as const,
@@ -64,11 +64,17 @@ export const colabWebMutateToolDef = {
       port: { type: 'number' },
       createNew: { type: 'boolean' },
       notebookUrl: { type: 'string' },
-      accelerator: { type: 'string' },
+      accelerator: { type: 'string', description: 'cpu|t4|l4|g4|a100|h100|v5e-1|v6e-1' },
+      gpu: { type: 'string' },
       highRam: { type: 'boolean' },
+      connectAfter: { type: 'boolean' },
+      sshAfter: { type: 'boolean' },
       deleteRuntime: { type: 'boolean' },
       all: { type: 'boolean' },
       code: { type: 'string' },
+      command: { type: 'string' },
+      cwd: { type: 'string' },
+      host: { type: 'string' },
       provider: { type: 'string', enum: ['cloudflared', 'ngrok'] },
       publicKey: { type: 'string' },
       autoConnect: { type: 'boolean' },
@@ -96,12 +102,18 @@ export async function handleColabWebMutate(args: Record<string, unknown>): Promi
   if (!(COLAB_WEB_WRITE_ACTIONS as readonly string[]).includes(action)) {
     return err(`colab_web_mutate action must be one of: ${COLAB_WEB_WRITE_ACTIONS.join(', ')}`);
   }
-  const route = action === 'ssh-setup' ? '/colab-web/ssh/setup' : `/colab-web/${action}`;
+  const route =
+    action === 'ssh-setup'
+      ? '/colab-web/ssh/setup'
+      : action === 'ssh-exec'
+        ? '/colab-web/ssh/exec'
+        : `/colab-web/${action}`;
   const raw = await workerPostRaw(
     route,
     pickDefined(args, [
-      'account', 'port', 'createNew', 'notebookUrl', 'accelerator', 'highRam',
-      'deleteRuntime', 'all', 'code', 'provider', 'publicKey', 'autoConnect', 'timeoutMs',
+      'account', 'port', 'createNew', 'notebookUrl', 'accelerator', 'gpu', 'highRam',
+      'connectAfter', 'sshAfter', 'deleteRuntime', 'all', 'code', 'command', 'cwd',
+      'host', 'provider', 'publicKey', 'autoConnect', 'timeoutMs',
     ]),
   );
   if (!raw.success || raw.data === undefined) return err(fmtErr(raw));

@@ -12,15 +12,22 @@
  * APIs so it works identically in English, Chinese, and other UI locales.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { evalInTab, httpPutJSON, listTargets, navigateTab, type CDPTarget } from '../utils/browser-control';
 import { listGeminiAccounts, resolveGeminiAccountPort } from '../utils/gemini-web-accounts';
+import {
+  clearColabSshEntry,
+  getColabSshEntry,
+  listColabSshEntries,
+  saveColabSshEntry,
+} from './colab-ssh-store';
 
 export const COLAB_WEB_READ_ACTIONS = [
   'accounts',
+  'credits',
   'status',
   'sessions',
   'usage',
@@ -34,6 +41,7 @@ export const COLAB_WEB_WRITE_ACTIONS = [
   'disconnect',
   'exec-cell',
   'ssh-setup',
+  'ssh-exec',
 ] as const;
 
 export type ColabWebReadAction = (typeof COLAB_WEB_READ_ACTIONS)[number];
@@ -127,7 +135,28 @@ export function validateSshPublicKey(key: string): string | null {
   return PUBKEY_PREFIX_RE.test(trimmed) ? trimmed : null;
 }
 
-function resolveDefaultPublicKey(): string | null {
+const SSH_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$/;
+
+/** Validate an SSH hostname/IP strictly (rejects flags, whitespace, shell chars). */
+export function validateSshHost(raw: string): string | null {
+  const s = raw.trim();
+  return SSH_HOST_RE.test(s) ? s : null;
+}
+
+/** POSIX single-quote wrapper for remote `cd -- '...' && <command>`. */
+export function buildRemoteSshCommand(command: string, cwd?: string): string {
+  if (!cwd || !cwd.trim()) return command;
+  const escaped = cwd.replace(/'/g, `'\\''`);
+  return `cd -- '${escaped}' && ${command}`;
+}
+
+function truncateUtf8(buf: Buffer | string, maxBytes: number): { text: string; truncated: boolean } {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8');
+  if (b.length <= maxBytes) return { text: b.toString('utf8'), truncated: false };
+  return { text: b.subarray(0, maxBytes).toString('utf8'), truncated: true };
+}
+
+function resolveDefaultKeyPair(): { publicKey: string; privateKeyPath: string | null } | null {
   const sshDir = path.join(os.homedir(), '.ssh');
   if (!fs.existsSync(sshDir)) return null;
   const preferred = ['id_ed25519.pub', 'id_ecdsa.pub', 'id_rsa.pub'];
@@ -143,14 +172,45 @@ function resolveDefaultPublicKey(): string | null {
   }
   for (const name of candidates) {
     try {
-      const content = fs.readFileSync(path.join(sshDir, name), 'utf-8');
-      const ok = validateSshPublicKey(content);
-      if (ok) return ok;
+      const pubFile = path.join(sshDir, name);
+      const ok = validateSshPublicKey(fs.readFileSync(pubFile, 'utf-8'));
+      if (ok) {
+        const privCandidate = pubFile.slice(0, -4);
+        return { publicKey: ok, privateKeyPath: fs.existsSync(privCandidate) ? privCandidate : null };
+      }
     } catch {
       /* skip unreadable */
     }
   }
   return null;
+}
+
+function runSshOnce(
+  args: string[],
+  timeoutMs: number,
+  maxOutputBytes: number,
+): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean; truncated: boolean }> {
+  return new Promise((resolve) => {
+    execFile(
+      'ssh',
+      args,
+      { timeout: timeoutMs, maxBuffer: Math.max(maxOutputBytes * 2, 1024 * 1024), windowsHide: true },
+      (err, stdout, stderr) => {
+        const e = err as (NodeJS.ErrnoException & { killed?: boolean; code?: number | string }) | null;
+        const timedOut = Boolean(e?.killed);
+        const exitCode = e ? (typeof e.code === 'number' ? e.code : (timedOut ? 124 : 255)) : 0;
+        const outT = truncateUtf8(stdout || '', maxOutputBytes);
+        const errT = truncateUtf8(stderr || (e && typeof e.code === 'string' ? e.message : ''), maxOutputBytes);
+        resolve({
+          exitCode,
+          stdout: outT.text,
+          stderr: errT.text,
+          timedOut,
+          truncated: outT.truncated || errT.truncated,
+        });
+      },
+    );
+  });
 }
 
 function hasLocalCloudflared(): boolean {
@@ -380,6 +440,31 @@ async function waitForNotebookReady(port: number, tabId: string, timeoutMs = 25_
   return false;
 }
 
+/** Strip secret proxy credentials (`runtimeProxyInfo.token`, etc.) from `/tun/m/assignments`. */
+export function sanitizeColabAssignments(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  const SAFE_KEYS = [
+    'endpoint',
+    'variant',
+    'machineShape',
+    'accelerator',
+    'runtimeVersion',
+    'outcome',
+    'idleTime',
+    'sub',
+    'subTier',
+  ] as const;
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const clean: Record<string, unknown> = {};
+      for (const k of SAFE_KEYS) {
+        if (item[k] !== undefined) clean[k] = item[k];
+      }
+      return clean;
+    });
+}
+
 async function readTabStatus(port: number, tab: CDPTarget): Promise<Record<string, unknown>> {
   const ev = await evalInTab(port, tab.id, {
     expression: `(async () => {
@@ -421,6 +506,9 @@ async function readTabStatus(port: number, tab: CDPTarget): Promise<Record<strin
       try { connected = Boolean(k && k.isConnected ? k.isConnected() : false); } catch {}
       let kernelState = null;
       try { kernelState = k && k.getState ? k.getState() : null; } catch {}
+      const safeAsgList = asgList
+        .filter((a) => a && typeof a === 'object')
+        .map(({ runtimeProxyInfo, ...rest }) => rest);
       return {
         url: location.href,
         title: document.title,
@@ -429,7 +517,7 @@ async function readTabStatus(port: number, tab: CDPTarget): Promise<Record<strin
         kernelState,
         endpoint,
         runtime,
-        assignments: asgList,
+        assignments: safeAsgList,
         rawCcu: Array.isArray(ccu) ? ccu : null,
       };
     })()`,
@@ -448,7 +536,7 @@ async function readTabStatus(port: number, tab: CDPTarget): Promise<Record<strin
     kernelState: r.kernelState,
     endpoint: r.endpoint,
     runtime: r.runtime ?? null,
-    assignments: r.assignments,
+    assignments: sanitizeColabAssignments(r.assignments),
     usage: ccu,
   };
 }
@@ -728,32 +816,96 @@ export async function colabWebAction(
   const account = optStr('account');
   const profile = optStr('profile');
 
-  if (action === 'accounts') {
+  if (action === 'accounts' || action === 'credits') {
     const probe = params.probe !== false && params.probe !== '0' && params.probe !== 'false';
     const openIfMissing = params.openIfMissing === true || params.openIfMissing === '1' || params.openIfMissing === 'true';
     const { defaultProfile, accounts } = listGeminiAccounts();
-    if (!probe) return { ok: true, data: { defaultProfile, accounts } };
+    const sshEntries = listColabSshEntries();
+    if (!probe && action === 'accounts') return { ok: true, data: { defaultProfile, accounts } };
     const rows = await Promise.all(
       accounts.map(async (acc) => {
+        const sshMeta = sshEntries[acc.profile.toLowerCase()] ?? null;
+        if (!probe) {
+          return {
+            profile: acc.profile,
+            email: acc.email,
+            label: acc.label,
+            port: acc.port,
+            isDefault: acc.isDefault,
+            sshHost: sshMeta?.host ?? null,
+            sshProvider: sshMeta?.provider ?? null,
+          };
+        }
         const tabRes = openIfMissing
           ? await ensureColabTab(acc.port, { openIfMissing: true })
           : await listColabTab(acc.port);
         if (!tabRes.ok) {
-          return { ...acc, colab: { reachable: false, tabOpen: false, error: tabRes.code } };
+          return action === 'credits'
+            ? { profile: acc.profile, email: acc.email, label: acc.label, port: acc.port, isDefault: acc.isDefault, reachable: false, tabOpen: false, error: tabRes.code, sshHost: sshMeta?.host ?? null }
+            : { ...acc, sshHost: sshMeta?.host ?? null, colab: { reachable: false, tabOpen: false, error: tabRes.code } };
         }
         if (!tabRes.tab) {
-          return { ...acc, colab: { reachable: true, tabOpen: false, connected: false } };
+          return action === 'credits'
+            ? { profile: acc.profile, email: acc.email, label: acc.label, port: acc.port, isDefault: acc.isDefault, reachable: true, tabOpen: false, connected: false, sshHost: sshMeta?.host ?? null }
+            : { ...acc, sshHost: sshMeta?.host ?? null, colab: { reachable: true, tabOpen: false, connected: false } };
         }
         const st = await readTabStatus(acc.port, tabRes.tab);
-        return { ...acc, colab: { reachable: true, tabOpen: true, ...st } };
+        if (action === 'credits') {
+          const u = (st.usage as ColabWebCcuInfo | undefined) ?? parseColabCcuJson(null);
+          return {
+            profile: acc.profile,
+            email: acc.email,
+            label: acc.label,
+            port: acc.port,
+            isDefault: acc.isDefault,
+            reachable: true,
+            tabOpen: true,
+            connected: Boolean(st.connected),
+            endpoint: st.endpoint ?? null,
+            runtime: st.runtime ?? null,
+            computeUnitsBalance: u.computeUnitsBalance,
+            usageRatePerHour: u.usageRatePerHour,
+            activeAssignments: u.activeAssignments,
+            eligibleGpus: u.eligibleGpus,
+            ineligibleGpus: u.ineligibleGpus,
+            eligibleTpus: u.eligibleTpus,
+            sshHost: sshMeta?.host ?? null,
+            sshProvider: sshMeta?.provider ?? null,
+          };
+        }
+        return { ...acc, sshHost: sshMeta?.host ?? null, colab: { reachable: true, tabOpen: true, ...st } };
       }),
     );
+    if (action === 'credits') {
+      const rArr = rows as Array<{ computeUnitsBalance?: number | null; usageRatePerHour?: number | null; activeAssignments?: number | null }>;
+      const totalCcu = Number(rArr.reduce((s, r) => s + (r.computeUnitsBalance ?? 0), 0).toFixed(2));
+      const totalRate = Number(rArr.reduce((s, r) => s + (r.usageRatePerHour ?? 0), 0).toFixed(2));
+      const totalActive = rArr.reduce((s, r) => s + (r.activeAssignments ?? 0), 0);
+      return {
+        ok: true,
+        data: {
+          defaultProfile,
+          totals: {
+            accounts: rows.length,
+            computeUnitsBalance: totalCcu,
+            usageRatePerHour: totalRate,
+            activeAssignments: totalActive,
+          },
+          accounts: rows,
+        },
+      };
+    }
     return { ok: true, data: { defaultProfile, accounts: rows } };
   }
 
   const resolved = resolveGeminiAccountPort({ port: rawPort, account, profile });
   if (!resolved.ok) return resolved;
   const port = resolved.port;
+  const profileKey =
+    resolved.profile ||
+    resolved.account?.profile ||
+    listGeminiAccounts().accounts.find((a) => a.port === port)?.profile ||
+    `port-${port}`;
 
   switch (action) {
     case 'status':
@@ -762,9 +914,24 @@ export async function colabWebAction(
       const tabRes = await ensureColabTab(port, { openIfMissing: params.openIfMissing !== false });
       if (!tabRes.ok) return tabRes;
       const st = await readTabStatus(port, tabRes.tab);
-      if (action === 'sessions') return { ok: true, data: { port, account: resolved.profile, assignments: st.assignments, connected: st.connected, endpoint: st.endpoint, url: st.url } };
-      if (action === 'usage') return { ok: true, data: { port, account: resolved.profile, ...(st.usage as Record<string, unknown>) } };
-      return { ok: true, data: { port, account: resolved.profile, ...st } };
+      const sshMeta = getColabSshEntry(profileKey);
+      if (action === 'sessions') {
+        return {
+          ok: true,
+          data: {
+            port,
+            account: profileKey,
+            assignments: st.assignments,
+            connected: st.connected,
+            endpoint: st.endpoint,
+            runtime: st.runtime,
+            url: st.url,
+            sshHost: sshMeta?.host ?? null,
+          },
+        };
+      }
+      if (action === 'usage') return { ok: true, data: { port, account: profileKey, ...(st.usage as Record<string, unknown>) } };
+      return { ok: true, data: { port, account: profileKey, ...st, ssh: sshMeta } };
     }
 
     case 'open': {
@@ -772,21 +939,49 @@ export async function colabWebAction(
       const tabRes = await ensureColabTab(port, { openIfMissing: true, url: optStr('url') || optStr('notebookUrl'), createNew });
       if (!tabRes.ok) return tabRes;
       const st = await readTabStatus(port, tabRes.tab);
-      return { ok: true, data: { port, account: resolved.profile, ...st } };
+      return { ok: true, data: { port, account: profileKey, ...st } };
     }
 
     case 'change-runtime': {
-      const tabRes = await ensureColabTab(port, { openIfMissing: true, url: optStr('notebookUrl') });
+      const tabRes = await ensureColabTab(port, { openIfMissing: true, url: optStr('notebookUrl'), createNew: params.createNew === true });
       if (!tabRes.ok) return tabRes;
       await waitForNotebookReady(port, tabRes.tab.id, 20_000);
+      const accel = optStr('accelerator') ?? optStr('gpu') ?? optStr('runtimeType');
       const cr = await changeRuntimeInTab(port, tabRes.tab.id, {
-        accelerator: optStr('accelerator') ?? optStr('runtimeType'),
+        accelerator: accel,
         highRam: typeof params.highRam === 'boolean' ? params.highRam : undefined,
         language: optStr('language'),
         runtimeVersion: typeof params.runtimeVersion === 'string' ? params.runtimeVersion : undefined,
       });
       if (!cr.ok) return cr;
-      return { ok: true, data: { port, account: resolved.profile, ...cr.data } };
+      let connectData: Record<string, unknown> | null = null;
+      if (params.connectAfter === true || params.sshAfter === true) {
+        const conn = await colabWebAction('connect', { port, timeoutMs: optNum('timeoutMs') });
+        if (!conn.ok) return conn;
+        connectData = conn.data;
+      }
+      let sshData: Record<string, unknown> | null = null;
+      if (params.sshAfter === true) {
+        const sh = await colabWebAction('ssh-setup', {
+          port,
+          provider: params.provider,
+          publicKey: optStr('publicKey'),
+          ngrokAuthToken: optStr('ngrokAuthToken'),
+          timeoutMs: optNum('timeoutMs'),
+        });
+        if (!sh.ok) return sh;
+        sshData = sh.data;
+      }
+      return {
+        ok: true,
+        data: {
+          port,
+          account: profileKey,
+          ...cr.data,
+          ...(connectData ? { connection: connectData } : {}),
+          ...(sshData ? { ssh: sshData } : {}),
+        },
+      };
     }
 
     case 'connect': {
@@ -801,10 +996,11 @@ export async function colabWebAction(
       if (!ready) {
         return { ok: false, code: 'NO_NOTEBOOK', message: 'Colab notebook failed to initialize (open a writable notebook or pass createNew:true).' };
       }
+      const accel = optStr('accelerator') ?? optStr('gpu') ?? optStr('runtimeType');
       let runtimeChanged: Record<string, unknown> | null = null;
-      if (params.accelerator !== undefined || params.runtimeType !== undefined || params.highRam !== undefined || params.language !== undefined) {
+      if (accel !== undefined || params.highRam !== undefined || params.language !== undefined) {
         const cr = await changeRuntimeInTab(port, tabRes.tab.id, {
-          accelerator: optStr('accelerator') ?? optStr('runtimeType'),
+          accelerator: accel,
           highRam: typeof params.highRam === 'boolean' ? params.highRam : undefined,
           language: optStr('language'),
           runtimeVersion: typeof params.runtimeVersion === 'string' ? params.runtimeVersion : undefined,
@@ -834,13 +1030,24 @@ export async function colabWebAction(
         await sleep(2000);
         st = await readTabStatus(port, tabRes.tab);
       }
+      let sshData: Record<string, unknown> | null = null;
+      if (st.connected && params.sshAfter === true) {
+        const sh = await colabWebAction('ssh-setup', {
+          port,
+          provider: params.provider,
+          publicKey: optStr('publicKey'),
+          ngrokAuthToken: optStr('ngrokAuthToken'),
+        });
+        sshData = sh.ok ? sh.data : { ready: false, error: { code: sh.code, message: sh.message } };
+      }
       return {
         ok: true,
         data: {
           port,
-          account: resolved.profile,
+          account: profileKey,
           timedOut: !st.connected,
           ...(runtimeChanged ? { runtimeChanged } : {}),
+          ...(sshData ? { ssh: sshData } : {}),
           ...st,
         },
       };
@@ -856,14 +1063,14 @@ export async function colabWebAction(
         const asgs = Array.isArray(before.assignments) ? (before.assignments as Array<{ endpoint?: string }>) : [];
         const targets = explicitEndpoint ? [explicitEndpoint] : asgs.map((a) => a.endpoint).filter((e): e is string => Boolean(e));
         const unassigned = targets.length > 0 ? await unassignEndpoints(port, tabRes.tab.id, targets) : [];
-        // Ensure local kernel handle disconnects right away if it was bound to an unassigned endpoint.
         await evalInTab(port, tabRes.tab.id, {
           expression: `(() => { try { const k = window.colab?.global?.notebook?.kernel; if (k && k.disconnect) k.disconnect(true); } catch {} })()`,
           timeoutMs: 4000,
         }).catch(() => undefined);
         await sleep(600);
         const after = await readTabStatus(port, tabRes.tab);
-        return { ok: true, data: { port, account: resolved.profile, unassigned, connected: after.connected, assignments: after.assignments } };
+        if (params.all === true || !after.connected) clearColabSshEntry(profileKey);
+        return { ok: true, data: { port, account: profileKey, unassigned, connected: after.connected, assignments: after.assignments } };
       }
       await evalInTab(port, tabRes.tab.id, {
         expression: `(async () => {
@@ -881,7 +1088,8 @@ export async function colabWebAction(
       });
       await sleep(1500);
       const after = await readTabStatus(port, tabRes.tab);
-      return { ok: true, data: { port, account: resolved.profile, deleteRuntime, connected: after.connected, endpoint: after.endpoint, assignments: after.assignments } };
+      if (deleteRuntime || !after.connected) clearColabSshEntry(profileKey);
+      return { ok: true, data: { port, account: profileKey, deleteRuntime, connected: after.connected, endpoint: after.endpoint, assignments: after.assignments } };
     }
 
     case 'exec-cell': {
@@ -901,6 +1109,7 @@ export async function colabWebAction(
         return { ok: false, code: 'MISSING_NGROK_TOKEN', message: 'ngrokAuthToken is required when provider="ngrok".' };
       }
       let pubKey: string | null = null;
+      let privKeyPath: string | null = null;
       if (optStr('publicKey')) {
         pubKey = validateSshPublicKey(str('publicKey'));
         if (!pubKey) return { ok: false, code: 'INVALID_PUBLIC_KEY', message: 'publicKey must be a single-line OpenSSH public key (never a private key).' };
@@ -913,8 +1122,14 @@ export async function colabWebAction(
           return { ok: false, code: 'KEY_READ_FAILED', message: (e as Error).message };
         }
         if (!pubKey) return { ok: false, code: 'INVALID_PUBLIC_KEY', message: 'File does not contain a valid OpenSSH public key.' };
+        const privCandidate = kp.slice(0, -4);
+        if (fs.existsSync(privCandidate)) privKeyPath = privCandidate;
       } else {
-        pubKey = resolveDefaultPublicKey();
+        const pair = resolveDefaultKeyPair();
+        if (pair) {
+          pubKey = pair.publicKey;
+          privKeyPath = pair.privateKeyPath;
+        }
       }
       if (!pubKey) {
         return { ok: false, code: 'MISSING_PUBLIC_KEY', message: 'No SSH public key provided or found under ~/.ssh/*.pub.' };
@@ -925,7 +1140,7 @@ export async function colabWebAction(
           port,
           createNew: params.createNew === true,
           notebookUrl: optStr('notebookUrl'),
-          accelerator: optStr('accelerator'),
+          accelerator: optStr('accelerator') ?? optStr('gpu'),
           highRam: typeof params.highRam === 'boolean' ? params.highRam : undefined,
         });
         if (!conn.ok) return conn;
@@ -945,27 +1160,112 @@ export async function colabWebAction(
       if (!exec.ok) return exec;
       const out = exec.data.output;
       const host = out.match(/COLAB_SSH_HOST=([^\s\r\n]+)/)?.[1] ?? null;
-      const sshPort = out.match(/COLAB_SSH_PORT=(\d+)/)?.[1] ?? null;
+      const sshPortStr = out.match(/COLAB_SSH_PORT=(\d+)/)?.[1] ?? null;
+      const sshPort = sshPortStr ? Number(sshPortStr) : null;
       const ready = /COLAB_SSH_READY=1/.test(out);
       const localCloudflared = hasLocalCloudflared();
       const sshCommand = host
         ? provider === 'cloudflared'
           ? `ssh -o ProxyCommand="cloudflared access ssh --hostname %h" root@${host}`
-          : `ssh -p ${sshPort || '22'} root@${host}`
+          : `ssh -p ${sshPort || 22} root@${host}`
         : null;
+      if (ready && host) {
+        const st = await readTabStatus(port, tabRes.tab);
+        saveColabSshEntry({
+          profile: profileKey,
+          host,
+          provider,
+          sshPort,
+          sshKeyPath: privKeyPath,
+          endpoint: typeof st.endpoint === 'string' ? st.endpoint : null,
+        });
+      }
       return {
         ok: true,
         data: {
           port,
-          account: resolved.profile,
+          account: profileKey,
           provider,
           ready,
           host,
-          ...(sshPort ? { sshPort: Number(sshPort) } : {}),
+          ...(sshPort ? { sshPort } : {}),
           sshCommand,
           localCloudflaredInstalled: localCloudflared,
           timedOut: exec.data.timedOut,
           output: out.slice(-2000),
+        },
+      };
+    }
+
+    case 'ssh-exec': {
+      const command = str('command');
+      if (!command.trim()) return { ok: false, code: 'MISSING_COMMAND', message: 'command is required' };
+      const cached = getColabSshEntry(profileKey);
+      const rawHost = optStr('host') || cached?.host || '';
+      if (!rawHost) {
+        return {
+          ok: false,
+          code: 'NO_SSH_TUNNEL',
+          message: `No active SSH tunnel cached for "${profileKey}". Run ssh-setup first or pass host.`,
+        };
+      }
+      const host = validateSshHost(rawHost);
+      if (!host) {
+        return { ok: false, code: 'INVALID_SSH_HOST', message: `Invalid SSH host "${rawHost}".` };
+      }
+      const provider: 'cloudflared' | 'ngrok' =
+        params.provider === 'ngrok' || (!params.provider && cached?.provider === 'ngrok') ? 'ngrok' : 'cloudflared';
+      if (provider === 'cloudflared' && !hasLocalCloudflared()) {
+        return {
+          ok: false,
+          code: 'CLOUDFLARED_NOT_INSTALLED',
+          message: 'cloudflared is not installed on this host (install via winget install Cloudflare.cloudflared or pass a Linux node).',
+        };
+      }
+      const rawPortArg = optNum('sshPort');
+      const sshPort =
+        rawPortArg !== undefined && rawPortArg >= 1 && rawPortArg <= 65535
+          ? Math.floor(rawPortArg)
+          : (cached?.sshPort ?? null);
+      const keyPath = optStr('sshKeyPath') || cached?.sshKeyPath || resolveDefaultKeyPair()?.privateKeyPath || null;
+      const remoteCmd = buildRemoteSshCommand(command, optStr('cwd'));
+      const timeoutMs = optNum('timeoutMs') ? Math.min(Math.max(1000, Math.floor(optNum('timeoutMs') as number)), 300_000) : 60_000;
+      const maxOutputBytes = optNum('maxOutputBytes') ? Math.min(Math.max(256, Math.floor(optNum('maxOutputBytes') as number)), 131_072) : 65_536;
+      const nullHosts = process.platform === 'win32' ? 'NUL' : '/dev/null';
+      const args: string[] = [
+        ...(keyPath ? ['-i', keyPath] : []),
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', `UserKnownHostsFile=${nullHosts}`,
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=20',
+        ...(provider === 'cloudflared'
+          ? ['-o', 'ProxyCommand=cloudflared access ssh --hostname %h']
+          : (sshPort ? ['-p', String(sshPort)] : [])),
+        `root@${host}`,
+        remoteCmd,
+      ];
+
+      const started = Date.now();
+      let res = await runSshOnce(args, timeoutMs, maxOutputBytes);
+      // Fresh trycloudflare.com hostnames can take ~8-12s for DNS propagation.
+      if (provider === 'cloudflared' && params.retryDns !== false) {
+        let attempts = 0;
+        while (res.exitCode !== 0 && /no such host|could not resolve hostname/i.test(res.stderr) && attempts < 4 && Date.now() - started < timeoutMs) {
+          attempts += 1;
+          await sleep(4000);
+          res = await runSshOnce(args, Math.max(10_000, timeoutMs - (Date.now() - started)), maxOutputBytes);
+        }
+      }
+      return {
+        ok: true,
+        data: {
+          account: profileKey,
+          port,
+          provider,
+          host,
+          ...(sshPort ? { sshPort } : {}),
+          durationMs: Date.now() - started,
+          ...res,
         },
       };
     }
@@ -980,16 +1280,26 @@ export async function colabWebAction(
       if (!exec.ok) return exec;
       const out = exec.data.output;
       const host = out.match(/COLAB_SSH_HOST=([^\s\r\n]+)/)?.[1] ?? null;
+      const cached = getColabSshEntry(profileKey);
+      const effectiveHost = host || cached?.host || null;
+      const effectiveProvider = cached?.provider === 'ngrok' || (!/COLAB_CLOUDFLARED=1/.test(out) && /COLAB_NGROK=1/.test(out))
+        ? 'ngrok'
+        : 'cloudflared';
       return {
         ok: true,
         data: {
           port,
-          account: resolved.profile,
+          account: profileKey,
           sshdRunning: /COLAB_SSHD=1/.test(out),
           cloudflaredRunning: /COLAB_CLOUDFLARED=1/.test(out),
           ngrokRunning: /COLAB_NGROK=1/.test(out),
-          host,
-          sshCommand: host ? `ssh -o ProxyCommand="cloudflared access ssh --hostname %h" root@${host}` : null,
+          host: effectiveHost,
+          cached,
+          sshCommand: effectiveHost
+            ? effectiveProvider === 'ngrok'
+              ? `ssh -p ${cached?.sshPort || 22} root@${effectiveHost}`
+              : `ssh -o ProxyCommand="cloudflared access ssh --hostname %h" root@${effectiveHost}`
+            : null,
           localCloudflaredInstalled: hasLocalCloudflared(),
           output: out.trim(),
         },

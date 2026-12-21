@@ -123,14 +123,34 @@ Uses locale-independent Colab command IDs, Shadow DOM traversal, `/tun/m/assignm
 
 | Method | Path | MCP Action | Purpose |
 |---|---|---|---|
-| `GET` | `/colab-web/accounts` | `colab_web_query: accounts` | List all registered accounts + optional live Colab probe (`?probe=1\|0&openIfMissing=1\|0`). |
-| `GET` | `/colab-web/status` | `colab_web_query: status` | Full tab/kernel connection state, active assignments, and CCU balance (`?account=`). |
-| `GET` | `/colab-web/sessions` | `colab_web_query: sessions` | Active `/tun/m/assignments` + current tab endpoint. |
+| `GET` | `/colab-web/accounts` | `colab_web_query: accounts` | List all registered accounts + optional live Colab probe (`?probe=1\|0&openIfMissing=1\|0`) and cached `sshHost`. |
+| `GET` | `/colab-web/credits` | `colab_web_query: credits` | Aggregate CCU balance, burn rate/hr, active count, eligible GPUs/TPUs, runtime, and cached SSH host across all registered accounts (`totals` + `accounts`). |
+| `GET` | `/colab-web/status` | `colab_web_query: status` | Full tab/kernel connection state, active assignments, CCU balance, and cached `ssh` tunnel metadata (`?account=`). |
+| `GET` | `/colab-web/sessions` | `colab_web_query: sessions` | Active `/tun/m/assignments`, current tab endpoint, and cached `sshHost`. |
 | `GET` | `/colab-web/usage` | `colab_web_query: usage` | Compute-unit balance, hourly burn rate, active count, eligible GPUs/TPUs (`/tun/m/ccu-info`). |
-| `GET` | `/colab-web/ssh/status` | `colab_web_query: ssh-status` | Check `sshd`, `cloudflared`, and `ngrok` inside the connected runtime (cleans up temp cell). |
+| `GET` | `/colab-web/ssh/status` | `colab_web_query: ssh-status` | Check `sshd`, `cloudflared`, and `ngrok` inside the connected runtime alongside cached tunnel metadata (cleans up temp cell). |
 | `POST` | `/colab-web/open` | `colab_web_mutate: open` | Open/focus a Colab tab (`url?`, `createNew?`). |
-| `POST` | `/colab-web/connect` | `colab_web_mutate: connect` | Open/create notebook, optionally switch runtime first (`accelerator?`, `highRam?`), click Connect, wait for kernel. |
-| `POST` | `/colab-web/change-runtime` | `colab_web_mutate: change-runtime` | Switch hardware (`cpu`, `t4`, `l4`, `g4`, `a100`, `h100`, `v5e-1`, `v6e-1`), `highRam?`, `language?`, `runtimeVersion?`. Fails closed with `ACCELERATOR_UNAVAILABLE` if disabled for the account. |
-| `POST` | `/colab-web/disconnect` | `colab_web_mutate: disconnect` | Disconnect and delete runtime (`deleteRuntime: true` default), or pass `endpoint`/`all: true` to unassign via `/tun/m/unassign/<ep>`. |
+| `POST` | `/colab-web/connect` | `colab_web_mutate: connect` | Open/create notebook, optionally switch runtime first (`accelerator?` / `gpu?`, `highRam?`), click Connect, wait for kernel, and optionally run `sshAfter: true`. |
+| `POST` | `/colab-web/change-runtime` | `colab_web_mutate: change-runtime` | Switch hardware (`cpu`, `t4`, `l4`, `g4`, `a100`, `h100`, `v5e-1`, `v6e-1` via `accelerator` or `gpu` alias), `highRam?`, `language?`, `runtimeVersion?`, plus optional `connectAfter: true` / `sshAfter: true`. Fails closed with `ACCELERATOR_UNAVAILABLE` if disabled for the account. |
+| `POST` | `/colab-web/disconnect` | `colab_web_mutate: disconnect` | Disconnect and delete runtime (`deleteRuntime: true` default), or pass `endpoint`/`all: true` to unassign via `/tun/m/unassign/<ep>`. Clears the account's cached entry in `colab-ssh.json` when disconnected. |
 | `POST` | `/colab-web/exec-cell` | `colab_web_mutate: exec-cell` | Insert & execute a code cell in a writable connected notebook and return output. |
-| `POST` | `/colab-web/ssh/setup` | `colab_web_mutate: ssh-setup` | Start isolated key-only OpenSSH on `127.0.0.1:2229` (leaving Colab's default `sshd:2222` untouched; rejects private keys) + `cloudflared` (`--protocol http2`, waits for tunnel registration) or `ngrok` TCP tunnel, returning the ready `ssh` command. |
+| `POST` | `/colab-web/ssh/setup` | `colab_web_mutate: ssh-setup` | Start isolated key-only OpenSSH on `127.0.0.1:2229` (leaving Colab's default `sshd:2222` untouched; rejects private keys) + `cloudflared` (`--protocol http2`, waits for tunnel registration) or `ngrok` TCP tunnel, caches tunnel metadata per account in `~/.lm-assist/gemini-web/colab-ssh.json`, and returns the ready `ssh` command. |
+| `POST` | `/colab-web/ssh/exec` | `colab_web_mutate: ssh-exec` | Execute a command over the account's cached SSH tunnel (or explicit `host`) using argv-only `ssh` (`BatchMode=yes`, strict host validation, POSIX `cwd` quoting, `trycloudflare.com` DNS retry, bounded UTF-8 stdout/stderr). Never stores private key contents. |
+
+### Per-Account Tunnel Cache (`colab-ssh.json`)
+
+When `ssh-setup` succeeds, Core atomically records only non-secret tunnel metadata (`profile`, `host`, `provider`, `sshPort`, local `sshKeyPath`, `endpoint`, `updatedAt`) in `~/.lm-assist/gemini-web/colab-ssh.json` (honors `LM_ASSIST_GEMINI_WEB_DIR`). Calling `disconnect` clears the account's entry. Subsequent `ssh-exec` calls only need `{ account, command }`.
+
+```json
+// Check credits + cached SSH across all accounts
+{ "action": "credits" }
+
+// Switch to T4 GPU, connect, and bootstrap SSH in one call
+{ "action": "change-runtime", "account": "xiaoqiang3020", "gpu": "t4", "connectAfter": true, "sshAfter": true }
+
+// Run a shell command over the cached tunnel
+{ "action": "ssh-exec", "account": "xiaoqiang3020", "cwd": "/content", "command": "nvidia-smi" }
+
+// Tear down runtime and clear cached tunnel
+{ "action": "disconnect", "account": "xiaoqiang3020", "all": true }
+```

@@ -41,6 +41,11 @@ export function createColabWebRoutes(_ctx: RouteContext): RouteHandler[] {
     },
     {
       method: 'GET',
+      pattern: /^\/colab-web\/credits$/,
+      handler: async (req) => wrap(await colabWebAction('credits', queryOpts(req.query || {}))),
+    },
+    {
+      method: 'GET',
       pattern: /^\/colab-web\/status$/,
       handler: async (req) => wrap(await colabWebAction('status', queryOpts(req.query || {}))),
     },
@@ -88,6 +93,11 @@ export function createColabWebRoutes(_ctx: RouteContext): RouteHandler[] {
       method: 'POST',
       pattern: /^\/colab-web\/ssh\/setup$/,
       handler: async (req) => wrap(await colabWebAction('ssh-setup', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/colab-web\/ssh\/exec$/,
+      handler: async (req) => wrap(await colabWebAction('ssh-exec', (req.body || {}) as Record<string, unknown>)),
     },
   ];
 }

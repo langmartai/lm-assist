@@ -334,11 +334,11 @@ Notes: Linux needs X11 (Wayland refused); Windows needs Core in interactive Sess
 - \`vm_delete({name, delete_disks?, force?})\` — removes disks under \`storageRoot\` only (admin, irreversible).
 KVM uses \`qemu:///system\`. Strict name/path charsets guard privileged execution.`,
 
-  colab: `# Guide: Google Colab (CLI + multi-account Web CDP)
+  colab: `# Guide: Google Colab (CLI + multi-account Web CDP + SSH)
 - **CLI (Linux/macOS):** \`colab_query({action, ...})\` / \`colab_mutate({action, ...})\` — pass \`node=<linuxHost>\` when configured with \`google-colab-cli\`.
 - **Web CDP (Windows/Linux, reuses \`accounts.json\` ports \`9225+\`):**
-  • \`colab_web_query({node?, action, account?, port?, probe?, openIfMissing?})\` — \`accounts\` | \`status\` | \`sessions\` | \`usage\` (CCU balance, rate, eligible GPUs/TPUs) | \`ssh-status\`.
-  • \`colab_web_mutate({node?, action, account?, port?, createNew?, notebookUrl?, accelerator?, highRam?, deleteRuntime?, all?, code?, provider?, publicKey?, autoConnect?, timeoutMs?})\` — \`open\` | \`connect\` | \`change-runtime\` (\`cpu|t4|l4|g4|a100|h100|v5e-1|v6e-1\`) | \`disconnect\` | \`exec-cell\` | \`ssh-setup\` (\`cloudflared\` or \`ngrok\`, key-only SSH).`,
+  • \`colab_web_query({node?, action, account?, port?, probe?, openIfMissing?})\` — \`credits\` (all accounts + totals) | \`accounts\` | \`status\` | \`sessions\` | \`usage\` | \`ssh-status\`.
+  • \`colab_web_mutate({node?, action, account?, ...})\` — \`open\` | \`connect\` (\`gpu?\`, \`sshAfter?\`) | \`change-runtime\` (\`cpu|t4|l4|g4|a100|h100|v5e-1|v6e-1\`, \`highRam?\`, \`connectAfter?\`, \`sshAfter?\`) | \`disconnect\` (\`all?\`) | \`exec-cell\` | \`ssh-setup\` (isolated \`sshd:2229\` + \`cloudflared\` http2 or \`ngrok\`, caches tunnel per account) | \`ssh-exec\` (\`account\`, \`command\`, \`cwd?\`).`,
 
   'gemini-web': `# Guide: Gemini Web (gemini.google.com) multi-account CDP bridge
 Each account gets its own persistent Chrome profile + CDP port (auto-allocated from \`9225\` in \`~/.lm-assist/gemini-web/accounts.json\`):
