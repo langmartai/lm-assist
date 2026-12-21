@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **Fixed Colab Web SSH setup (`sshd:2229` + `cloudflared --protocol http2`).** Colab's default `sshd` binds `127.0.0.1:2222` (not `:22`), so `buildColabSshSetupScript` in `core/src/colab/colab-web-cdp.ts` now launches an isolated key-only `sshd` on `127.0.0.1:2229` (with `PidFile /run/sshd-lm-assist.pid`, leaving Colab's default `sshd` untouched), passes `--protocol http2` to `cloudflared`, and waits for `Registered tunnel connection` before reporting ready.
 - **Fixed Gemini Web `usage` to return real-time rolling quotas (`GEMINI_WEB_GRAPHQL` `getUsageInfo`).** Updated `snippetGetUsage()` in `core/src/utils/gemini-web-via-chrome.ts` and `geminiWebCdpOverview()` in `core/src/utils/gemini-web-cdp.ts` to fetch `GXU_FIVE_HOURLY`, `GXU_WEEKLY`, and `BOUNDED_CAP_DAILY` (`percentUsed`, `remainingCredits`, `windowRefreshesAt`, `subscriptionTier`, `useOverageAiCredits`) alongside `MyzX6c` feature caps, gracefully degrading if GraphQL is unavailable.
 
 ### Added
