@@ -110,3 +110,27 @@ Global parameters accepted by `POST /colab/:action` (placed **before** the subco
 
 - All local file paths (`file`, `script`, `localPath`, `requirementsFile`, `outputImage`, `outputFile`) are checked against `isCwdAllowed(...)` (out-of-bounds paths fail with `code: 'FORBIDDEN'`).
 - Output (`stdout` / `stderr`) is truncated at `64 KiB` and scrubbed for `Bearer ...`, `ya29....`, `AIza...`, and `1//...` tokens before returning or logging.
+
+---
+
+## Multi-Account Colab Web CDP Bridge (`/colab-web/*`)
+
+Reuses the isolated Chrome profiles and CDP ports (`9225+`) from `~/.lm-assist/gemini-web/accounts.json` (`core/src/colab/colab-web-cdp.ts`, `core/src/routes/core/colab-web.routes.ts`, `core/src/mcp-server/tools/colab-web.ts`) so Windows and Linux hosts can drive Colab directly without `google-colab-cli`.
+
+Uses locale-independent Colab command IDs, Shadow DOM traversal, `/tun/m/assignments`, `/tun/m/ccu-info`, and `window.colab.global.notebook` APIs (verified in both English and Chinese UIs).
+
+### REST Routes & MCP Tools (`colab_web_query` / `colab_web_mutate`)
+
+| Method | Path | MCP Action | Purpose |
+|---|---|---|---|
+| `GET` | `/colab-web/accounts` | `colab_web_query: accounts` | List all registered accounts + optional live Colab probe (`?probe=1\|0&openIfMissing=1\|0`). |
+| `GET` | `/colab-web/status` | `colab_web_query: status` | Full tab/kernel connection state, active assignments, and CCU balance (`?account=`). |
+| `GET` | `/colab-web/sessions` | `colab_web_query: sessions` | Active `/tun/m/assignments` + current tab endpoint. |
+| `GET` | `/colab-web/usage` | `colab_web_query: usage` | Compute-unit balance, hourly burn rate, active count, eligible GPUs/TPUs (`/tun/m/ccu-info`). |
+| `GET` | `/colab-web/ssh/status` | `colab_web_query: ssh-status` | Check `sshd`, `cloudflared`, and `ngrok` inside the connected runtime (cleans up temp cell). |
+| `POST` | `/colab-web/open` | `colab_web_mutate: open` | Open/focus a Colab tab (`url?`, `createNew?`). |
+| `POST` | `/colab-web/connect` | `colab_web_mutate: connect` | Open/create notebook, optionally switch runtime first (`accelerator?`, `highRam?`), click Connect, wait for kernel. |
+| `POST` | `/colab-web/change-runtime` | `colab_web_mutate: change-runtime` | Switch hardware (`cpu`, `t4`, `l4`, `g4`, `a100`, `h100`, `v5e-1`, `v6e-1`), `highRam?`, `language?`, `runtimeVersion?`. Fails closed with `ACCELERATOR_UNAVAILABLE` if disabled for the account. |
+| `POST` | `/colab-web/disconnect` | `colab_web_mutate: disconnect` | Disconnect and delete runtime (`deleteRuntime: true` default), or pass `endpoint`/`all: true` to unassign via `/tun/m/unassign/<ep>`. |
+| `POST` | `/colab-web/exec-cell` | `colab_web_mutate: exec-cell` | Insert & execute a code cell in a writable connected notebook and return output. |
+| `POST` | `/colab-web/ssh/setup` | `colab_web_mutate: ssh-setup` | Configure key-only OpenSSH (`PasswordAuthentication no`, rejects private keys) + `cloudflared` quick tunnel (default) or `ngrok` TCP tunnel, returning the ready `ssh` command. |

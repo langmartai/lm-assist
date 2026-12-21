@@ -8,7 +8,7 @@ import {
 } from '../../mcp-server/tools/gemini-guide';
 
 test('gemini-guide covers gemini-web, speaking topic, and updated 108-tool count', () => {
-  assert.match(GEMINI_BOOTSTRAP_HEADER, /108 tools/);
+  assert.match(GEMINI_BOOTSTRAP_HEADER, /110 tools/);
   assert.match(GEMINI_INSTRUCTIONS_BODY, /gemini_web_query/);
   assert.ok(GEMINI_GUIDES['gemini-web']);
   assert.ok(GEMINI_GUIDES.speaking);

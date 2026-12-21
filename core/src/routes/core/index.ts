@@ -32,6 +32,7 @@ import { createAgentRoutes } from './agent.routes';
 import { createHarnessRoutes } from './harness.routes';
 import { createGithubRoutes } from './github.routes';
 import { createColabRoutes } from './colab.routes';
+import { createColabWebRoutes } from './colab-web.routes';
 import { createMcpApiRoutes } from './mcp-api.routes';
 import { createMcpToolsRoutes } from './mcp-tools.routes';
 import { createMcpPluginsRoutes } from './mcp-plugins.routes';
@@ -99,6 +100,7 @@ export function createCoreRoutes(ctx: RouteContext): RouteHandler[] {
     ...createHarnessRoutes(ctx),
     ...createGithubRoutes(ctx),
     ...createColabRoutes(ctx),
+    ...createColabWebRoutes(ctx),
     ...createHealthRoutes(ctx),
     ...createAuthTokensRoutes(ctx),
     ...createSessionsRoutes(ctx),

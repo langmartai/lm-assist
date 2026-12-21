@@ -143,6 +143,7 @@ mod('claudeai-login.ts', 'auth', ['claudeai_login']);
 mod('github.ts', 'github', ['github_query', 'github_mutate']);
 // --- colab ---
 mod('colab.ts', 'colab', ['colab_query', 'colab_mutate']);
+mod('colab-web.ts', 'colab', ['colab_web_query', 'colab_web_mutate']);
 // --- linkedin ---
 mod('linkedin.ts', 'linkedin', [
   'linkedin_status', 'linkedin_login', 'linkedin_list_conversations', 'linkedin_read_messages',

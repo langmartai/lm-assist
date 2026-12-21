@@ -36,7 +36,7 @@ export const GEMINI_BOOTSTRAP_HEADER = [
   '# lm-assist — Gemini & Antigravity bootstrap (`gemini` profile)',
   '',
   'You called `bootstrap` on the `gemini` MCP profile — the non-Claude workspace for Gemini and Antigravity.',
-  'Only playbooks for the 108 tools advertised in this profile are delivered below; Claude Code, claude.ai, memory, rules, CCR, auth, mission, worker, agent, connector, backup, and UI-page surfaces are excluded.',
+  'Only playbooks for the 110 tools advertised in this profile are delivered below; Claude Code, claude.ai, memory, rules, CCR, auth, mission, worker, agent, connector, backup, and UI-page surfaces are excluded.',
   '',
   'Autonomous goal: drive software engineering tasks END-TO-END across Windows and Linux hosts — gather context from existing Antigravity sessions and GitHub repos, implement changes, run builds/tests, validate live behavior (including UI via `desktop_*`), and deliver verified git/PR results with concrete evidence.',
   '',
@@ -334,10 +334,11 @@ Notes: Linux needs X11 (Wayland refused); Windows needs Core in interactive Sess
 - \`vm_delete({name, delete_disks?, force?})\` — removes disks under \`storageRoot\` only (admin, irreversible).
 KVM uses \`qemu:///system\`. Strict name/path charsets guard privileged execution.`,
 
-  colab: `# Guide: Google Colab CLI
-- \`colab_query({action, ...})\` — read-only status, usage, credits, sessions, instances.
-- \`colab_mutate({action, ...})\` — create/stop/restart runtimes, execute code, manage packages/files.
-Pass \`node=<host>\` for the host configured with \`google-colab-cli\`.`,
+  colab: `# Guide: Google Colab (CLI + multi-account Web CDP)
+- **CLI (Linux/macOS):** \`colab_query({action, ...})\` / \`colab_mutate({action, ...})\` — pass \`node=<linuxHost>\` when configured with \`google-colab-cli\`.
+- **Web CDP (Windows/Linux, reuses \`accounts.json\` ports \`9225+\`):**
+  • \`colab_web_query({node?, action, account?, port?, probe?, openIfMissing?})\` — \`accounts\` | \`status\` | \`sessions\` | \`usage\` (CCU balance, rate, eligible GPUs/TPUs) | \`ssh-status\`.
+  • \`colab_web_mutate({node?, action, account?, port?, createNew?, notebookUrl?, accelerator?, highRam?, deleteRuntime?, all?, code?, provider?, publicKey?, autoConnect?, timeoutMs?})\` — \`open\` | \`connect\` | \`change-runtime\` (\`cpu|t4|l4|g4|a100|h100|v5e-1|v6e-1\`) | \`disconnect\` | \`exec-cell\` | \`ssh-setup\` (\`cloudflared\` or \`ngrok\`, key-only SSH).`,
 
   'gemini-web': `# Guide: Gemini Web (gemini.google.com) multi-account CDP bridge
 Each account gets its own persistent Chrome profile + CDP port (auto-allocated from \`9225\` in \`~/.lm-assist/gemini-web/accounts.json\`):
@@ -420,7 +421,7 @@ const GEMINI_TOPIC_TOOLS: Readonly<Record<string, readonly string[]>> = {
   vm: ['vm_status', 'vm_create', 'vm_power', 'vm_snapshot', 'vm_delete'],
   container: ['container_status', 'container_run', 'container_power', 'container_logs', 'container_delete'],
   github: ['github_query', 'github_mutate'],
-  colab: ['colab_query', 'colab_mutate'],
+  colab: ['colab_query', 'colab_mutate', 'colab_web_query', 'colab_web_mutate'],
   'gemini-web': ['gemini_web_query', 'gemini_web_mutate'],
   files: [
     'fs_drives', 'fs_list', 'fs_stat', 'fs_read',
