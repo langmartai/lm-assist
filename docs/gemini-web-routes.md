@@ -27,7 +27,7 @@ Gemini Web splits its API across multiple hosts (verified via `lm-proxy/docs/gem
 | `POST` | `/gemini-web/via-chrome` | `{ rpcId, args?, sourcePath?, hl?, description?, write?, destructive? }` | Generic `batchexecute` RPC caller. `rpcId` must match `/^[A-Za-z0-9]{4,12}$/`. |
 | `POST` | `/gemini-web/via-chrome/models` | `{}` | Lists available models (`id`, `name`, `description`, `capabilityIds`) and active `policyName` via `otAQ7b`. |
 | `POST` | `/gemini-web/via-chrome/models/switch` | `{ model, thinkingLevel? }` | Switches active model (`Auto`, `4 Hydrogen`, `Neon`, `Carbon`, or model ID) and optional thinking level (`low`/`standard`/`medium`/`high` or `1`/`4`/`2`) via the Gemini mode picker. |
-| `POST` | `/gemini-web/via-chrome/usage` | `{}` | Reads per-feature allowances/usage via `MyzX6c`. |
+| `POST` | `/gemini-web/via-chrome/usage` | `{}` | Reads real-time rolling usage pools (`GEMINI_WEB_GRAPHQL` `getUsageInfo`: `fiveHourly`, `weekly`, `daily` with `percentUsed`, `remainingCredits`, `windowRefreshesAt`, `subscriptionTier`) plus `MyzX6c` feature-entitlement caps. |
 | `POST` | `/gemini-web/via-chrome/profile` | `{}` | Reads Google account profile (`photo`, `name`, `email`) via `o30O0e`. |
 | `POST` | `/gemini-web/via-chrome/subscription` | `{}` | Reads subscription / upgrade banner state via `sJBwce`. |
 

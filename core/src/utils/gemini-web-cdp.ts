@@ -562,11 +562,17 @@ export async function geminiWebCdpOverview(
         cEv.ok && cEv.result && typeof cEv.result === 'object' ? (cEv.result as { conversations?: unknown[] }) : null;
       const uRes =
         uEv.ok && uEv.result && typeof uEv.result === 'object'
-          ? (uEv.result as { ok?: boolean; features?: unknown[] })
+          ? (uEv.result as { ok?: boolean; features?: unknown[]; usageLimits?: unknown; usageLimitsError?: string })
           : null;
       if (Array.isArray(mRes?.models)) models = mRes.models;
       if (Array.isArray(cRes?.conversations)) conversations = cRes.conversations;
-      if (uRes?.ok) usage = { features: uRes.features ?? [] };
+      if (uRes?.ok) {
+        usage = {
+          usageLimits: uRes.usageLimits ?? null,
+          ...(uRes.usageLimitsError ? { usageLimitsError: uRes.usageLimitsError } : {}),
+          features: uRes.features ?? [],
+        };
+      }
     }
   } catch {
     // non-fatal; caller still gets status

@@ -492,12 +492,80 @@ export function snippetDeleteConversation(convId: string): GeminiViaChromeSnippe
   });
 }
 
-/** Read feature usage / quota allowances (`MyzX6c`). */
+/** Read feature usage / quota allowances (`MyzX6c`) AND real rolling usage limits (`GEMINI_WEB_GRAPHQL`). */
+const GEMINI_USAGE_GRAPHQL_SIGNATURE = '2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=';
+
 export function snippetGetUsage(): GeminiViaChromeSnippet {
+  const varsJson = JSON.stringify({
+    includeUsageLimits: true,
+    g1Request: {
+      entrypoints: [
+        'GEMINI_USAGE_SETTINGS_UPGRADE_BANNER',
+        'GEMINI_USAGE_SETTINGS_AI_CREDITS_UPSELL_CARD',
+        'GEMINI_USAGE_SETTINGS_UPGRADE_AND_CREDITS_BANNER',
+      ],
+    },
+    workspaceRequest: {
+      recommendationsForSurfaceRequests: [
+        {
+          recommendationSurface: { rpOnramp: 'GEMINI_CHAT_USAGE_LIMITS_UPSELL', version: '1' },
+          maxRecommendationCount: 1,
+        },
+      ],
+    },
+  });
   const snippet = `(async () => {${GEMINI_BATCHEXECUTE_HELPER_JS}
-  const res = await callBatchExecute('MyzX6c', [], '/app');
-  if (!res.ok || !Array.isArray(res.body)) return res;
-  const rows = Array.isArray(res.body[1]) ? res.body[1] : [];
+  const gqlQs = new URLSearchParams({
+    query_signature: ${JSON.stringify(GEMINI_USAGE_GRAPHQL_SIGNATURE)},
+    variables: ${JSON.stringify(varsJson)},
+  });
+  const prefix = String((window.WIZ_global_data && window.WIZ_global_data.eptZe) || '/_/BardChatUi/').replace(/\\/?$/, '/');
+  const gqlUrl = prefix + 'graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?' + gqlQs.toString();
+
+  async function fetchUsageLimits() {
+    try {
+      const r = await fetch(gqlUrl, { credentials: 'include' });
+      const text = await r.text();
+      if (!r.ok) return { usageLimits: null, usageLimitsError: 'http_' + r.status };
+      const parsed = JSON.parse(text.replace(/^\\)\\]\\}'\\s*/, ''));
+      const root = Array.isArray(parsed) ? parsed[0] : parsed;
+      const info = root && root.data && root.data.viewer && root.data.viewer.if_can_see_usage_limits &&
+        root.data.viewer.if_can_see_usage_limits.rpcs && root.data.viewer.if_can_see_usage_limits.rpcs.getUsageInfo;
+      if (!info || !Array.isArray(info.pools)) {
+        return { usageLimits: null, usageLimitsError: 'missing_getUsageInfo' };
+      }
+      const pools = info.pools.map((p) => {
+        const ratio = typeof p.percentageUsed === 'number' ? p.percentageUsed : null;
+        return {
+          poolType: p.poolType || null,
+          percentageUsed: ratio,
+          percentUsed: ratio !== null ? Number((ratio * 100).toFixed(2)) : null,
+          remainingCredits: p.remainingCredits != null ? Number(p.remainingCredits) : null,
+          windowRefreshesAt: (p.gxu && p.gxu.windowRefreshesAt) || null,
+        };
+      });
+      const byType = (t) => pools.find((p) => p.poolType === t) || null;
+      return {
+        usageLimits: {
+          subscriptionTier: info.subscriptionTier || null,
+          useOverageAiCredits: Boolean(info.useOverageAiCredits),
+          pools,
+          fiveHourly: byType('GXU_FIVE_HOURLY'),
+          weekly: byType('GXU_WEEKLY'),
+          daily: byType('BOUNDED_CAP_DAILY'),
+        },
+        usageLimitsError: null,
+      };
+    } catch (e) {
+      return { usageLimits: null, usageLimitsError: String((e && e.message) || e) };
+    }
+  }
+
+  const [res, gql] = await Promise.all([
+    callBatchExecute('MyzX6c', [], '/app'),
+    fetchUsageLimits(),
+  ]);
+  const rows = res.ok && Array.isArray(res.body) && Array.isArray(res.body[1]) ? res.body[1] : [];
   const features = rows
     .filter((r) => Array.isArray(r))
     .map((r) => ({
@@ -508,12 +576,21 @@ export function snippetGetUsage(): GeminiViaChromeSnippet {
       resetAt: r[4] ?? null,
       status: r[5] ?? null,
     }));
-  return { ...res, features };
+  if (!res.ok && !gql.usageLimits) {
+    return { ...res, usageLimits: null, usageLimitsError: gql.usageLimitsError };
+  }
+  return {
+    ...res,
+    ok: true,
+    features,
+    usageLimits: gql.usageLimits,
+    ...(gql.usageLimitsError ? { usageLimitsError: gql.usageLimitsError } : {}),
+  };
 })()`;
 
   return {
     snippet,
-    description: 'Read Gemini Web feature usage and quotas (MyzX6c)',
+    description: 'Read Gemini Web rolling usage limits (GEMINI_WEB_GRAPHQL getUsageInfo) and feature caps (MyzX6c)',
     url: batchexecuteUrl('MyzX6c'),
     method: 'POST',
     instructions: INSTRUCTIONS,
