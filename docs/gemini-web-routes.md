@@ -78,6 +78,45 @@ Conversation IDs accept either `c_<hex>` or bare `<hex>` (normalized to `c_<hex>
 | `POST` | `/gemini-web/browser/send` | `{ port?, convId?, createNew?, prompt, model?, thinkingLevel?, tool?, timeoutMs? }` | **WRITE** — Core-side trusted CDP send (`Page.bringToFront` + `Input.dispatchKeyEvent` `Enter`), bypassing untrusted synthetic DOM submit restrictions; ideal for plain turns as well as image (`Create image`) and video (`Create video`) generation, returning text, `domMedia`, `BardVeMetadataKey` IDs, `hNvQHb` turns, and downloadable `attachments`. |
 | `POST` | `/gemini-web/browser/conversations/:id/delete` | `{ port? }` | **WRITE (DESTRUCTIVE)** — deletes a conversation inside the active Gemini Chrome tab via `GzXR5e`. |
 
+### Additional direct Core-side CDP routes (no manual snippet eval needed)
+
+All routes execute directly against CDP port `9225` (or `?port=` / `body.port`) via `geminiWebCdpAction` in `core/src/utils/gemini-web-cdp.ts`:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/gemini-web/browser/health-check` | Signed-in `otAQ7b` probe |
+| `GET` | `/gemini-web/browser/identify` | Active account email + Chrome profile list |
+| `GET` | `/gemini-web/browser/models` | Available models & policy |
+| `POST` | `/gemini-web/browser/models/switch` | Switch model / thinking level (`{ port?, model, thinkingLevel? }`) |
+| `POST` | `/gemini-web/browser/tools/select` | Select composer tool (`{ port?, tool }`) |
+| `GET` | `/gemini-web/browser/conversations` | List conversations (`?port=&limit=&cursor=`) |
+| `POST` | `/gemini-web/browser/conversations/create` | New chat, optionally send first prompt (`{ port?, prompt?, model?, thinkingLevel?, tool?, timeoutMs? }`) |
+| `GET` | `/gemini-web/browser/conversations/:id` | Read turns via `hNvQHb` (`?port=&maxTurns=`) |
+| `GET` | `/gemini-web/browser/conversations/:id/attachments` | List downloadable turn attachments (`?port=&maxTurns=`) |
+| `POST` | `/gemini-web/browser/conversations/:id/rename` | Rename conversation via `MUAZcd` (`{ port?, title }`) |
+| `POST` | `/gemini-web/browser/attachments/upload` | Upload base64 attachment (25 MiB cap) |
+| `POST` | `/gemini-web/browser/attachments/process-file` | Call `ProcessFile` for `/contrib_service/...` blob path |
+| `POST` | `/gemini-web/browser/attachments/download` | Fetch allowlisted Google attachment URL as base64 (20 MiB cap) |
+| `GET` | `/gemini-web/browser/usage` | Feature usage & quotas (`MyzX6c`) |
+| `GET` | `/gemini-web/browser/profile` | Google account profile (`o30O0e`) |
+| `GET` | `/gemini-web/browser/gems` | Custom Gems (`Ub3MPb`) |
+| `GET` | `/gemini-web/browser/saved-info` | Saved info / memory (`VVSn5c`) |
+| `GET` | `/gemini-web/browser/scheduled-tasks` | Scheduled tasks (`I4z33b`) |
+| `GET` | `/gemini-web/browser/extensions` | Extensions config (`cCSu7`) |
+| `GET` | `/gemini-web/browser/notebooks` | Notebooks metadata (`xsWV3`) |
+| `GET` | `/gemini-web/browser/subscription` | Subscription banner state (`sJBwce`) |
+| `GET` | `/gemini-web/browser/turns/:id` | Turn metadata (`PCck7e`) |
+| `POST` | `/gemini-web/browser/rpc` | Generic `batchexecute` RPC (`{ port?, rpcId, args?, sourcePath?, hl? }`) |
+
+---
+
+## MCP Tools (`gemini-web` category)
+
+Exposed in both `gemini` and `admin` profiles (`core/src/mcp-server/tools/gemini-web.ts`), wrapping the `/gemini-web/browser/*` routes with the standard fleet `node` selector:
+
+- **`gemini_web_query` (`read`):** `overview`, `login-status`, `health-check`, `identify`, `models`, `conversations`, `conversation`, `attachments`, `download`, `usage`, `profile`, `gems`, `saved-info`, `scheduled-tasks`, `extensions`, `notebooks`, `subscription`, `turn`.
+- **`gemini_web_mutate` (`write`):** `login`, `install-idle-banner`, `send` (text/image/video), `create`, `rename`, `delete` *(destructive)*, `switch-model`, `select-tool`, `upload` (25 MiB max), `process-file`, `rpc`.
+
 ---
 
 ## Web UI Dashboard (`/gemini`)

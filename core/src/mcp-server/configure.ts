@@ -254,6 +254,9 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   git_mutate: 'write',
   http_probe: 'read',
   web_check: 'read',
+  // gemini web direct CDP bridge
+  gemini_web_query: 'read',
+  gemini_web_mutate: 'write',
   // ccr — Claude Code remote support
   cc_sessions: 'read',
   ccr_preflight: 'read',

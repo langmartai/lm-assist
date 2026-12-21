@@ -17,18 +17,42 @@ import {
   listTargets,
   navigateTab,
 } from './browser-control';
-import { DEFAULT_GEMINI_CDP_PORT, geminiWebLoginStatus } from './gemini-web-login';
 import {
+  DEFAULT_GEMINI_CDP_PORT,
+  geminiWebLogin,
+  geminiWebLoginStatus,
+} from './gemini-web-login';
+import { installBanner } from './claudeai-banner';
+import { listChromeProfiles } from './claudeai-browser-profile';
+import type { BrowserKind } from './claudeai-browser-launch';
+import {
+  buildGeminiBatchExecuteSnippet,
   normalizeConvId,
   resolveGeminiToolLabel,
+  snippetCreateConversation,
   snippetDeleteConversation,
+  snippetDownloadAttachment,
+  snippetExtensions,
   snippetGetUsage,
+  snippetHealthCheck,
+  snippetIdentify,
   snippetListAttachments,
   snippetListConversations,
+  snippetListGems,
   snippetListModels,
+  snippetNotebooks,
+  snippetProcessFile,
   snippetReadConversation,
+  snippetRenameConversation,
+  snippetSavedInfo,
+  snippetScheduledTasks,
   snippetSelectTool,
+  snippetSubscriptionBanner,
   snippetSwitchModel,
+  snippetTurnMetadata,
+  snippetUploadAttachment,
+  snippetUserProfile,
+  type GeminiViaChromeSnippet,
 } from './gemini-web-via-chrome';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -569,4 +593,397 @@ export async function geminiWebCdpDeleteConversation(opts: {
     };
   }
   return { ok: true, conversationId: cid };
+}
+
+export const GEMINI_WEB_READ_ACTIONS = [
+  'overview',
+  'login-status',
+  'health-check',
+  'identify',
+  'models',
+  'conversations',
+  'conversation',
+  'attachments',
+  'download',
+  'usage',
+  'profile',
+  'gems',
+  'saved-info',
+  'scheduled-tasks',
+  'extensions',
+  'notebooks',
+  'subscription',
+  'turn',
+] as const;
+
+export const GEMINI_WEB_WRITE_ACTIONS = [
+  'login',
+  'install-idle-banner',
+  'send',
+  'create',
+  'rename',
+  'delete',
+  'switch-model',
+  'select-tool',
+  'upload',
+  'process-file',
+  'rpc',
+] as const;
+
+export type GeminiWebReadAction = (typeof GEMINI_WEB_READ_ACTIONS)[number];
+export type GeminiWebWriteAction = (typeof GEMINI_WEB_WRITE_ACTIONS)[number];
+
+export interface GeminiWebCdpEvalResult {
+  ok: true;
+  data: unknown;
+}
+
+/**
+ * Evaluate a `GeminiViaChromeSnippet` inside the active `gemini.google.com` tab
+ * on `opts.port` (default 9225) over CDP. Normalizes unreachable ports, missing
+ * tabs, eval errors, and snippet-reported `{ ok: false }` envelopes.
+ */
+export async function geminiWebCdpEvalSnippet(
+  snippet: Pick<GeminiViaChromeSnippet, 'snippet'>,
+  opts: { port?: number; timeoutMs?: number } = {},
+): Promise<GeminiWebCdpEvalResult | GeminiCdpSendError> {
+  const port =
+    typeof opts.port === 'number' && Number.isFinite(opts.port) && opts.port > 0
+      ? Math.floor(opts.port)
+      : DEFAULT_GEMINI_CDP_PORT;
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
+      ? Math.min(Math.max(1000, Math.floor(opts.timeoutMs)), 120_000)
+      : 15_000;
+
+  let targets;
+  try {
+    targets = await listTargets(port);
+  } catch (e) {
+    return {
+      ok: false,
+      code: 'DEBUG_PORT_UNREACHABLE',
+      message: `CDP port ${port} unreachable: ${(e as Error).message}`,
+    };
+  }
+
+  const tab = targets.find(
+    (t) => t.type === 'page' && /^https?:\/\/([^/]+\.)?gemini\.google\.com(\/|$)/i.test(t.url || ''),
+  );
+  if (!tab) {
+    return {
+      ok: false,
+      code: 'NO_GEMINI_TAB',
+      message: `No gemini.google.com page tab found on CDP port ${port}.`,
+    };
+  }
+
+  const ev = await evalInTab(port, tab.id, {
+    expression: snippet.snippet,
+    timeoutMs,
+  });
+  if (!ev.ok) {
+    return {
+      ok: false,
+      code: 'CDP_EVAL_FAILED',
+      message: ev.error.message,
+    };
+  }
+  const val = ev.result;
+  if (val && typeof val === 'object' && 'ok' in val && (val as { ok?: unknown }).ok === false) {
+    const obj = val as { error?: unknown; reason?: unknown; message?: unknown; hint?: unknown };
+    const code = String(obj.error || obj.reason || 'GEMINI_WEB_ERROR').toUpperCase();
+    const message = String(obj.message || obj.hint || obj.error || obj.reason || 'Gemini Web call failed');
+    return { ok: false, code, message, data: val };
+  }
+  return { ok: true, data: val };
+}
+
+/**
+ * Install the persistent `lm-assist-gemini-idle` banner over CDP.
+ */
+export async function geminiWebCdpInstallIdleBanner(opts: {
+  port?: number;
+  baseText?: string;
+  noteText?: string;
+} = {}): Promise<{ ok: true; data: Record<string, unknown> } | GeminiCdpSendError> {
+  const port =
+    typeof opts.port === 'number' && Number.isFinite(opts.port) && opts.port > 0
+      ? Math.floor(opts.port)
+      : DEFAULT_GEMINI_CDP_PORT;
+  const baseText =
+    typeof opts.baseText === 'string' && opts.baseText.length > 0
+      ? opts.baseText
+      : 'lm-assist · managed Gemini browser';
+  const noteText =
+    typeof opts.noteText === 'string' && opts.noteText.length > 0
+      ? opts.noteText
+      : "This browser was opened by lm-assist for Gemini Web access. Don't navigate away or close — incoming lm-assist requests run inside this tab.";
+  try {
+    const result = await installBanner(port, {
+      id: 'lm-assist-gemini-idle',
+      title: baseText,
+      status: 'Idle. Waiting for next lm-assist request.',
+      statusKind: 'ok',
+      note: noteText,
+      theme: 'dark',
+      match: { include: ['gemini.google.com', '*.google.com', 'accounts.google.com'] },
+      onMismatch: {
+        action: 'redirect',
+        redirectTo: 'https://gemini.google.com/app',
+        redirectAfterMs: 1800,
+      },
+    });
+    return { ok: true, data: { ...result, banner: { baseText, noteText } } };
+  } catch (e) {
+    return { ok: false, code: 'INTERNAL_ERROR', message: (e as Error).message };
+  }
+}
+
+function safeSnippet(fn: () => GeminiViaChromeSnippet): { ok: true; snippet: GeminiViaChromeSnippet } | GeminiCdpSendError {
+  try {
+    return { ok: true, snippet: fn() };
+  } catch (e) {
+    return { ok: false, code: 'INVALID_REQUEST', message: (e as Error).message };
+  }
+}
+
+/**
+ * Execute any Gemini Web read or write action directly against the browser CDP
+ * port. Shared by `/gemini-web/browser/*` routes and the MCP tool layer.
+ */
+export async function geminiWebCdpAction(
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<GeminiWebCdpEvalResult | GeminiCdpSendError> {
+  const port =
+    typeof params.port === 'number' && Number.isFinite(params.port) && params.port > 0
+      ? Math.floor(params.port)
+      : undefined;
+  const timeoutMs =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs)
+      ? Math.floor(params.timeoutMs)
+      : undefined;
+  const str = (k: string): string => (typeof params[k] === 'string' ? (params[k] as string) : '');
+  const optStr = (k: string): string | undefined => (typeof params[k] === 'string' ? (params[k] as string) : undefined);
+  const optNum = (k: string): number | undefined =>
+    typeof params[k] === 'number' && Number.isFinite(params[k]) ? (params[k] as number) : undefined;
+
+  switch (action) {
+    case 'overview': {
+      const data = await geminiWebCdpOverview({ port, limit: optNum('limit') });
+      return { ok: true, data };
+    }
+    case 'login-status': {
+      const status = await geminiWebLoginStatus(port ?? DEFAULT_GEMINI_CDP_PORT);
+      if (!status.ok) {
+        return { ok: false, code: status.reason.toUpperCase(), message: status.hint || status.reason, data: status };
+      }
+      return { ok: true, data: status };
+    }
+    case 'health-check':
+      return geminiWebCdpEvalSnippet(snippetHealthCheck(), { port, timeoutMs });
+    case 'identify': {
+      const r = await geminiWebCdpEvalSnippet(snippetIdentify(), { port, timeoutMs });
+      if (!r.ok) return r;
+      return {
+        ok: true,
+        data: {
+          ...(r.data && typeof r.data === 'object' ? (r.data as Record<string, unknown>) : { result: r.data }),
+          profiles: listChromeProfiles().profiles,
+        },
+      };
+    }
+    case 'models':
+      return geminiWebCdpEvalSnippet(snippetListModels(), { port, timeoutMs });
+    case 'conversations':
+      return geminiWebCdpEvalSnippet(
+        snippetListConversations({
+          limit: optNum('limit'),
+          cursor: typeof params.cursor === 'string' ? params.cursor : params.cursor === null ? null : undefined,
+        }),
+        { port, timeoutMs },
+      );
+    case 'conversation': {
+      const convId = str('convId');
+      if (!convId.trim()) return { ok: false, code: 'MISSING_CONV_ID', message: 'convId is required' };
+      const s = safeSnippet(() => snippetReadConversation(convId, { maxTurns: optNum('maxTurns') }));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
+    case 'attachments': {
+      const convId = str('convId');
+      if (!convId.trim()) return { ok: false, code: 'MISSING_CONV_ID', message: 'convId is required' };
+      const s = safeSnippet(() => snippetListAttachments(convId, { maxTurns: optNum('maxTurns') }));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
+    case 'download': {
+      const url = str('url');
+      if (!url.trim()) return { ok: false, code: 'MISSING_URL', message: 'url is required' };
+      const s = safeSnippet(() => snippetDownloadAttachment(url));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
+    }
+    case 'usage':
+      return geminiWebCdpEvalSnippet(snippetGetUsage(), { port, timeoutMs });
+    case 'profile':
+      return geminiWebCdpEvalSnippet(snippetUserProfile(), { port, timeoutMs });
+    case 'gems':
+      return geminiWebCdpEvalSnippet(snippetListGems(), { port, timeoutMs });
+    case 'saved-info':
+      return geminiWebCdpEvalSnippet(snippetSavedInfo(), { port, timeoutMs });
+    case 'scheduled-tasks':
+      return geminiWebCdpEvalSnippet(snippetScheduledTasks(), { port, timeoutMs });
+    case 'extensions':
+      return geminiWebCdpEvalSnippet(snippetExtensions(), { port, timeoutMs });
+    case 'notebooks':
+      return geminiWebCdpEvalSnippet(snippetNotebooks(), { port, timeoutMs });
+    case 'subscription':
+      return geminiWebCdpEvalSnippet(snippetSubscriptionBanner(), { port, timeoutMs });
+    case 'turn': {
+      const responseId = str('responseId');
+      if (!responseId.trim()) return { ok: false, code: 'MISSING_RESPONSE_ID', message: 'responseId is required' };
+      const s = safeSnippet(() => snippetTurnMetadata(responseId));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
+    case 'login': {
+      const res = await geminiWebLogin({
+        profile: optStr('profile'),
+        port,
+        headless: typeof params.headless === 'boolean' ? params.headless : undefined,
+        browser: typeof params.browser === 'string' ? (params.browser as BrowserKind | 'any-chromium') : undefined,
+      });
+      if (!res.ok) return { ok: false, code: res.code.toUpperCase(), message: res.message };
+      return { ok: true, data: res };
+    }
+    case 'install-idle-banner':
+      return geminiWebCdpInstallIdleBanner({
+        port,
+        baseText: optStr('baseText'),
+        noteText: optStr('noteText'),
+      });
+    case 'send': {
+      const res = await geminiWebCdpSend({
+        port,
+        convId: optStr('convId'),
+        createNew: typeof params.createNew === 'boolean' ? params.createNew : undefined,
+        prompt: str('prompt'),
+        model: optStr('model'),
+        thinkingLevel:
+          typeof params.thinkingLevel === 'string' || typeof params.thinkingLevel === 'number'
+            ? params.thinkingLevel
+            : undefined,
+        tool: optStr('tool'),
+        timeoutMs,
+      });
+      if (!res.ok) return res;
+      return { ok: true, data: res };
+    }
+    case 'create': {
+      const prompt = str('prompt');
+      if (!prompt.trim()) {
+        const s = safeSnippet(() => snippetCreateConversation({}));
+        if (!s.ok) return s;
+        return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+      }
+      const res = await geminiWebCdpSend({
+        port,
+        createNew: true,
+        prompt,
+        model: optStr('model'),
+        thinkingLevel:
+          typeof params.thinkingLevel === 'string' || typeof params.thinkingLevel === 'number'
+            ? params.thinkingLevel
+            : undefined,
+        tool: optStr('tool'),
+        timeoutMs,
+      });
+      if (!res.ok) return res;
+      return { ok: true, data: res };
+    }
+    case 'rename': {
+      const convId = str('convId');
+      const title = str('title') || str('name');
+      if (!convId.trim()) return { ok: false, code: 'MISSING_CONV_ID', message: 'convId is required' };
+      if (!title.trim()) return { ok: false, code: 'MISSING_TITLE', message: 'title is required (non-empty string)' };
+      const s = safeSnippet(() => snippetRenameConversation(convId, title));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
+    case 'delete': {
+      const convId = str('convId');
+      if (!convId.trim()) return { ok: false, code: 'MISSING_CONV_ID', message: 'convId is required' };
+      const res = await geminiWebCdpDeleteConversation({ port, convId });
+      if (!res.ok) return res;
+      return { ok: true, data: res };
+    }
+    case 'switch-model': {
+      const model = str('model');
+      if (!model.trim()) return { ok: false, code: 'MISSING_MODEL', message: 'model is required (non-empty string)' };
+      const tl = params.thinkingLevel ?? params.thinking_level;
+      const s = safeSnippet(() =>
+        snippetSwitchModel(model, {
+          thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
+        }),
+      );
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
+    case 'select-tool': {
+      const tool = str('tool');
+      if (!tool.trim()) return { ok: false, code: 'MISSING_TOOL', message: 'tool is required (non-empty string)' };
+      const s = safeSnippet(() => snippetSelectTool(tool));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
+    case 'upload': {
+      const filename = str('filename');
+      const b64 = str('contentBase64') || str('content_base64');
+      if (!filename.trim()) return { ok: false, code: 'MISSING_FILENAME', message: 'filename is required' };
+      if (!b64.trim()) return { ok: false, code: 'MISSING_CONTENT', message: 'contentBase64 is required' };
+      const s = safeSnippet(() =>
+        snippetUploadAttachment({
+          filename,
+          contentBase64: b64,
+          mimeType: optStr('mimeType') || optStr('mime_type'),
+        }),
+      );
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
+    }
+    case 'process-file': {
+      const blobPath = str('blobPath');
+      const filename = str('filename');
+      const mimeType = str('mimeType');
+      if (!blobPath.trim()) return { ok: false, code: 'MISSING_BLOB_PATH', message: 'blobPath is required' };
+      if (!filename.trim()) return { ok: false, code: 'MISSING_FILENAME', message: 'filename is required' };
+      if (!mimeType.trim()) return { ok: false, code: 'MISSING_MIME_TYPE', message: 'mimeType is required' };
+      const s = safeSnippet(() => snippetProcessFile({ blobPath, filename, mimeType }));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
+    }
+    case 'rpc': {
+      const rpcId = str('rpcId');
+      if (!rpcId.trim()) return { ok: false, code: 'MISSING_RPC_ID', message: 'rpcId is required' };
+      if (params.args !== undefined && !Array.isArray(params.args)) {
+        return { ok: false, code: 'INVALID_ARGS', message: 'args must be an array when provided' };
+      }
+      const s = safeSnippet(() =>
+        buildGeminiBatchExecuteSnippet({
+          rpcId,
+          args: Array.isArray(params.args) ? params.args : [],
+          sourcePath: optStr('sourcePath'),
+          hl: optStr('hl'),
+          description: optStr('description'),
+          write: true,
+        }),
+      );
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
+    default:
+      return { ok: false, code: 'UNKNOWN_ACTION', message: `Unknown Gemini Web action: ${action}` };
+  }
 }

@@ -43,18 +43,40 @@ import {
   type GeminiViaChromeSnippet,
 } from '../../utils/gemini-web-via-chrome';
 import {
+  geminiWebCdpAction,
   geminiWebCdpDeleteConversation,
+  geminiWebCdpInstallIdleBanner,
   geminiWebCdpOverview,
   geminiWebCdpSend,
 } from '../../utils/gemini-web-cdp';
 import { listChromeProfiles } from '../../utils/claudeai-browser-profile';
-import { installBanner } from '../../utils/claudeai-banner';
 import type { BrowserKind } from '../../utils/claudeai-browser-launch';
 import {
   DEFAULT_GEMINI_CDP_PORT,
   geminiWebLogin,
   geminiWebLoginStatus,
 } from '../../utils/gemini-web-login';
+
+function queryPort(q: Record<string, string | undefined>): number | undefined {
+  const n = typeof q.port === 'string' ? parseInt(q.port, 10) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function queryInt(q: Record<string, string | undefined>, key: string): number | undefined {
+  const n = typeof q[key] === 'string' ? parseInt(q[key] as string, 10) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function actionResult(res: Awaited<ReturnType<typeof geminiWebCdpAction>>) {
+  if (!res.ok) {
+    return {
+      success: false,
+      error: { code: res.code, message: res.message },
+      ...(res.data !== undefined ? { data: res.data } : {}),
+    };
+  }
+  return { success: true, data: res.data };
+}
 
 function wrapSnippet(fn: () => GeminiViaChromeSnippet) {
   try {
@@ -483,34 +505,13 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       pattern: /^\/gemini-web\/browser\/install-idle-banner$/,
       handler: async (req) => {
         const b = (req.body || {}) as { port?: number; baseText?: string; noteText?: string };
-        const port = typeof b.port === 'number' && b.port > 0 ? b.port : 9222;
-        const baseText =
-          typeof b.baseText === 'string' && b.baseText.length > 0
-            ? b.baseText
-            : 'lm-assist · managed Gemini browser';
-        const noteText =
-          typeof b.noteText === 'string' && b.noteText.length > 0
-            ? b.noteText
-            : "This browser was opened by lm-assist for Gemini Web access. Don't navigate away or close — incoming lm-assist requests run inside this tab.";
-        try {
-          const result = await installBanner(port, {
-            id: 'lm-assist-gemini-idle',
-            title: baseText,
-            status: 'Idle. Waiting for next lm-assist request.',
-            statusKind: 'ok',
-            note: noteText,
-            theme: 'dark',
-            match: { include: ['gemini.google.com', '*.google.com', 'accounts.google.com'] },
-            onMismatch: {
-              action: 'redirect',
-              redirectTo: 'https://gemini.google.com/app',
-              redirectAfterMs: 1800,
-            },
-          });
-          return { success: true, data: { ...result, banner: { baseText, noteText } } };
-        } catch (e) {
-          return { success: false, error: { code: 'INTERNAL_ERROR', message: (e as Error).message } };
-        }
+        return actionResult(
+          await geminiWebCdpInstallIdleBanner({
+            port: typeof b.port === 'number' && b.port > 0 ? b.port : undefined,
+            baseText: typeof b.baseText === 'string' ? b.baseText : undefined,
+            noteText: typeof b.noteText === 'string' ? b.noteText : undefined,
+          }),
+        );
       },
     },
 
@@ -627,6 +628,160 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         }
         return { success: true, data: res };
       },
+    },
+
+    // Direct Core-side CDP routes covering the rest of the Gemini Web surface:
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/health-check$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('health-check', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/identify$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('identify', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/models$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('models', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/models\/switch$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('switch-model', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/tools\/select$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('select-tool', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/conversations$/,
+      handler: async (req) => {
+        const q = req.query || {};
+        return actionResult(
+          await geminiWebCdpAction('conversations', {
+            port: queryPort(q),
+            limit: queryInt(q, 'limit'),
+            cursor: typeof q.cursor === 'string' ? q.cursor : undefined,
+          }),
+        );
+      },
+    },
+    // Static /conversations/create MUST precede /conversations/:id (first-match-wins).
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/conversations\/create$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('create', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/conversations\/(?<id>[^/?]+)\/rename$/,
+      handler: async (req) => {
+        const b = (req.body || {}) as Record<string, unknown>;
+        return actionResult(await geminiWebCdpAction('rename', { ...b, convId: req.params.id || '' }));
+      },
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/conversations\/(?<id>[^/?]+)\/attachments$/,
+      handler: async (req) => {
+        const q = req.query || {};
+        return actionResult(
+          await geminiWebCdpAction('attachments', {
+            port: queryPort(q),
+            convId: req.params.id || '',
+            maxTurns: queryInt(q, 'maxTurns'),
+          }),
+        );
+      },
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/conversations\/(?<id>[^/?]+)$/,
+      handler: async (req) => {
+        const q = req.query || {};
+        return actionResult(
+          await geminiWebCdpAction('conversation', {
+            port: queryPort(q),
+            convId: req.params.id || '',
+            maxTurns: queryInt(q, 'maxTurns'),
+          }),
+        );
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/attachments\/upload$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('upload', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/attachments\/process-file$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('process-file', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/attachments\/download$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('download', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/usage$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('usage', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/profile$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('profile', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/gems$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('gems', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/saved-info$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('saved-info', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/scheduled-tasks$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('scheduled-tasks', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/extensions$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('extensions', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/notebooks$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('notebooks', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/subscription$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('subscription', { port: queryPort(req.query || {}) })),
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/turns\/(?<id>[^/?]+)$/,
+      handler: async (req) =>
+        actionResult(
+          await geminiWebCdpAction('turn', {
+            port: queryPort(req.query || {}),
+            responseId: req.params.id || '',
+          }),
+        ),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/rpc$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('rpc', (req.body || {}) as Record<string, unknown>)),
     },
   ];
 }
