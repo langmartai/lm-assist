@@ -100,11 +100,15 @@ export function shouldRedirectToLogin(status: { loggedIn: boolean; pageUrl: stri
   return !status.loggedIn && !/accounts\.google\.com/i.test(status.pageUrl || '');
 }
 
-function pickGeminiTab(tabs: Array<Pick<CDPTarget, 'id' | 'type' | 'url' | 'title'>>) {
+export function pickGeminiTab(tabs: Array<Pick<CDPTarget, 'id' | 'type' | 'url' | 'title'>>) {
   const pages = tabs.filter((t) => t.type === 'page');
+  const isGemini = (u: string) => /^https?:\/\/([^/]+\.)?gemini\.google\.com(\/|$)/i.test(u || '');
+  const isAccounts = (u: string) => /^https?:\/\/accounts\.google\.com(\/|$)/i.test(u || '');
   return (
-    pages.find((t) => /(^|\.)gemini\.google\.com/i.test(t.url || '')) ||
-    pages.find((t) => /\.google\.com/i.test(t.url || '')) ||
+    pages.find((t) => isGemini(t.url || '') && /\/app(\/|\?|#|$)/i.test(t.url || '')) ||
+    pages.find((t) => isGemini(t.url || '')) ||
+    pages.find((t) => isAccounts(t.url || '')) ||
+    pages.find((t) => /^https?:\/\/([^/]+\.)?google\.com(\/|$)/i.test(t.url || '')) ||
     pages[0] ||
     null
   );
