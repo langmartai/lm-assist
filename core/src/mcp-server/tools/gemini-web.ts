@@ -59,7 +59,7 @@ function pickDefined(a: Record<string, unknown>, keys: string[]): Record<string,
 export const geminiWebQueryToolDef = {
   name: 'gemini_web_query',
   description:
-    'Read Gemini Web (gemini.google.com) via the node Chrome CDP port (def 9225): ' +
+    'Read Gemini Web (multi-account CDP; pass account or port, def 9225): accounts, ' +
     'overview, login-status, health-check, identify, models, conversations, conversation, ' +
     'attachments, download, usage, profile, gems, saved-info, scheduled-tasks, extensions, ' +
     'notebooks, subscription, turn. Read-only.',
@@ -68,7 +68,8 @@ export const geminiWebQueryToolDef = {
     type: 'object' as const,
     properties: {
       action: { type: 'string', enum: [...GEMINI_WEB_READ_ACTIONS] },
-      port: { type: 'number', description: 'CDP port (def 9225).' },
+      account: { type: 'string', description: 'Account email/profile.' },
+      port: { type: 'number', description: 'CDP port override.' },
       convId: { type: 'string', description: 'c_<hex> or <hex> for conversation/attachments.' },
       responseId: { type: 'string', description: 'r_<hex> or <hex> for turn.' },
       url: { type: 'string', description: 'Allowlisted Google attachment URL for download.' },
@@ -83,15 +84,16 @@ export const geminiWebQueryToolDef = {
 export const geminiWebMutateToolDef = {
   name: 'gemini_web_mutate',
   description:
-    'Drive Gemini Web (gemini.google.com) via CDP (def 9225): login, install-idle-banner, ' +
-    'send (text/image/video), create, rename, delete (DESTRUCTIVE), switch-model, select-tool, ' +
-    'upload (25MiB max), process-file, rpc. WRITE.',
+    'Drive Gemini Web (multi-account CDP; pass account or port): login, set-default, ' +
+    'remove-account, install-idle-banner, send (text/image/video), create, rename, ' +
+    'delete (DESTRUCTIVE), switch-model, select-tool, upload (25MiB), process-file, rpc. WRITE.',
   annotations: { readOnlyHint: false },
   inputSchema: {
     type: 'object' as const,
     properties: {
       action: { type: 'string', enum: [...GEMINI_WEB_WRITE_ACTIONS] },
-      port: { type: 'number', description: 'CDP port (def 9225).' },
+      account: { type: 'string', description: 'Account email/profile.' },
+      port: { type: 'number', description: 'CDP port override.' },
       profile: { type: 'string', description: 'Login profile name.' },
       headless: { type: 'boolean' },
       convId: { type: 'string', description: 'Target conversation id.' },
@@ -121,38 +123,41 @@ export async function handleGeminiWebQuery(args: Record<string, unknown>): Promi
     return err(`gemini_web_query action must be one of: ${GEMINI_WEB_READ_ACTIONS.join(', ')}`);
   }
   const port = args.port;
+  const account = args.account;
   switch (action) {
+    case 'accounts':
+      return getRaw('/gemini-web/browser/accounts');
     case 'overview':
-      return getRaw(`/gemini-web/browser/overview${qs({ port, limit: args.limit })}`);
+      return getRaw(`/gemini-web/browser/overview${qs({ port, account, limit: args.limit })}`);
     case 'login-status':
-      return getRaw(`/gemini-web/browser/login/status${qs({ port })}`);
+      return getRaw(`/gemini-web/browser/login/status${qs({ port, account })}`);
     case 'health-check':
-      return getRaw(`/gemini-web/browser/health-check${qs({ port })}`);
+      return getRaw(`/gemini-web/browser/health-check${qs({ port, account })}`);
     case 'identify':
-      return getRaw(`/gemini-web/browser/identify${qs({ port })}`);
+      return getRaw(`/gemini-web/browser/identify${qs({ port, account })}`);
     case 'models':
-      return getRaw(`/gemini-web/browser/models${qs({ port })}`);
+      return getRaw(`/gemini-web/browser/models${qs({ port, account })}`);
     case 'conversations':
-      return getRaw(`/gemini-web/browser/conversations${qs({ port, limit: args.limit, cursor: args.cursor })}`);
+      return getRaw(`/gemini-web/browser/conversations${qs({ port, account, limit: args.limit, cursor: args.cursor })}`);
     case 'conversation': {
       const id = requireStr(args, 'convId');
       if (!id) return err('MISSING_CONV_ID: convId is required');
-      return getRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}${qs({ port, maxTurns: args.maxTurns })}`);
+      return getRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}${qs({ port, account, maxTurns: args.maxTurns })}`);
     }
     case 'attachments': {
       const id = requireStr(args, 'convId');
       if (!id) return err('MISSING_CONV_ID: convId is required');
-      return getRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}/attachments${qs({ port, maxTurns: args.maxTurns })}`);
+      return getRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}/attachments${qs({ port, account, maxTurns: args.maxTurns })}`);
     }
     case 'download':
-      return postRaw('/gemini-web/browser/attachments/download', pickDefined(args, ['port', 'url']));
+      return postRaw('/gemini-web/browser/attachments/download', pickDefined(args, ['port', 'account', 'url']));
     case 'turn': {
       const id = requireStr(args, 'responseId');
       if (!id) return err('MISSING_RESPONSE_ID: responseId is required');
-      return getRaw(`/gemini-web/browser/turns/${encodeURIComponent(id)}${qs({ port })}`);
+      return getRaw(`/gemini-web/browser/turns/${encodeURIComponent(id)}${qs({ port, account })}`);
     }
     default:
-      return getRaw(`/gemini-web/browser/${action}${qs({ port })}`);
+      return getRaw(`/gemini-web/browser/${action}${qs({ port, account })}`);
   }
 }
 
@@ -163,42 +168,46 @@ export async function handleGeminiWebMutate(args: Record<string, unknown>): Prom
   }
   switch (action) {
     case 'login':
-      return postRaw('/gemini-web/browser/login', pickDefined(args, ['port', 'profile', 'headless']));
+      return postRaw('/gemini-web/browser/login', pickDefined(args, ['port', 'account', 'profile', 'headless']));
+    case 'set-default':
+      return postRaw('/gemini-web/browser/accounts/default', pickDefined(args, ['account', 'profile']));
+    case 'remove-account':
+      return postRaw('/gemini-web/browser/accounts/remove', pickDefined(args, ['account', 'profile']));
     case 'install-idle-banner':
-      return postRaw('/gemini-web/browser/install-idle-banner', pickDefined(args, ['port']));
+      return postRaw('/gemini-web/browser/install-idle-banner', pickDefined(args, ['port', 'account']));
     case 'send':
       return postRaw(
         '/gemini-web/browser/send',
-        pickDefined(args, ['port', 'convId', 'createNew', 'prompt', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
+        pickDefined(args, ['port', 'account', 'convId', 'createNew', 'prompt', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
       );
     case 'create':
       return postRaw(
         '/gemini-web/browser/conversations/create',
-        pickDefined(args, ['port', 'prompt', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
+        pickDefined(args, ['port', 'account', 'prompt', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
       );
     case 'rename': {
       const id = requireStr(args, 'convId');
       if (!id) return err('MISSING_CONV_ID: convId is required');
       return postRaw(
         `/gemini-web/browser/conversations/${encodeURIComponent(id)}/rename`,
-        pickDefined(args, ['port', 'title']),
+        pickDefined(args, ['port', 'account', 'title']),
       );
     }
     case 'delete': {
       const id = requireStr(args, 'convId');
       if (!id) return err('MISSING_CONV_ID: convId is required');
-      return postRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}/delete`, pickDefined(args, ['port']));
+      return postRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}/delete`, pickDefined(args, ['port', 'account']));
     }
     case 'switch-model':
-      return postRaw('/gemini-web/browser/models/switch', pickDefined(args, ['port', 'model', 'thinkingLevel']));
+      return postRaw('/gemini-web/browser/models/switch', pickDefined(args, ['port', 'account', 'model', 'thinkingLevel']));
     case 'select-tool':
-      return postRaw('/gemini-web/browser/tools/select', pickDefined(args, ['port', 'tool']));
+      return postRaw('/gemini-web/browser/tools/select', pickDefined(args, ['port', 'account', 'tool']));
     case 'upload':
-      return postRaw('/gemini-web/browser/attachments/upload', pickDefined(args, ['port', 'filename', 'contentBase64', 'mimeType']));
+      return postRaw('/gemini-web/browser/attachments/upload', pickDefined(args, ['port', 'account', 'filename', 'contentBase64', 'mimeType']));
     case 'process-file':
-      return postRaw('/gemini-web/browser/attachments/process-file', pickDefined(args, ['port', 'blobPath', 'filename', 'mimeType']));
+      return postRaw('/gemini-web/browser/attachments/process-file', pickDefined(args, ['port', 'account', 'blobPath', 'filename', 'mimeType']));
     case 'rpc':
-      return postRaw('/gemini-web/browser/rpc', pickDefined(args, ['port', 'rpcId', 'args']));
+      return postRaw('/gemini-web/browser/rpc', pickDefined(args, ['port', 'account', 'rpcId', 'args']));
     default:
       return err(`UNKNOWN_ACTION: ${action}`);
   }

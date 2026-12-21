@@ -18,6 +18,12 @@ import {
   navigateTab,
 } from './browser-control';
 import {
+  listGeminiAccounts,
+  removeGeminiAccount,
+  resolveGeminiAccountPort,
+  setDefaultGeminiAccount,
+} from './gemini-web-accounts';
+import {
   DEFAULT_GEMINI_CDP_PORT,
   geminiWebLogin,
   geminiWebLoginStatus,
@@ -59,6 +65,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export interface GeminiCdpSendOptions {
   port?: number;
+  account?: string;
+  profile?: string;
   convId?: string;
   createNew?: boolean;
   prompt: string;
@@ -141,7 +149,9 @@ export async function geminiWebCdpSend(
     }
   }
 
-  const port = opts.port ?? DEFAULT_GEMINI_CDP_PORT;
+  const resolved = resolveGeminiAccountPort({ port: opts.port, account: opts.account, profile: opts.profile });
+  if (!resolved.ok) return resolved;
+  const port = resolved.port;
   const timeoutMs =
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
       ? Math.min(Math.max(5000, Math.floor(opts.timeoutMs)), 300_000)
@@ -494,7 +504,7 @@ export async function geminiWebCdpSend(
  * Snapshot Gemini Web browser status plus signed-in models, conversations, and usage.
  */
 export async function geminiWebCdpOverview(
-  opts: { port?: number; limit?: number } = {},
+  opts: { port?: number; account?: string; profile?: string; limit?: number } = {},
 ): Promise<{
   ok: true;
   status: Awaited<ReturnType<typeof geminiWebLoginStatus>>;
@@ -502,7 +512,26 @@ export async function geminiWebCdpOverview(
   conversations: unknown[];
   usage: unknown;
 }> {
-  const port = opts.port ?? DEFAULT_GEMINI_CDP_PORT;
+  const resolved = resolveGeminiAccountPort({ port: opts.port, account: opts.account, profile: opts.profile });
+  const port = resolved.ok ? resolved.port : DEFAULT_GEMINI_CDP_PORT;
+  if (!resolved.ok) {
+    return {
+      ok: true,
+      status: {
+        ok: false,
+        port,
+        loggedIn: false,
+        email: null,
+        policyName: null,
+        reason: resolved.code.toLowerCase(),
+        pageUrl: null,
+        hint: resolved.message,
+      },
+      models: [],
+      conversations: [],
+      usage: null,
+    };
+  }
   const limit =
     typeof opts.limit === 'number' && Number.isFinite(opts.limit)
       ? Math.min(Math.max(1, Math.floor(opts.limit)), 100)
@@ -551,6 +580,8 @@ export async function geminiWebCdpOverview(
  */
 export async function geminiWebCdpDeleteConversation(opts: {
   port?: number;
+  account?: string;
+  profile?: string;
   convId: string;
 }): Promise<{ ok: true; conversationId: string } | GeminiCdpSendError> {
   let cid: string;
@@ -560,7 +591,9 @@ export async function geminiWebCdpDeleteConversation(opts: {
     return { ok: false, code: 'INVALID_CONV_ID', message: (e as Error).message };
   }
 
-  const port = opts.port ?? DEFAULT_GEMINI_CDP_PORT;
+  const resolved = resolveGeminiAccountPort({ port: opts.port, account: opts.account, profile: opts.profile });
+  if (!resolved.ok) return resolved;
+  const port = resolved.port;
   let targets;
   try {
     targets = await listTargets(port);
@@ -596,6 +629,7 @@ export async function geminiWebCdpDeleteConversation(opts: {
 }
 
 export const GEMINI_WEB_READ_ACTIONS = [
+  'accounts',
   'overview',
   'login-status',
   'health-check',
@@ -618,6 +652,8 @@ export const GEMINI_WEB_READ_ACTIONS = [
 
 export const GEMINI_WEB_WRITE_ACTIONS = [
   'login',
+  'set-default',
+  'remove-account',
   'install-idle-banner',
   'send',
   'create',
@@ -756,7 +792,7 @@ export async function geminiWebCdpAction(
   action: string,
   params: Record<string, unknown> = {},
 ): Promise<GeminiWebCdpEvalResult | GeminiCdpSendError> {
-  const port =
+  const rawPort =
     typeof params.port === 'number' && Number.isFinite(params.port) && params.port > 0
       ? Math.floor(params.port)
       : undefined;
@@ -768,6 +804,66 @@ export async function geminiWebCdpAction(
   const optStr = (k: string): string | undefined => (typeof params[k] === 'string' ? (params[k] as string) : undefined);
   const optNum = (k: string): number | undefined =>
     typeof params[k] === 'number' && Number.isFinite(params[k]) ? (params[k] as number) : undefined;
+  const account = optStr('account');
+  const profile = optStr('profile');
+
+  // Account management actions do not require an active CDP port.
+  if (action === 'accounts') {
+    const probe = params.probe !== false && params.probe !== '0' && params.probe !== 'false';
+    const { defaultProfile, accounts } = listGeminiAccounts();
+    if (!probe) {
+      return { ok: true, data: { defaultProfile, accounts } };
+    }
+    const probed = await Promise.all(
+      accounts.map(async (acc) => {
+        const status = await geminiWebLoginStatus(acc.port);
+        return {
+          ...acc,
+          email: status.email || acc.email,
+          live: {
+            reachable: status.ok,
+            loggedIn: status.loggedIn,
+            reason: status.reason,
+            policyName: status.policyName,
+            modelCount: status.modelCount ?? null,
+            pageUrl: status.pageUrl,
+            hint: status.hint ?? null,
+          },
+        };
+      }),
+    );
+    return { ok: true, data: { defaultProfile, accounts: probed } };
+  }
+  if (action === 'set-default') {
+    const key = account || profile || '';
+    if (!key.trim()) return { ok: false, code: 'MISSING_ACCOUNT', message: 'account or profile is required' };
+    const updated = setDefaultGeminiAccount(key);
+    if (!updated) return { ok: false, code: 'ACCOUNT_NOT_FOUND', message: `Unknown Gemini Web account/profile "${key}"` };
+    return { ok: true, data: { defaultProfile: updated.profile, account: updated } };
+  }
+  if (action === 'remove-account') {
+    const key = account || profile || '';
+    if (!key.trim()) return { ok: false, code: 'MISSING_ACCOUNT', message: 'account or profile is required' };
+    const removed = removeGeminiAccount(key);
+    if (!removed) return { ok: false, code: 'ACCOUNT_NOT_FOUND', message: `Unknown Gemini Web account/profile "${key}"` };
+    return { ok: true, data: { removed } };
+  }
+  if (action === 'login') {
+    const res = await geminiWebLogin({
+      profile,
+      account,
+      port: rawPort,
+      headless: typeof params.headless === 'boolean' ? params.headless : undefined,
+      browser: typeof params.browser === 'string' ? (params.browser as BrowserKind | 'any-chromium') : undefined,
+    });
+    if (!res.ok) return { ok: false, code: res.code.toUpperCase(), message: res.message };
+    return { ok: true, data: res };
+  }
+
+  // Resolve target port from explicit port, account/profile, or registry default.
+  const resolved = resolveGeminiAccountPort({ port: rawPort, account, profile });
+  if (!resolved.ok) return resolved;
+  const port = resolved.port;
 
   switch (action) {
     case 'overview': {
@@ -775,7 +871,7 @@ export async function geminiWebCdpAction(
       return { ok: true, data };
     }
     case 'login-status': {
-      const status = await geminiWebLoginStatus(port ?? DEFAULT_GEMINI_CDP_PORT);
+      const status = await geminiWebLoginStatus(port);
       if (!status.ok) {
         return { ok: false, code: status.reason.toUpperCase(), message: status.hint || status.reason, data: status };
       }
@@ -847,16 +943,6 @@ export async function geminiWebCdpAction(
       const s = safeSnippet(() => snippetTurnMetadata(responseId));
       if (!s.ok) return s;
       return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
-    }
-    case 'login': {
-      const res = await geminiWebLogin({
-        profile: optStr('profile'),
-        port,
-        headless: typeof params.headless === 'boolean' ? params.headless : undefined,
-        browser: typeof params.browser === 'string' ? (params.browser as BrowserKind | 'any-chromium') : undefined,
-      });
-      if (!res.ok) return { ok: false, code: res.code.toUpperCase(), message: res.message };
-      return { ok: true, data: res };
     }
     case 'install-idle-banner':
       return geminiWebCdpInstallIdleBanner({

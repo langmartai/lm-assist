@@ -28,7 +28,7 @@ from elsewhere); this page is the navigation layer.
 - [api-endpoints.md](./api-endpoints.md) — the Core REST API: endpoints, query params, the three session indexing dimensions
 - [claude-code-routes.md](./claude-code-routes.md) — Claude Code OAuth proxy surface & auto-activated IDE/CLI MCP integrations (Antigravity/`agy` `/antigravity`, Gemini CLI/App `/gemini`, VS Code, Cursor, Codex, etc.)
 - [claude-ai-routes.md](./claude-ai-routes.md) — claude.ai web-session proxy surface (28 endpoints, cookie + via-Chrome paths)
-- [gemini-web-routes.md](./gemini-web-routes.md) — Gemini Web (`gemini.google.com`) via-Chrome JS bridge, direct Core-side CDP REST routes, `gemini_web_query`/`gemini_web_mutate` MCP tools, and `/gemini` Web UI
+- [gemini-web-routes.md](./gemini-web-routes.md) — Gemini Web (`gemini.google.com`) multi-account registry, via-Chrome JS bridge, direct Core-side CDP REST routes, `gemini_web_query`/`gemini_web_mutate` MCP tools, and `/gemini` Web UI
 - [antigravity-sessions.md](./antigravity-sessions.md) — local Antigravity Desktop/CLI session reader, `/antigravity-sessions` REST API, and `antigravity_list_sessions` / `antigravity_get_session` MCP tools
 - [gemini-autonomy-workflow.md](./gemini-autonomy-workflow.md) — starter prompt, Windows/Linux host-execution cheat-sheet, and end-to-end engineering workflow for Gemini chat (`gemini` MCP profile)
 - [workspace-tools.md](./workspace-tools.md) — non-Claude cross-platform workspace tools (`shell_exec`, `fs_write`, `fs_edit`, `fs_grep`, `git_query`, `git_mutate`, `http_probe`, `web_check`) and `/workspace/*` REST API

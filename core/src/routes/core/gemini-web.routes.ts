@@ -67,6 +67,14 @@ function queryInt(q: Record<string, string | undefined>, key: string): number | 
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+function queryAccount(q: Record<string, string | undefined>): { port?: number; account?: string; profile?: string } {
+  return {
+    port: queryPort(q),
+    account: typeof q.account === 'string' && q.account.trim() ? q.account.trim() : undefined,
+    profile: typeof q.profile === 'string' && q.profile.trim() ? q.profile.trim() : undefined,
+  };
+}
+
 function actionResult(res: Awaited<ReturnType<typeof geminiWebCdpAction>>) {
   if (!res.ok) {
     return {
@@ -516,19 +524,21 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
     },
 
     // POST /gemini-web/browser/login
-    //   Body: { profile?, port?, headless?, browser? }
+    //   Body: { profile?, account?, port?, headless?, browser? }
     {
       method: 'POST',
       pattern: /^\/gemini-web\/browser\/login$/,
       handler: async (req) => {
         const b = (req.body || {}) as {
           profile?: string;
+          account?: string;
           port?: number;
           headless?: boolean;
           browser?: BrowserKind | 'any-chromium';
         };
         const result = await geminiWebLogin({
           profile: typeof b.profile === 'string' ? b.profile : undefined,
+          account: typeof b.account === 'string' ? b.account : undefined,
           port: typeof b.port === 'number' && b.port > 0 ? b.port : undefined,
           headless: typeof b.headless === 'boolean' ? b.headless : undefined,
           browser: typeof b.browser === 'string' ? b.browser : undefined,
@@ -543,28 +553,15 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       },
     },
 
-    // GET /gemini-web/browser/login/status?port=9225
+    // GET /gemini-web/browser/login/status?port=9225&account=...
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/login\/status$/,
-      handler: async (req) => {
-        const q = req.query || {};
-        const parsed = typeof q.port === 'string' ? parseInt(q.port, 10) : NaN;
-        const port = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_GEMINI_CDP_PORT;
-        const status = await geminiWebLoginStatus(port);
-        if (!status.ok) {
-          return {
-            success: false,
-            error: { code: status.reason.toUpperCase(), message: status.hint || status.reason },
-            data: status,
-          };
-        }
-        return { success: true, data: status };
-      },
+      handler: async (req) => actionResult(await geminiWebCdpAction('login-status', queryAccount(req.query || {}))),
     },
 
     // POST /gemini-web/browser/send
-    //   Body: { port?, convId?, createNew?, prompt, model?, thinkingLevel?, tool?, timeoutMs? }
+    //   Body: { port?, account?, profile?, convId?, createNew?, prompt, model?, thinkingLevel?, tool?, timeoutMs? }
     //   Core-side trusted CDP send (uses Input.dispatchKeyEvent Enter + BardVeMetadataKey + hNvQHb).
     {
       method: 'POST',
@@ -574,6 +571,8 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         const tl = b.thinkingLevel ?? b.thinking_level;
         const res = await geminiWebCdpSend({
           port: typeof b.port === 'number' && b.port > 0 ? b.port : undefined,
+          account: typeof b.account === 'string' ? b.account : undefined,
+          profile: typeof b.profile === 'string' ? b.profile : undefined,
           convId: typeof b.convId === 'string' ? b.convId : undefined,
           createNew: typeof b.createNew === 'boolean' ? b.createNew : undefined,
           prompt: typeof b.prompt === 'string' ? b.prompt : '',
@@ -593,19 +592,13 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       },
     },
 
-    // GET /gemini-web/browser/overview?port=9225&limit=20
+    // GET /gemini-web/browser/overview?port=9225&account=...&limit=20
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/overview$/,
       handler: async (req) => {
         const q = req.query || {};
-        const parsedPort = typeof q.port === 'string' ? parseInt(q.port, 10) : NaN;
-        const parsedLimit = typeof q.limit === 'string' ? parseInt(q.limit, 10) : NaN;
-        const data = await geminiWebCdpOverview({
-          port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : undefined,
-          limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined,
-        });
-        return { success: true, data };
+        return actionResult(await geminiWebCdpAction('overview', { ...queryAccount(q), limit: queryInt(q, 'limit') }));
       },
     },
 
@@ -614,9 +607,11 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       method: 'POST',
       pattern: /^\/gemini-web\/browser\/conversations\/(?<id>[^/?]+)\/delete$/,
       handler: async (req) => {
-        const b = (req.body || {}) as { port?: number };
+        const b = (req.body || {}) as { port?: number; account?: string; profile?: string };
         const res = await geminiWebCdpDeleteConversation({
           port: typeof b.port === 'number' && b.port > 0 ? b.port : undefined,
+          account: typeof b.account === 'string' ? b.account : undefined,
+          profile: typeof b.profile === 'string' ? b.profile : undefined,
           convId: req.params.id || '',
         });
         if (!res.ok) {
@@ -630,21 +625,42 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       },
     },
 
+    // Multi-account registry routes:
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/accounts$/,
+      handler: async (req) => {
+        const q = req.query || {};
+        const probe = q.probe !== '0' && q.probe !== 'false';
+        return actionResult(await geminiWebCdpAction('accounts', { probe }));
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/accounts\/default$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('set-default', (req.body || {}) as Record<string, unknown>)),
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/accounts\/remove$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('remove-account', (req.body || {}) as Record<string, unknown>)),
+    },
+
     // Direct Core-side CDP routes covering the rest of the Gemini Web surface:
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/health-check$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('health-check', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('health-check', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/identify$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('identify', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('identify', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/models$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('models', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('models', queryAccount(req.query || {}))),
     },
     {
       method: 'POST',
@@ -663,7 +679,7 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         const q = req.query || {};
         return actionResult(
           await geminiWebCdpAction('conversations', {
-            port: queryPort(q),
+            ...queryAccount(q),
             limit: queryInt(q, 'limit'),
             cursor: typeof q.cursor === 'string' ? q.cursor : undefined,
           }),
@@ -691,7 +707,7 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         const q = req.query || {};
         return actionResult(
           await geminiWebCdpAction('attachments', {
-            port: queryPort(q),
+            ...queryAccount(q),
             convId: req.params.id || '',
             maxTurns: queryInt(q, 'maxTurns'),
           }),
@@ -705,7 +721,7 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         const q = req.query || {};
         return actionResult(
           await geminiWebCdpAction('conversation', {
-            port: queryPort(q),
+            ...queryAccount(q),
             convId: req.params.id || '',
             maxTurns: queryInt(q, 'maxTurns'),
           }),
@@ -730,42 +746,42 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/usage$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('usage', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('usage', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/profile$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('profile', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('profile', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/gems$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('gems', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('gems', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/saved-info$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('saved-info', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('saved-info', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/scheduled-tasks$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('scheduled-tasks', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('scheduled-tasks', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/extensions$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('extensions', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('extensions', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/notebooks$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('notebooks', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('notebooks', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/subscription$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('subscription', { port: queryPort(req.query || {}) })),
+      handler: async (req) => actionResult(await geminiWebCdpAction('subscription', queryAccount(req.query || {}))),
     },
     {
       method: 'GET',
@@ -773,7 +789,7 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       handler: async (req) =>
         actionResult(
           await geminiWebCdpAction('turn', {
-            port: queryPort(req.query || {}),
+            ...queryAccount(req.query || {}),
             responseId: req.params.id || '',
           }),
         ),

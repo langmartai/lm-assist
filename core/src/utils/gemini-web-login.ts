@@ -32,8 +32,17 @@ import {
 import { installBanner } from './claudeai-banner';
 import { snippetHealthCheck, snippetIdentify } from './gemini-web-via-chrome';
 
-export const DEFAULT_GEMINI_CDP_PORT = 9225;
-export const GEMINI_DATA_DIR = path.join(os.homedir(), '.lm-assist', 'gemini-web');
+import {
+  DEFAULT_GEMINI_CDP_PORT,
+  geminiProfileDirPath,
+  getGeminiDataDir,
+  recordGeminiAccountStatusByPort,
+  sanitizeGeminiProfile,
+  upsertGeminiAccount,
+} from './gemini-web-accounts';
+
+export { DEFAULT_GEMINI_CDP_PORT };
+export const GEMINI_DATA_DIR = getGeminiDataDir();
 export const GEMINI_LOGIN_URL =
   'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp&passive=false';
 
@@ -79,8 +88,7 @@ export interface GeminiWebLoginStatusResult {
  * Sanitizes profile names to safe filesystem segments.
  */
 export function geminiProfileDir(profile = 'default'): string {
-  const safe = String(profile || 'default').replace(/[^\w.-]+/g, '_') || 'default';
-  return path.join(GEMINI_DATA_DIR, 'login-profile', safe);
+  return geminiProfileDirPath(profile);
 }
 
 /**
@@ -200,6 +208,8 @@ export async function geminiWebLoginStatus(
       onMismatch: { action: 'hide' },
     }).catch(() => undefined);
 
+    recordGeminiAccountStatusByPort(port, { loggedIn: true, email });
+
     return {
       ok: true,
       port,
@@ -211,6 +221,8 @@ export async function geminiWebLoginStatus(
       pageUrl: health.pageUrl || tab.url || null,
     };
   }
+
+  recordGeminiAccountStatusByPort(port, { loggedIn: false });
 
   return {
     ok: true,
@@ -231,12 +243,19 @@ export async function geminiWebLoginStatus(
  */
 export async function geminiWebLogin(opts: {
   profile?: string;
+  account?: string;
   port?: number;
   headless?: boolean;
   browser?: BrowserKind | 'any-chromium';
 } = {}): Promise<GeminiWebLoginResult | GeminiWebLoginError> {
-  const port = opts.port ?? DEFAULT_GEMINI_CDP_PORT;
-  const profileDir = geminiProfileDir(opts.profile || 'default');
+  const profileName = sanitizeGeminiProfile(opts.profile || opts.account || 'default');
+  const regRecord = upsertGeminiAccount({
+    profile: profileName,
+    port: opts.port,
+    ...(opts.account && opts.account.includes('@') ? { email: opts.account } : {}),
+  });
+  const port = regRecord.port;
+  const profileDir = regRecord.profileDir;
   const headless = opts.headless === true;
 
   let pid: number | null = null;
@@ -291,6 +310,13 @@ export async function geminiWebLogin(opts: {
   }).catch(() => undefined);
 
   const status = await geminiWebLoginStatus(port);
+  upsertGeminiAccount({
+    profile: profileName,
+    port,
+    email: status.email ?? undefined,
+    lastLoggedIn: status.loggedIn,
+    lastCheckedAt: new Date().toISOString(),
+  });
   let pageUrl = status.pageUrl;
   let note = status.loggedIn
     ? `Already logged in${status.email ? ` as ${status.email}` : ''}; Gemini Web bridge is ready.`

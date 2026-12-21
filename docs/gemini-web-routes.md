@@ -110,12 +110,24 @@ All routes execute directly against CDP port `9225` (or `?port=` / `body.port`) 
 
 ---
 
+## Multi-Account Registry (`accounts.json`)
+
+Each Gemini Web account runs in its own isolated Chrome `--user-data-dir` (`~/.lm-assist/gemini-web/login-profile/<profile>`) and auto-allocated CDP port (`9225+`), tracked in `~/.lm-assist/gemini-web/accounts.json` (`core/src/utils/gemini-web-accounts.ts`; no passwords, cookies, or tokens are stored). Pre-existing profile folders under `login-profile/` are discovered automatically (ignoring `Crashpad`).
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/gemini-web/browser/accounts` | List all registered/discovered accounts with `isDefault`, `port`, `email`, and optional live probe (`?probe=1\|0`, default `1`). |
+| `POST` | `/gemini-web/browser/accounts/default` | Set the default account (`{ account \| profile }`). |
+| `POST` | `/gemini-web/browser/accounts/remove` | Remove an entry from `accounts.json` without deleting its Chrome profile directory (`{ account \| profile }`). |
+
+Every `/gemini-web/browser/*` route and both MCP tools accept `account` (email, profile name, or label) or `profile` as an alternative to `port`; unknown accounts fail closed with `ACCOUNT_NOT_FOUND`.
+
 ## MCP Tools (`gemini-web` category)
 
-Exposed in both `gemini` and `admin` profiles (`core/src/mcp-server/tools/gemini-web.ts`), wrapping the `/gemini-web/browser/*` routes with the standard fleet `node` selector:
+Exposed in both `gemini` and `admin` profiles (`core/src/mcp-server/tools/gemini-web.ts`), wrapping the `/gemini-web/browser/*` routes with the standard fleet `node` selector and optional `account`:
 
-- **`gemini_web_query` (`read`):** `overview`, `login-status`, `health-check`, `identify`, `models`, `conversations`, `conversation`, `attachments`, `download`, `usage`, `profile`, `gems`, `saved-info`, `scheduled-tasks`, `extensions`, `notebooks`, `subscription`, `turn`.
-- **`gemini_web_mutate` (`write`):** `login`, `install-idle-banner`, `send` (text/image/video), `create`, `rename`, `delete` *(destructive)*, `switch-model`, `select-tool`, `upload` (25 MiB max), `process-file`, `rpc`.
+- **`gemini_web_query` (`read`):** `accounts`, `overview`, `login-status`, `health-check`, `identify`, `models`, `conversations`, `conversation`, `attachments`, `download`, `usage`, `profile`, `gems`, `saved-info`, `scheduled-tasks`, `extensions`, `notebooks`, `subscription`, `turn`.
+- **`gemini_web_mutate` (`write`):** `login`, `set-default`, `remove-account`, `install-idle-banner`, `send` (text/image/video), `create`, `rename`, `delete` *(destructive)*, `switch-model`, `select-tool`, `upload` (25 MiB max), `process-file`, `rpc`.
 
 ---
 

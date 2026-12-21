@@ -339,13 +339,13 @@ KVM uses \`qemu:///system\`. Strict name/path charsets guard privileged executio
 - \`colab_mutate({action, ...})\` — create/stop/restart runtimes, execute code, manage packages/files.
 Pass \`node=<host>\` for the host configured with \`google-colab-cli\`.`,
 
-  'gemini-web': `# Guide: Gemini Web (gemini.google.com) direct CDP bridge
-Drives a dedicated persistent-profile Chrome on CDP port \`9225\` (default):
-- \`gemini_web_query({node?, action, port?, convId?, responseId?, url?, limit?, cursor?, maxTurns?})\`
-  • \`action\`: \`overview\` | \`login-status\` | \`health-check\` | \`identify\` | \`models\` | \`conversations\` | \`conversation\` | \`attachments\` | \`download\` | \`usage\` | \`profile\` | \`gems\` | \`saved-info\` | \`scheduled-tasks\` | \`extensions\` | \`notebooks\` | \`subscription\` | \`turn\`.
-- \`gemini_web_mutate({node?, action, port?, ...})\`
-  • \`action\`: \`login\` | \`install-idle-banner\` | \`send\` (text/image/video) | \`create\` | \`rename\` | \`delete\` (destructive) | \`switch-model\` | \`select-tool\` | \`upload\` (25 MiB max) | \`process-file\` | \`rpc\`.
-- First call \`gemini_web_query({action:"login-status"})\`; if CDP is unreachable, call \`gemini_web_mutate({action:"login", profile:"<name>"})\` so the user can sign in manually (never enter credentials).`,
+  'gemini-web': `# Guide: Gemini Web (gemini.google.com) multi-account CDP bridge
+Each account gets its own persistent Chrome profile + CDP port (auto-allocated from \`9225\` in \`~/.lm-assist/gemini-web/accounts.json\`):
+- \`gemini_web_query({node?, action, account?, port?, convId?, responseId?, url?, limit?, cursor?, maxTurns?})\`
+  • \`action\`: \`accounts\` | \`overview\` | \`login-status\` | \`health-check\` | \`identify\` | \`models\` | \`conversations\` | \`conversation\` | \`attachments\` | \`download\` | \`usage\` | \`profile\` | \`gems\` | \`saved-info\` | \`scheduled-tasks\` | \`extensions\` | \`notebooks\` | \`subscription\` | \`turn\`.
+- \`gemini_web_mutate({node?, action, account?, port?, ...})\`
+  • \`action\`: \`login\` | \`set-default\` | \`remove-account\` | \`install-idle-banner\` | \`send\` (text/image/video) | \`create\` | \`rename\` | \`delete\` (destructive) | \`switch-model\` | \`select-tool\` | \`upload\` (25 MiB max) | \`process-file\` | \`rpc\`.
+- Start with \`gemini_web_query({action:"accounts"})\`. Pass \`account="<email|profile>"\` on any call to target a specific account (fails closed with \`ACCOUNT_NOT_FOUND\` if unknown). If signed out, call \`gemini_web_mutate({action:"login", profile:"<name>"})\` so the user signs in manually (never enter credentials).`,
 
   speaking: `# Guide: speaking & naming
 Tool handle IDs (\`bl_…\`, UUIDs, \`hostId\`s, \`c_…\`) are for tool arguments, not user-facing names.

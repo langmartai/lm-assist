@@ -64,6 +64,23 @@ interface IdeMcpStatus {
   hubUrl?: string | null;
 }
 
+interface GeminiAccountRow {
+  profile: string;
+  port: number;
+  email: string | null;
+  label: string | null;
+  profileDir: string;
+  isDefault: boolean;
+  existsOnDisk: boolean;
+  live?: {
+    reachable: boolean;
+    loggedIn: boolean;
+    reason: string;
+    pageUrl: string | null;
+    hint: string | null;
+  };
+}
+
 interface SendResult {
   conversationId?: string | null;
   responseId?: string | null;
@@ -93,6 +110,7 @@ export default function GeminiPage() {
 
   const [cdpPort, setCdpPort] = useState(9225);
   const [profileName, setProfileName] = useState('default');
+  const [accounts, setAccounts] = useState<GeminiAccountRow[]>([]);
   const [overview, setOverview] = useState<GeminiOverviewData | null>(null);
   const [mcpStatus, setMcpStatus] = useState<IdeMcpStatus | null>(null);
   const [mcpMode, setMcpMode] = useState<'both' | 'stdio' | 'hub'>('both');
@@ -115,9 +133,10 @@ export default function GeminiPage() {
     setLoading(true);
     setError(null);
     try {
-      const [ovRes, mcpRes] = await Promise.all([
+      const [ovRes, mcpRes, accRes] = await Promise.all([
         workerFetch(`${apiBase}/gemini-web/browser/overview?port=${encodeURIComponent(String(cdpPort))}&limit=20`).catch(() => null),
         workerFetch(`${apiBase}/claude-code/ide-mcp/gemini-cli`).catch(() => null),
+        workerFetch(`${apiBase}/gemini-web/browser/accounts?probe=1`).catch(() => null),
       ]);
       if (ovRes) {
         const j = await ovRes.json();
@@ -126,6 +145,10 @@ export default function GeminiPage() {
       if (mcpRes) {
         const m = await mcpRes.json();
         if (m.success && m.data) setMcpStatus(m.data as IdeMcpStatus);
+      }
+      if (accRes) {
+        const a = await accRes.json();
+        if (a.success && Array.isArray(a.data?.accounts)) setAccounts(a.data.accounts as GeminiAccountRow[]);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -138,21 +161,49 @@ export default function GeminiPage() {
     loadAll();
   }, [loadAll]);
 
-  const handleOpenLogin = async () => {
+  const handleOpenLogin = async (override?: { profile: string; port?: number }) => {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
+      const targetProfile = (override?.profile ?? profileName).trim() || 'default';
+      const body: Record<string, unknown> = { profile: targetProfile, headless: false };
+      if (override?.port) body.port = override.port;
       const res = await workerFetch(`${apiBase}/gemini-web/browser/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profile: profileName.trim() || 'default', port: cdpPort, headless: false }),
+        body: JSON.stringify(body),
       });
       const json = await res.json();
       if (!json.success) {
         setError(json.error?.message || 'Failed to launch Gemini login browser');
       } else {
-        setNotice(json.data?.hint || 'Gemini browser ready.');
+        if (json.data?.port) setCdpPort(Number(json.data.port));
+        setProfileName(targetProfile);
+        setNotice(json.data?.note || `Gemini browser ready for ${targetProfile}.`);
+        await loadAll();
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSetDefaultAccount = async (profile: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await workerFetch(`${apiBase}/gemini-web/browser/accounts/default`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile }),
+      });
+      const json = await res.json();
+      if (!json.success) setError(json.error?.message || 'Failed to set default account');
+      else {
+        setNotice(`Default Gemini Web account set to ${profile}.`);
         await loadAll();
       }
     } catch (e) {
@@ -295,6 +346,93 @@ export default function GeminiPage() {
       )}
 
       <div style={{ flex: 1, overflow: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {/* Registered Gemini Web Accounts */}
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <strong style={{ fontSize: 14, color: 'var(--color-text-primary)' }}>
+              Gemini Web Accounts ({accounts.length})
+            </strong>
+            <span style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
+              Each account uses an isolated Chrome profile and auto-assigned CDP port (9225+).
+            </span>
+          </div>
+          {accounts.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+              No accounts registered yet — enter a profile name below and click Open Login Browser.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {accounts.map((acc) => {
+                const active = acc.port === cdpPort;
+                const signedIn = Boolean(acc.live?.loggedIn);
+                const reachable = Boolean(acc.live?.reachable);
+                return (
+                  <div
+                    key={acc.profile}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      padding: '8px 10px',
+                      borderRadius: 'var(--radius-md)',
+                      border: `1px solid ${active ? 'var(--color-accent)' : 'var(--color-border-default)'}`,
+                      background: active ? 'var(--color-bg-elevated)' : 'transparent',
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong style={{ color: 'var(--color-text-primary)', minWidth: 140 }}>
+                      {acc.email || acc.profile}
+                    </strong>
+                    <span style={{ color: 'var(--color-text-secondary)' }}>
+                      profile <code>{acc.profile}</code> · port <code>{acc.port}</code>
+                    </span>
+                    {acc.isDefault && <span className="badge" style={{ fontSize: 10 }}>default</span>}
+                    <span
+                      style={{
+                        color: signedIn
+                          ? 'var(--color-status-green)'
+                          : reachable
+                            ? 'var(--color-status-amber, #f59e0b)'
+                            : 'var(--color-text-secondary)',
+                      }}
+                    >
+                      {signedIn ? 'Signed in' : reachable ? (acc.live?.reason || 'Sign-in needed') : 'Browser closed'}
+                    </span>
+                    <div style={{ flex: 1 }} />
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={busy || active}
+                      onClick={() => {
+                        setCdpPort(acc.port);
+                        setProfileName(acc.profile);
+                      }}
+                    >
+                      {active ? 'Selected' : 'Select'}
+                    </button>
+                    {!acc.isDefault && (
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        disabled={busy}
+                        onClick={() => handleSetDefaultAccount(acc.profile)}
+                      >
+                        Set Default
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-primary btn-sm"
+                      disabled={busy}
+                      onClick={() => handleOpenLogin({ profile: acc.profile, port: acc.port })}
+                    >
+                      {reachable ? 'Focus / Check' : 'Open Browser'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
           {/* Gemini Web Browser Card */}
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -335,7 +473,7 @@ export default function GeminiPage() {
                 value={profileName}
                 onChange={(e) => setProfileName(e.target.value)}
               />
-              <button className="btn btn-primary btn-sm" onClick={handleOpenLogin} disabled={busy}>
+              <button className="btn btn-primary btn-sm" onClick={() => handleOpenLogin()} disabled={busy}>
                 Open Login Browser
               </button>
             </div>
