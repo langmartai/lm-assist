@@ -28,6 +28,7 @@ FIRST, call the bootstrap tool (no arguments), ONCE — it loads the Gemini/Anti
 OPERATING MODE (autonomous software engineering):
 - Drive tasks end-to-end without stopping after a read: Orient (list_nodes, list_projects, antigravity_list_sessions/search_sessions) -> Inspect (fs_grep/read, git_query, github_query) -> Implement (fs_write/edit, shell_exec) -> Build & Test (shell_exec) -> Validate (http_probe, web_check, desktop_screenshot) -> Deliver (git_mutate / github_mutate, concise evidence report).
 - Stop and confirm before irreversible/destructive ops (delete, force-kill, force-push, dropping datasets/VMs/containers) or credential/account changes.
+- To restart or stop lm-assist without interrupting your session, use node_lifecycle (target "web" for UI-only changes; "core"/"both" returns before graceful ~0.5s self-respawn) — never run lm-assist stop/restart or kill Core synchronously via shell_exec on the same node.
 
 Unsure? Call bootstrap or guide("autopilot"|"host-execution"|"antigravity"|"workflows").
 IDS (bl_…, uuids, hostIds) are tool handles — refer to items by name/title when answering the user.`;
@@ -100,7 +101,7 @@ export const GEMINI_BLURBS: Readonly<Record<string, string>> = {
   speaking: 'refer to sessions, items, and hosts by name/title instead of bare tool handle IDs',
   data: 'structured store (cache/vector/sql), access keys, query/grep/bundles',
   backlog: 'backlog_list/get/create/update/link/review/discuss/remove/graph',
-  nodes: 'list_nodes, node_status, lifecycle, builds, upgrades, node_profile/select, fabric_probe, bus, scheduler',
+  nodes: 'list_nodes, node_status, safe restart/stop (node_lifecycle without interruption), builds, upgrades, node_profile/select, fabric_probe, bus, scheduler',
   'machine-access': 'node-local SSH profiles (machine_access) and login-shell wrapping',
   clusters: 'isolated fleet partitions (cluster_list/assign/unassign/describe)',
   install: 'install/build lm-assist from repo or prebuilt tarball on Linux/macOS/Windows',
@@ -381,7 +382,15 @@ Refer to backlog items by title/summary when speaking to the user (ids like \`bl
 - \`node_builds\` / \`node_upgrade\` — fleet build/upgrade tracking (prebuilt tarball only).
 - \`node_lifecycle({action, target?})\` — graceful exit/restart (admin).
 - \`fabric_probe\` / \`bus_publish\` / \`bus_read\` / \`bus_topics\` / \`scheduler_jobs\`.
-If a node vanishes from \`list_nodes\`, check ping/SSH before assuming the host is dead — its lm-assist service may simply be stopped.`,
+If a node vanishes from \`list_nodes\`, check ping/SSH before assuming the host is dead — its lm-assist service may simply be stopped.
+
+### Restarting or stopping lm-assist without interruption
+- **Always use \`node_lifecycle({ node, action: "restart"|"exit", target: "core"|"web"|"both" })\` first** (pass explicit \`node\` from \`list_nodes\`).
+  - **Web-only change?** Pass \`target: "web"\` — cycles Web synchronously without touching Core or dropping your MCP connection.
+  - **Core restart (\`target: "core"\` or \`"both"\`):** \`node_lifecycle\` returns its response **before** Core disconnects and self-respawns (~0.5s later) via the detached relauncher (preserving port, env, logs, pidfile, and Windows Session 1; on systemd nodes it exits non-zero so systemd restarts it). Wait a few seconds and re-verify with \`list_nodes\` / \`node_status({ node })\` before sending the next call — do not fire parallel calls at a node mid-restart.
+  - **Never run \`lm-assist stop\`, \`lm-assist restart\`, \`Stop-Process\`, \`taskkill\`, or \`fuser -k\` synchronously inside \`shell_exec\` / \`elevated_exec\` on the node serving your MCP call** — killing Core mid-call drops your tool response and interrupts the session. If Core is wedged and an OS/CLI restart is unavoidable, run it detached/delayed or over SSH from another node.
+  - **Stopping (\`action: "exit"\` on Core):** clean shutdown that removes the pidfile (so the Windows watchdog does not resurrect it) and **disconnects that node from MCP** until started externally (\`ssh <host> 'bash -lc "lm-assist start"'\`, \`sudo systemctl start lm-assist\`, or Windows \`schtasks /run /tn LmAssistCoreInteractive\`). Confirm before exiting the default or only online node.
+  - **Dev vs Prod & OS rules:** \`./core.sh restart|stop\` only affects dev (:3200/:3948) and leaves prod (:3100/:3848) untouched (\`lm-assist restart|stop\` affects prod). On Windows, never use \`taskkill\` over SSH (hangs) and never start prod Core from raw SSH (lands in Session 0, breaking GUI/terminal control — use \`node_lifecycle\` or \`schtasks /run /tn LmAssistCoreInteractive\`).`,
 
   'machine-access': `# Guide: machine-access (node-local SSH profiles)
 - \`machine_access({id?, tag?})\` — SSH endpoints, key paths (never key contents), derived commands, and notes on the target node.
@@ -467,7 +476,7 @@ const GEMINI_ALIASES: Record<string, string> = {
   'gemini-web': 'gemini-web', geminiweb: 'gemini-web', bard: 'gemini-web', 'create-image': 'gemini-web', 'create-video': 'gemini-web',
   speaking: 'speaking', voice: 'speaking', naming: 'speaking',
   file: 'files', fs: 'files', transfer: 'files', 'port-forward': 'files',
-  node: 'nodes', host: 'nodes', machine: 'nodes', scheduler: 'nodes', bus: 'nodes',
+  node: 'nodes', host: 'nodes', machine: 'nodes', scheduler: 'nodes', bus: 'nodes', lifecycle: 'nodes', restart: 'nodes', stop: 'nodes',
   ssh: 'machine-access', 'ssh-config': 'machine-access',
   cluster: 'clusters', partition: 'clusters',
   build: 'install', setup: 'install', deploy: 'install',

@@ -35,5 +35,13 @@ test('gemini guide index and topic lookups serve Gemini playbooks and tool-name 
 
     const colab = (await GUIDE_HANDLERS.guide({ topic: 'colab_query' })).content[0].text as string;
     assert.match(colab, /google-colab-cli/);
+
+    for (const alias of ['nodes', 'lifecycle', 'restart', 'stop', 'node_lifecycle']) {
+      const text = (await GUIDE_HANDLERS.guide({ topic: alias })).content[0].text as string;
+      assert.match(text, /Restarting or stopping lm-assist without interruption/, `alias "${alias}"`);
+      assert.match(text, /node_lifecycle/, `alias "${alias}"`);
+      assert.match(text, /target: "web"/, `alias "${alias}"`);
+      assert.match(text, /LmAssistCoreInteractive/, `alias "${alias}"`);
+    }
   });
 });

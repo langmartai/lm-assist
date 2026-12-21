@@ -49,7 +49,7 @@ const ADMIN_PIN = resolveEffectiveProfile('admin');
  *  re-checked at d78c159. It pins "admin ⇒ byte-identical to today" across all 26
  *  sections (re-pinned after feat/vm-guide added guide.vm), the header, the manifest and the footers. Re-pin it only when guide prose is
  *  changed on purpose, from that change's parent. */
-const PRE_PROFILE_SHA256 = 'a2cf3f820ffe03d12d63852d6050b41f6eed714999b9e3a904651ac7e6801c6a';
+const PRE_PROFILE_SHA256 = 'a12bec960de73ef4d881af17c248275a0009f7f6163cb2b5c203d24946f0fddb';
 
 /** A claude.ai-first mandate, in any of the four wordings the defaults use. */
 const MANDATE = /FIRST[^\n]*`list_claudeai_conversations`|`list_claudeai_conversations` FIRST|start with `list_claudeai_conversations`/;
