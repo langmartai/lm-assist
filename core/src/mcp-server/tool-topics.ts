@@ -18,11 +18,16 @@ export const TOPIC_TOOLS: Record<string, string[]> = {
   ccr: ['ccr_preflight', 'ccr_load', 'ccr_mirror', 'ccr_connect', 'ccr_local_bridges', 'ccr_bridge_registry', 'ccr_remote_list', 'ccr_live_list', 'ccr_remote_stop', 'cc_sessions'],
   // node_profile/node_select join the NODES playbook: choosing WHERE work runs is a
   // cross-node concern, and a tool maps to exactly ONE topic.
-  nodes: ['list_nodes', 'open_port_forward', 'close_port_forward', 'list_port_forwards', 'port_forward_stats', 'node_profile', 'node_select'],
+  nodes: [
+    'list_nodes', 'open_port_forward', 'close_port_forward', 'list_port_forwards', 'port_forward_stats',
+    'node_profile', 'node_select', 'node_status', 'node_lifecycle', 'node_builds', 'node_upgrade',
+    'fabric_probe', 'bus_publish', 'bus_read', 'bus_topics', 'scheduler_jobs',
+    'component_list', 'component_manage', 'mcp_profile',
+  ],
   'claude-ai': ['list_claudeai_conversations', 'read_conversation', 'conversation_tokens', 'conversation_fork', 'claudeai_create_conversation', 'claudeai_completion', 'delete_conversation', 'rename_conversation', 'claudeai_list_marketplaces', 'claudeai_list_marketplace_plugins', 'claudeai_list_plugins', 'claudeai_add_marketplace', 'claudeai_remove_marketplace', 'claudeai_set_plugin_enabled', 'list_claudeai_connectors', 'refresh_connector_tools', 'set_connector_tool_access', 'mcp_connectors'],
   account: ['auth_status', 'claude_code_usage', 'claude_code_account', 'claudeai_account', 'claudeai_active_sessions'],
   github: ['github_query', 'github_mutate'],
-  colab: ['colab_query', 'colab_mutate'],
+  colab: ['colab_query', 'colab_mutate', 'colab_web_query', 'colab_web_mutate'],
   files: ['fs_drives', 'fs_list', 'fs_stat', 'fs_read', 'transfer_queue', 'transfer_send_file', 'transfer_list_remote', 'transfer_stats', 'transfer_cancel', 'transfer_status'],
   'ui-pages': ['ui_pages', 'ui_pages_control', 'ui_enable', 'ui_register', 'ui_list', 'ui_grants', 'ui_grant_release', 'ui_unregister', 'ui_screenshot'],
   roles: ['set_role', 'report_status', 'worker_status', 'list_workers', 'decide_gate'],
@@ -35,6 +40,13 @@ export const TOPIC_TOOLS: Record<string, string[]> = {
   'machine-access': ['machine_access'],
   backup: ['backup_run', 'backup_status', 'backup_list', 'backup_search', 'backup_read', 'backup_remove'],
   vm: ['vm_status', 'vm_create', 'vm_power', 'vm_snapshot', 'vm_delete'],
+  antigravity: ['antigravity_list_sessions', 'antigravity_get_session', 'antigravity_search_sessions', 'antigravity_web_query', 'antigravity_web_mutate'],
+  'gemini-web': ['gemini_web_query', 'gemini_web_mutate'],
+  'host-execution': ['shell_exec', 'fs_write', 'fs_edit', 'fs_grep', 'git_query', 'git_mutate', 'http_probe', 'web_check'],
+  backlog: ['backlog_list', 'backlog_get', 'backlog_create', 'backlog_update', 'backlog_link', 'backlog_unlink', 'backlog_review', 'backlog_discuss', 'backlog_remove', 'backlog_graph'],
+  desktop: ['desktop_status', 'desktop_windows', 'desktop_screenshot', 'desktop_window', 'desktop_input', 'desktop_clipboard', 'desktop_process', 'desktop_wait_for', 'desktop_find_text', 'desktop_click_text'],
+  elevated: ['elevated_status', 'elevated_exec', 'elevated_grant', 'elevated_revoke'],
+  container: ['container_status', 'container_run', 'container_power', 'container_logs', 'container_delete'],
 };
 
 /** tool name → topic, built once from TOPIC_TOOLS. A tool listed under two topics

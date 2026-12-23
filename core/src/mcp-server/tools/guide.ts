@@ -19,13 +19,23 @@ import { TOPIC_TOOLS } from '../tool-topics';
 // Profile-aware bootstrap: which tools the EFFECTIVE profile lists. All three modules are
 // already on configure.ts's import path, so the stdio binary's import graph gains nothing.
 import { CATEGORY_ORDER, categoryMeta, toolsInCategory } from '../registry/categories';
-import { getProfile, resolveProfileTools, resolveEffectiveProfile, type EffectiveProfile } from '../registry/profiles';
+import {
+  getProfile,
+  hasCustomBootstrap,
+  resolveEffectiveProfile,
+  resolveProfileBootstrapContent,
+  resolveProfileGuides,
+  resolveProfileTools,
+  type EffectiveProfile,
+} from '../registry/profiles';
 import { currentEffectiveProfile } from '../principal-context';
 import {
   buildGeminiBootstrapPage,
   buildGeminiGuideResponse,
   formatCachedWebSnapshotBlock,
   formatRecentAntigravityBlock,
+  GEMINI_BLURBS,
+  GEMINI_GUIDES,
   isGeminiProfile,
   type RecentAntigravityItem,
 } from './gemini-guide';
@@ -839,6 +849,13 @@ PLATFORM-SIDE STATUS + SCREENSHOTS: the Core heartbeats each page's serving stat
 - A page serving on a port ≠ uiWebPort is invisible through the hub — \`ui_pages\` flags the mismatch; restart the page with the right PORT.
 - Owner-only serving: only the OWNER's signed-in browser can open the URL; anyone else gets a no-access page. That owner = the account whose API key this node holds.
 - \`ui_register\` needs this node's stored platform API key; \`ui_list\` failing with a gateway refusal usually means that key is invalid/absent (hub.json).`,
+  antigravity: GEMINI_GUIDES.antigravity,
+  'gemini-web': GEMINI_GUIDES['gemini-web'],
+  colab: GEMINI_GUIDES.colab,
+  'host-execution': GEMINI_GUIDES['host-execution'],
+  backlog: GEMINI_GUIDES.backlog,
+  elevated: GEMINI_GUIDES.elevated,
+  container: GEMINI_GUIDES.container,
 };
 
 /** Synonyms + every tool name → its topic, so guide("data_get") or guide("storage") both resolve. */
@@ -913,6 +930,13 @@ const BLURB: Record<string, string> = {
   backup: 'browse/query and manage the fleet backup on node 107 — list what is in it, search/read backed-up sessions, memory, rules and claude.ai conversations WITHOUT restoring, run a capture, and remove an item for real (incl. repacking a snapshot); secrets are excluded at capture',
   'machine-access': 'how to reach OTHER machines FROM a node — node-local SSH profiles (user/host/key-path/notes) via machine_access, with ssh-config import + reachability check; run the reported command ON that node, wrap it in `bash -lc`, and never read an EMPTY registry as "no route"',
   vm: 'manage VIRTUAL MACHINES on a node — Hyper-V (Windows) or KVM/libvirt (Linux) behind ONE contract (vm_status doctor+inventory, vm_create, vm_power, vm_snapshot, vm_delete): privilege paths, explicit storage root, charset security boundary, managed-VM gate, nested-VM sizing rule',
+  antigravity: GEMINI_BLURBS.antigravity,
+  'gemini-web': GEMINI_BLURBS['gemini-web'],
+  colab: GEMINI_BLURBS.colab,
+  'host-execution': GEMINI_BLURBS['host-execution'],
+  backlog: GEMINI_BLURBS.backlog,
+  elevated: GEMINI_BLURBS.elevated,
+  container: GEMINI_BLURBS.container,
 };
 
 /** Separator line used between sections in the bootstrap output (reused by the auth block).
@@ -1381,6 +1405,9 @@ export function buildBootstrapPage(
     identity?: string;
     auth?: string;
     cluster?: string;
+    /** Optional cross-surface snapshot (Antigravity local sessions + cached Gemini/Antigravity Web).
+     *  Omitted/empty ⇒ byte-identical to the pre-surfaces page. */
+    surfaces?: string;
     /** The effective profile's view; absent/null ⇒ the pre-profile page, byte for byte. */
     view?: BootstrapProfileView | null;
   },
@@ -1396,7 +1423,7 @@ export function buildBootstrapPage(
     const header = scopeSwap(parts.view)(mandateSwap(parts.view)(lookup?.('bootstrap.header')?.contentOverride ?? BOOTSTRAP_HEADER_DEFAULT));
     const manifest = buildManifest(pages, lookup, parts.view);
     const head = [parts.identity, header, manifest].filter(Boolean).join('\n\n');
-    const status = [parts.auth, parts.cluster].filter(Boolean).join('');
+    const status = [parts.auth, parts.cluster, parts.surfaces].filter(Boolean).join('');
     return head + sep + sectionText + status + sep + footer;
   }
   const contHeader = `# lm-assist bootstrap — page ${idx + 1} of ${total} (continued)\nTopics on this page: ${pages[idx].join(', ')}. Full manifest was on page 1.`;
@@ -1472,15 +1499,15 @@ async function clusterBlock(): Promise<string> {
   } catch { return ''; }
 }
 
-async function recentAntigravityBlock(limit = 5): Promise<string> {
+async function recentAntigravityItems(limit = 5): Promise<RecentAntigravityItem[]> {
   try {
     const { listAntigravitySessions, getAntigravitySession } =
       require('../../antigravity') as typeof import('../../antigravity');
-    let list = listAntigravitySessions({ scope: '30d', app: 'desktop', includeSubagents: false, limit });
+    let list = listAntigravitySessions({ scope: '30d', app: 'all', includeSubagents: false, limit });
     if (list.sessions.length === 0) {
-      list = listAntigravitySessions({ scope: 'all', app: 'desktop', includeSubagents: false, limit });
+      list = listAntigravitySessions({ scope: 'all', app: 'all', includeSubagents: false, limit });
     }
-    const items: RecentAntigravityItem[] = await Promise.all(
+    return await Promise.all(
       list.sessions.map(async (s) => {
         let lastPrompt: string | null = null;
         try {
@@ -1502,10 +1529,13 @@ async function recentAntigravityBlock(limit = 5): Promise<string> {
         };
       }),
     );
-    return formatRecentAntigravityBlock(items);
   } catch {
-    return formatRecentAntigravityBlock([]);
+    return [];
   }
+}
+
+async function recentAntigravityBlock(limit = 5): Promise<string> {
+  return formatRecentAntigravityBlock(await recentAntigravityItems(limit));
 }
 
 function cachedWebSnapshotBlock(): string {
@@ -1518,8 +1548,39 @@ function cachedWebSnapshotBlock(): string {
   }
 }
 
+/**
+ * Compact cross-surface awareness block for non-`gemini` bootstrap so AI understands
+ * what is active across Antigravity (Desktop + CLI) and cached Gemini/Antigravity Web
+ * without incurring any live CDP/server API wait. Bounded to protect the 64 KiB cap.
+ */
+async function allSurfacesBlock(): Promise<string> {
+  try {
+    const [agItems, webBlock] = await Promise.all([recentAntigravityItems(3), Promise.resolve(cachedWebSnapshotBlock())]);
+    const parts: string[] = [];
+    if (agItems.length > 0) parts.push(formatRecentAntigravityBlock(agItems));
+    if (webBlock) parts.push(webBlock);
+    if (parts.length === 0) return '';
+    let combined = '\n\n## Active surfaces overview (Antigravity & Gemini Web — cached, zero live wait)\n' + parts.join('\n\n');
+    if (Buffer.byteLength(combined, 'utf8') > 2800) {
+      combined = combined.slice(0, 2760) + '\n…(use antigravity_list_sessions / gemini_web_query for full lists)';
+    }
+    return combined;
+  } catch {
+    return '';
+  }
+}
+
 async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolResult> {
   const ep = profileForThisCall();
+  const customBootstrap = ep ? resolveProfileBootstrapContent(ep.name) : null;
+  if (customBootstrap) {
+    const customGuides = resolveProfileGuides(ep!.name);
+    const guideLine = customGuides
+      ? `\n\n## Available Guides\nCall \`guide(topic=...)\` for deeper recipes: ${Object.keys(customGuides).sort().map((k) => `\`${k}\``).join(', ')}.`
+      : '';
+    const footer = '── page 1 of 1 · bootstrap complete, no further pages · re-read any topic with `guide(topic=...)` ──';
+    return ok([fleetIdentity(ep ?? undefined), customBootstrap + guideLine, footer].filter(Boolean).join(sep));
+  }
   const view = viewFor(ep);
   if (isGeminiProfile(ep)) {
     const [cluster, recentAntigravity] = await Promise.all([clusterBlock(), recentAntigravityBlock(5)]);
@@ -1532,7 +1593,12 @@ async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolRe
       view,
     }));
   }
-  const [lookup, auth, cluster] = await Promise.all([contentLookup(), authBlock(), clusterBlock()]);
+  const [lookup, auth, cluster, surfaces] = await Promise.all([
+    contentLookup(),
+    authBlock(),
+    clusterBlock(),
+    allSurfacesBlock(),
+  ]);
   const entries = bootstrapEntries(lookup, view, ep);
   const contentBudget = maxResultBytes() - BOOTSTRAP_WRAP_RESERVE;
   const pages = paginateEntries(entries, contentBudget);
@@ -1540,12 +1606,26 @@ async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolRe
   // and an out-of-range page returns the last page rather than an error.
   const rawPage = Number(args.page);
   const pageNum = Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(Math.floor(rawPage), pages.length) : 1;
-  return ok(buildBootstrapPage(pageNum, { entries, pages, lookup, identity: fleetIdentity(), auth, cluster, view }));
+  return ok(buildBootstrapPage(pageNum, { entries, pages, lookup, identity: fleetIdentity(), auth, cluster, surfaces, view }));
 }
 
 async function handleGuide(args: Record<string, unknown>): Promise<McpToolResult> {
   const raw = String((args.topic ?? args.use_case ?? args.tool ?? '') as string).trim().toLowerCase();
   const ep = profileForThisCall();
+  const customGuides = ep ? resolveProfileGuides(ep.name) : null;
+  if (customGuides) {
+    const topics = Object.keys(customGuides).sort();
+    if (!raw || raw === 'index' || raw === 'help' || raw === 'list' || raw === 'topics') {
+      const lines = topics.map((k) => `- \`${k}\``);
+      return ok(`# Guides for profile \`${ep!.name}\`\nCall \`bootstrap()\` for the full overview, or \`guide(topic=...)\` for one topic:\n${lines.join('\n')}`);
+    }
+    if (Object.hasOwn(customGuides, raw)) return ok(customGuides[raw]);
+    const sub = topics.find((k) => k.includes(raw) || raw.includes(k));
+    if (sub) return ok(customGuides[sub]);
+    if (hasCustomBootstrap(ep!.name)) {
+      return ok(`No guide titled "${args.topic ?? args.use_case ?? args.tool}" in profile \`${ep!.name}\`. Available topics: ${topics.map((k) => `\`${k}\``).join(', ')}. Call \`bootstrap()\` for the main playbook.`);
+    }
+  }
   const view = viewFor(ep);
   if (isGeminiProfile(ep)) {
     return ok(buildGeminiGuideResponse(raw, { ep, view }));

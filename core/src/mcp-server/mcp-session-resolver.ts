@@ -36,11 +36,13 @@ import { liveness } from '../worker-role/model';
 import { getRecord } from '../worker-role/worker-store';
 import { loadPersistedMarkers, schedulePersistMarkers, type PersistedMarker } from './bootstrap-persist';
 import { fleetBootstrappedAt, publishBootstrapToFleet } from './bootstrap-registry';
-import { activeProfileName, isNarrowedProfile, resolveEffectiveProfile, type EffectiveProfile } from './registry/profiles';
+import { activeProfileName, hasCustomBootstrap, isNarrowedProfile, resolveEffectiveProfile, type EffectiveProfile } from './registry/profiles';
 
 export interface Candidate { id: string; label?: string; updatedAt?: string }
 export interface CallerCandidates {
-  claudeAi?: Candidate; claudeCode?: Candidate; precise?: boolean; resolvedAt: number;
+  claudeAi?: Candidate; claudeCode?: Candidate;
+  antigravity?: Candidate; geminiWeb?: Candidate;
+  precise?: boolean; resolvedAt: number;
   /** Set when the answer came from the slot DEADLINE rather than a completed resolution.
    *  Identity is best-effort, so a timeout degrades instead of throwing — every caller
    *  (mission-actor, backlog actorFor, rename_conversation) already handles "no candidates",
@@ -261,12 +263,44 @@ export interface RecencyDeps {
   /** Optional O(1) per-row lookup for fields the cheap listing cannot know. Wired only by
    *  liveDeps — see liveEnrichRow for why injected deps must not get it. */
   enrich?: (row: { sessionId?: string; filePath?: string; cacheData?: Record<string, unknown> }) => any;
+  /** Optional local Antigravity session lookup (wired on liveDeps; omitted in hermetic tests). */
+  antigravity?: () => Candidate | null;
+  /** Optional cached Gemini Web conversation lookup (zero CDP/network; wired on liveDeps). */
+  geminiWeb?: () => Candidate | null;
+}
+function liveAntigravityCandidate(): Candidate | null {
+  try {
+    const { listAntigravitySessions } = require('../antigravity') as typeof import('../antigravity');
+    const res = listAntigravitySessions({ scope: '30d', app: 'all', includeSubagents: false, limit: 1 });
+    const top = res.sessions?.[0];
+    if (!top?.id) return null;
+    return { id: `ag:${top.id}`, label: top.title || top.project || '(untitled)', updatedAt: top.lastModifiedAt ?? undefined };
+  } catch { return null; }
+}
+function liveGeminiWebCandidate(): Candidate | null {
+  try {
+    const { readCachedBootstrapSnapshots } = require('../utils/gemini-antigravity-cache') as typeof import('../utils/gemini-antigravity-cache');
+    const snaps = readCachedBootstrapSnapshots(1);
+    for (const s of snaps) {
+      const conv = s.geminiConversations?.conversations?.[0];
+      if (conv?.id) {
+        return {
+          id: `gw:${s.accountKey}:${conv.id}`,
+          label: conv.title || '(untitled)',
+          updatedAt: s.geminiConversations?.lastUpdated,
+        };
+      }
+    }
+    return null;
+  } catch { return null; }
 }
 const liveDeps: RecencyDeps = {
   conversations: (signal) =>
     listConversations({ limit: 5, consistency: 'eventual', signal, timeoutMs: RESOLVE_TIMEOUT_MS }) as Promise<unknown>,
   sessions: () => walkRecentSessions() as unknown[],
   enrich: liveEnrichRow,
+  antigravity: liveAntigravityCandidate,
+  geminiWeb: liveGeminiWebCandidate,
 };
 
 /** The resolution currently running, shared by every caller that arrives while it is in
@@ -462,6 +496,15 @@ function startSlot(deps: RecencyDeps): Slot {
       const top = all.filter((s: any) => s?.sessionId).sort((a: any, b: any) => (b.cacheData?.fileMtime || 0) - (a.cacheData?.fileMtime || 0))[0];
       if (top) out.claudeCode = candidateFromRow(enrichRow(top as SessionRow, deps));
     } catch { /* no sessions → omit */ }
+    // Antigravity local session + cached Gemini Web snapshot (disk-only, zero CDP/network).
+    try {
+      const ag = deps.antigravity?.();
+      if (ag) out.antigravity = ag;
+    } catch { /* no local antigravity sessions */ }
+    try {
+      const gw = deps.geminiWeb?.();
+      if (gw) out.geminiWeb = gw;
+    } catch { /* no cached gemini web conversations */ }
     // Stamp at COMPLETION, not at start. Stamping the start time meant a resolution that
     // took longer than the TTL wrote an ALREADY-EXPIRED entry, so the very next caller
     // re-resolved from cold — measured on prod as an 8.2s call landing right after a warm
@@ -584,6 +627,9 @@ export function identityHeader(c: CallerCandidates, profile?: EffectiveProfile):
   if (profile?.name === 'gemini') {
     return '[lm-assist — gemini profile]\nThis session is now recorded as BOOTSTRAPPED for profile `gemini` (Gemini / Antigravity workspace — Claude surfaces excluded).\n\n';
   }
+  if (profile && hasCustomBootstrap(profile.name)) {
+    return `[lm-assist — ${profile.name} profile]\nThis session is now recorded as BOOTSTRAPPED for profile \`${profile.name}\`.\n\n`;
+  }
   const callerId = (c.precise ? c.claudeCode?.id : undefined) ?? c.claudeAi?.id ?? c.claudeCode?.id;
   const roleSection = renderRoleSection(callerId ? getRecord(callerId) : null, Date.now());
   const body = describeCandidates(c);
@@ -598,14 +644,33 @@ export function identityHeader(c: CallerCandidates, profile?: EffectiveProfile):
   return `[lm-assist — your session identity]\nThe connector does not pass your exact id, so here are the most-recently-active candidates — pick the one matching where you are running (you know your own runtime):\n${body}\n${recorded}\n\n` + roleSection;
 }
 
+const GEMINI_SURFACE_FALLBACK: Candidate = { id: 'gemini-surface', label: 'Gemini / Antigravity surface' };
+
+/** Select the caller candidate(s) relevant to the active profile.
+ *  - Under profile `gemini`, isolate strictly to Gemini/Antigravity surfaces (never
+ *    inheriting Claude's bootstrap), falling back to a synthetic `gemini-surface` id so
+ *    an un-bootstrapped Gemini/Antigravity MCP caller is ALWAYS instructed to bootstrap().
+ *  - Under all other profiles, prefer Claude candidates (`claudeAi`, `claudeCode`) and
+ *    fall back to `[antigravity, geminiWeb]` only if neither Claude candidate exists. */
+export function gateCandidatesFor(c: CallerCandidates, profile?: EffectiveProfile): Candidate[] {
+  if (profile?.name === 'gemini') {
+    const surface = [c.antigravity, c.geminiWeb].filter((x): x is Candidate => !!x);
+    return surface.length > 0 ? surface : [GEMINI_SURFACE_FALLBACK];
+  }
+  const claude = [c.claudeAi, c.claudeCode].filter((x): x is Candidate => !!x);
+  if (claude.length > 0) return claude;
+  return [c.antigravity, c.geminiWeb].filter((x): x is Candidate => !!x);
+}
+
 /** Mark whichever candidate(s) exist as bootstrapped, under gateKeyFor(id, profile). Report
  *  the precise/claude.ai id first (always the BARE id: it is the caller's identity, not a
  *  marker key). Exported for tests; this is the seam that persistence hooks into. */
 export function recordBootstrapped(c: CallerCandidates, profile?: EffectiveProfile): { id?: string } {
   const reg = registry();
   const p = profileForGate(profile);
+  const cands = gateCandidatesFor(c, p);
   let changed = false;
-  for (const cand of [c.claudeAi, c.claudeCode]) if (cand) {
+  for (const cand of cands) {
     const key = gateKeyFor(cand.id, p);
     const st = reg.get(key) ?? { firstSeen: Date.now(), lastSeen: Date.now() };
     st.lastSeen = Date.now(); st.bootstrappedAt = Date.now(); reg.set(key, st);
@@ -616,12 +681,12 @@ export function recordBootstrapped(c: CallerCandidates, profile?: EffectiveProfi
   if (changed) schedulePersistMarkers(persistSnapshot);
   // Fleet half: publish so a call routed to ANOTHER node is not re-refused
   // (fire-and-forget; see bootstrap-registry.ts). Same key as the local marker.
-  for (const cand of [c.claudeAi, c.claudeCode]) if (cand) {
+  for (const cand of cands) {
     const key = gateKeyFor(cand.id, p);
     const at = reg.get(key)?.bootstrappedAt;
     if (at) publishBootstrapToFleet(key, at);
   }
-  return { id: (c.precise ? c.claudeCode?.id : undefined) ?? c.claudeAi?.id ?? c.claudeCode?.id };
+  return { id: (c.precise ? c.claudeCode?.id : undefined) ?? cands[0]?.id };
 }
 
 /** Tests only: read the REAL registry (not an injected lookup), so persistence
@@ -693,7 +758,7 @@ export function evaluateBootstrapGate(
   if (!topic) return { block: false, reason: 'not-covered', topic };
   if (GATE_EXEMPT_TOOLS.has(name)) return { block: false, reason: 'exempt', topic };
   if (!c || c.degraded) return { block: false, reason: 'degraded', topic };
-  const candidates = [c.claudeAi, c.claudeCode].filter((x): x is Candidate => !!x);
+  const candidates = gateCandidatesFor(c, profile);
   if (!candidates.length) return { block: false, reason: 'no-identity', topic };
   // Conservative on heuristic identity: if ANY plausible candidate bootstrapped, stay silent.
   // A full bootstrap (bare key) satisfies every profile; a narrowed one only its own key.
@@ -708,8 +773,8 @@ export function evaluateBootstrapGate(
  *  would proceed: the fail-open is a safety property, not an advertised bypass. */
 export function buildBootstrapRefusal(name: string, topic: string | null): McpToolResult {
   const lines = [
-    `BOOTSTRAP_REQUIRED: this conversation has not loaded the lm-assist playbooks, and \`${name}\` is a playbook-governed tool.`,
-    `Call bootstrap() once (no arguments) — it loads every use case plus the routing that prevents wrong-tool calls — then retry \`${name}\`.`,
+    `BOOTSTRAP_REQUIRED: this conversation has not called bootstrap() yet, and \`${name}\` is a playbook-governed lm-assist tool.`,
+    `Call bootstrap() once (no arguments) FIRST — it loads the playbooks, active surfaces, and routing that prevent wrong-tool calls — then retry \`${name}\`.`,
   ];
   if (topic) lines.push(`This tool's playbook: guide("${topic}").`);
   return { content: [{ type: 'text', text: lines.join('\n') }], isError: true };
@@ -731,12 +796,13 @@ export async function bootstrapGateCheck(name: string, profile?: EffectiveProfil
     const reg = registry();
     const v = evaluateBootstrapGate(name, topic, c, (id) => reg.get(id), p);
     if (!v.block) return null;
+    const cands = gateCandidatesFor(c, p);
     // Would-be first offence: ask the FLEET copy first — the conversation may have
     // bootstrapped through another node. A local read of a synced dataset (no
     // network on the call path), paid only here; a hit is merged into the local
     // registry (+ persisted) so the next call is a Map lookup again. Under a narrowed
     // profile both satisfying keys are asked (bare first) — still local reads only.
-    for (const cand of [c.claudeAi, c.claudeCode]) if (cand) {
+    for (const cand of cands) {
       for (const key of satisfyingKeys(cand.id, p)) {
         const row = await fleetBootstrappedAt(key);
         if (row) {
@@ -750,7 +816,7 @@ export async function bootstrapGateCheck(name: string, profile?: EffectiveProfil
     // Stamp EVERY candidate so the retry finds the refusal even if heuristic
     // resolution flips to the other candidate between the two calls. Stamped under
     // the call's own key, so the soft-block is once per (caller, profile).
-    for (const cand of [c.claudeAi, c.claudeCode]) if (cand) {
+    for (const cand of cands) {
       const key = gateKeyFor(cand.id, p);
       const st = reg.get(key) ?? { firstSeen: Date.now(), lastSeen: Date.now() };
       st.lastSeen = Date.now(); st.gateRefusedAt = Date.now(); reg.set(key, st);

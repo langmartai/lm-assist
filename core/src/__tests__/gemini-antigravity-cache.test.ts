@@ -217,16 +217,17 @@ test('GeminiAntigravitySyncDaemon only syncs connected accounts with open tabs',
     deps: {
       listAccounts: () => ({
         defaultProfile: 'a1',
+        purposeDefaults: {},
         accounts: [
-          { profile: 'a1', port: 9225, email: 'a1@example.com', label: null, profileDir: '', lastCheckedAt: null, lastLoggedIn: true, createdAt: '', isDefault: true, existsOnDisk: true },
-          { profile: 'a2', port: 9226, email: 'a2@example.com', label: null, profileDir: '', lastCheckedAt: null, lastLoggedIn: true, createdAt: '', isDefault: false, existsOnDisk: true },
+          { profile: 'a1', port: 9225, email: 'a1@example.com', label: null, profileDir: '', lastCheckedAt: null, lastLoggedIn: true, createdAt: '', isDefault: true, purposes: [], existsOnDisk: true },
+          { profile: 'a2', port: 9226, email: 'a2@example.com', label: null, profileDir: '', lastCheckedAt: null, lastLoggedIn: true, createdAt: '', isDefault: false, purposes: [], existsOnDisk: true },
         ],
       }),
       listTargets: async (port) => {
         if (port === 9226) throw new Error('ECONNREFUSED');
         return [
-          { id: 't1', type: 'page', title: 'Gemini', url: 'https://gemini.google.com/app' },
-          { id: 't2', type: 'page', title: 'Antigravity', url: 'https://antigravity.google.com/remote' },
+          { id: 't1', type: 'page', title: 'Gemini', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: '' },
+          { id: 't2', type: 'page', title: 'Antigravity', url: 'https://antigravity.google.com/remote', webSocketDebuggerUrl: '' },
         ];
       },
       geminiAction: async (action, params) => {
@@ -274,4 +275,74 @@ test('bootstrap reads cached snapshot instantly without live CDP calls', () => {
 
   const page1 = buildGeminiBootstrapPage(1, { cachedWebSnapshot: block });
   assert.match(page1, /Cached Gemini Chat/);
+});
+
+test('GeminiAntigravitySyncDaemon skips active server API calls when browser DOM has no recent update', async () => {
+  const calls: string[] = [];
+  let geminiFp = 'url=https://gemini.google.com/app|top=Chat 1|msg=2';
+  let agFp = 'url=https://antigravity.google.com/remote|h=Session A|len=420';
+
+  const daemon = new GeminiAntigravitySyncDaemon({
+    maxIdleRefreshMs: 30 * 60_000,
+    rateLimitsTtlMs: 15 * 60_000,
+    deps: {
+      listAccounts: () => ({
+        defaultProfile: 'a1',
+        purposeDefaults: {},
+        accounts: [
+          { profile: 'a1', port: 9225, email: 'a1@example.com', label: null, profileDir: '', lastCheckedAt: null, lastLoggedIn: true, createdAt: '', isDefault: true, purposes: [], existsOnDisk: true },
+        ],
+      }),
+      listTargets: async () => [
+        { id: 't1', type: 'page', title: 'Gemini', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: '' },
+        { id: 't2', type: 'page', title: 'Antigravity', url: 'https://antigravity.google.com/remote', webSocketDebuggerUrl: '' },
+      ],
+      probeGeminiDom: async () => geminiFp,
+      probeAntigravityDom: async () => agFp,
+      geminiAction: async (action, params) => {
+        calls.push(`gemini:${action}:${params.account}`);
+        setCachedEntry('gemini', 'a1', action === 'conversations' ? 'conversations' : 'usage', { ok: true }, { profile: 'a1', port: 9225 });
+        return { ok: true };
+      },
+      antigravityAction: async (action, params) => {
+        calls.push(`ag:${action}:${params.account}`);
+        setCachedEntry('antigravity', 'a1', action === 'rate-limits' ? 'rate-limits' : 'sessions', { ok: true }, { profile: 'a1', port: 9225 });
+        return { ok: true };
+      },
+    },
+  });
+
+  // Pass 1: empty cache -> fetches all 4 resources
+  await daemon.syncOnce();
+  assert.deepEqual(calls, [
+    'gemini:conversations:a1',
+    'gemini:usage:a1',
+    'ag:rate-limits:a1',
+    'ag:sessions:a1',
+  ]);
+
+  // Pass 2: unchanged browser DOM + fresh cache -> ZERO active server API calls
+  calls.length = 0;
+  const s2 = await daemon.syncOnce();
+  assert.deepEqual(calls, []);
+  assert.equal(s2.results[0].geminiSkipped, 'no-browser-change');
+  assert.equal(s2.results[0].antigravityRateLimitsSkipped, 'no-browser-change');
+  assert.equal(s2.results[0].antigravitySessionsSkipped, 'no-browser-change');
+
+  // Pass 3: only Gemini DOM changes -> only Gemini refreshes; Antigravity still skipped
+  geminiFp = 'url=https://gemini.google.com/app|top=Chat 2|msg=3';
+  const s3 = await daemon.syncOnce();
+  assert.deepEqual(calls, ['gemini:conversations:a1', 'gemini:usage:a1']);
+  assert.equal(s3.results[0].geminiSkipped, undefined);
+  assert.equal(s3.results[0].antigravitySessionsSkipped, 'no-browser-change');
+
+  // Pass 4: force:true bypasses passive skip and refreshes everything
+  calls.length = 0;
+  await daemon.syncOnce({ force: true });
+  assert.deepEqual(calls, [
+    'gemini:conversations:a1',
+    'gemini:usage:a1',
+    'ag:rate-limits:a1',
+    'ag:sessions:a1',
+  ]);
 });
