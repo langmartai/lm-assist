@@ -20,11 +20,11 @@ export function RouteTracker() {
   return null;
 }
 
-/** The route CCR's Home should return to: the last non-CCR page, else /sessions. */
+/** The route CCR's Home should return to: the last non-CCR page, else /. */
 export function prevAppRoute(): string {
   try {
     const v = sessionStorage.getItem(PREV_ROUTE_KEY);
     if (v && !v.startsWith('/ccr')) return v;
   } catch { /* ignore */ }
-  return '/sessions';
+  return '/';
 }

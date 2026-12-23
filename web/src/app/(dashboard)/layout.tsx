@@ -29,10 +29,30 @@ function CmdKListener() {
   return null;
 }
 
+const SIDEBAR_EXPANDED_KEY = 'lm-assist:sidebar-expanded-v1';
+
 function DashboardShell({ children }: { children: React.ReactNode }) {
   const [showDataModal, setShowDataModal] = useState(false);
   const [autoRun, setAutoRun] = useState(false);
+  const [sidebarExpanded, setSidebarExpanded] = useState(false);
   const { isExperiment } = useExperiment();
+
+  // Restore sidebar expand/collapse preference after hydration
+  useEffect(() => {
+    try {
+      setSidebarExpanded(localStorage.getItem(SIDEBAR_EXPANDED_KEY) === '1');
+    } catch { /* ignore */ }
+  }, []);
+
+  const toggleSidebarExpanded = () => {
+    setSidebarExpanded((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_EXPANDED_KEY, next ? '1' : '0');
+      } catch { /* ignore */ }
+      return next;
+    });
+  };
 
   // Auto-open: only in experiment mode, if data not loaded or auto-start enabled
   useEffect(() => {
@@ -51,9 +71,9 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <div className="shell">
+    <div className={`shell ${sidebarExpanded ? 'shell-sidebar-expanded' : ''}`}>
       <div className="shell-sidebar">
-        <Sidebar />
+        <Sidebar expanded={sidebarExpanded} onToggleExpanded={toggleSidebarExpanded} />
       </div>
       <div className="shell-topbar">
         <TopBar />

@@ -45,7 +45,6 @@ const nextConfig: NextConfig = {
   turbopack: { root: ROOT },
   async redirects() {
     return [
-      { source: '/', destination: '/sessions', permanent: false },
       { source: '/dashboard', destination: '/session-dashboard', permanent: false },
       { source: '/terminals', destination: '/session-dashboard', permanent: false },
       { source: '/workers', destination: '/machines', permanent: true },
