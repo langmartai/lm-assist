@@ -7,6 +7,7 @@ from elsewhere); this page is the navigation layer.
 
 ## Start here
 
+- [../examples/gemini-mcp-connector-install/](../examples/gemini-mcp-connector-install/README.md) — **Gemini Web MCP connector install guide**: step-by-step illustrated walkthrough for adding `https://mcp.langmart.ai/mcp/gemini` in Gemini Web
 - [../examples/](../examples/README.md) — per-use-case walkthroughs with screenshots: MCP connector install, claude.ai browser auth, conversation search, Gmail/WhatsApp/LinkedIn connectors
 - [how-it-works.md](./how-it-works.md) — how the pieces fit: Core API, Web UI, MCP server, hooks, statusline
 - [install-and-modes.md](./install-and-modes.md) — install paths, dev vs prod modes, which port is serving

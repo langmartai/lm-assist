@@ -82,11 +82,17 @@ Core API starts on `:3100` and the Web UI dashboard starts on `:3848`.
   lm-assist mcp antigravity add --mode both --profile gemini
   lm-assist mcp gemini status
   ```
-- **Gemini Chat / App (remote access to all your machines)** — enroll your hosts with the optional LangMart Hub (`lm-assist login`), then add the **`gemini` profile** MCP connector URL:
+- **Gemini Chat / App (remote access to all your machines)** — enroll your hosts with the optional LangMart Hub (`lm-assist login`), then add the **`gemini` profile** MCP connector URL in Gemini Web (**Connectors → `+ Custom`**):
   ```text
   https://mcp.langmart.ai/mcp/gemini
   ```
   In any Gemini chat or Scheduled Task, start with **`@Lm Assist bootstrap`** — it loads the autonomous engineering playbooks and lists your recent Antigravity sessions so you can resume or launch dev work immediately.
+
+  **Step-by-step Gemini Web MCP Connector Setup:** [`examples/gemini-mcp-connector-install/`](./examples/gemini-mcp-connector-install/README.md)
+
+  | Step 1: Connectors → `+ Custom` | Step 2: Paste MCP URL | Step 3: Allow Tool Actions | Step 4: `@Lm Assist bootstrap` |
+  |---|---|---|---|
+  | <a href="https://github.com/langmartai/lm-assist/blob/main/examples/gemini-mcp-connector-install/README.md"><img src="https://raw.githubusercontent.com/langmartai/lm-assist/main/examples/gemini-mcp-connector-install/step1-connectors-page-masked.png" alt="Gemini Web Connectors page showing + Custom button" width="220"></a> | <a href="https://github.com/langmartai/lm-assist/blob/main/examples/gemini-mcp-connector-install/README.md"><img src="https://raw.githubusercontent.com/langmartai/lm-assist/main/examples/gemini-mcp-connector-install/step2-add-connector-dialog-masked.png" alt="Connect to an MCP server dialog with https://mcp.langmart.ai/mcp/gemini" width="220"></a> | <a href="https://github.com/langmartai/lm-assist/blob/main/examples/gemini-mcp-connector-install/README.md"><img src="https://raw.githubusercontent.com/langmartai/lm-assist/main/examples/gemini-mcp-connector-install/step3-connector-details-masked.png" alt="Lm Assist connector details showing Available actions set to Allow" width="220"></a> | <a href="https://github.com/langmartai/lm-assist/blob/main/examples/gemini-mcp-connector-install/README.md"><img src="https://raw.githubusercontent.com/langmartai/lm-assist/main/examples/gemini-mcp-connector-install/step4-chat-mention-masked.png" alt="Gemini chat composer typing @Lm with Lm Assist under Connectors" width="220"></a> |
 - **Multi-account Chrome CDP (Gemini Web, Antigravity Web & Colab Web)** — open `http://localhost:3848/gemini` and click **Open Login Browser** to sign in one or more Google accounts. Each account gets an isolated Chrome profile on ports `9225+`, automatically shared across `/gemini`, `/antigravity`, and `/colab`.
 
 ### 3. Join Additional Machines to Your Fleet
@@ -135,7 +141,7 @@ Every door talks to the same Core service (`:3100`):
 
 ### 1. Google Gemini & Antigravity (Primary)
 
-- **Gemini Autonomous Engineering Workflow (`gemini` profile)** — `bootstrap()` delivers 23 tailored playbooks (`autopilot`, `host-execution`, `antigravity`, `gemini-web`, `colab`, `desktop`, `container`, `vm`, `github`, `files`, `nodes`, etc.) and auto-lists recent local Antigravity sessions for immediate continuation. See [`docs/gemini-autonomy-workflow.md`](./docs/gemini-autonomy-workflow.md).
+- **Gemini Autonomous Engineering Workflow (`gemini` profile)** — `bootstrap()` delivers 23 tailored playbooks (`autopilot`, `host-execution`, `antigravity`, `gemini-web`, `colab`, `desktop`, `container`, `vm`, `github`, `files`, `nodes`, etc.) and auto-lists recent local Antigravity sessions for immediate continuation. See [`docs/gemini-autonomy-workflow.md`](./docs/gemini-autonomy-workflow.md) and the illustrated [Gemini Web MCP connector install guide](./examples/gemini-mcp-connector-install/README.md).
 - **Antigravity Local Session Reader** — read-only inspection of `~/.gemini/antigravity` (Desktop) and `~/.gemini/antigravity-cli` (CLI), strictly separated from Claude Code sessions: SQLite (`better-sqlite3` → `node:sqlite` → filesystem fallback), `conversations_fts` BM25 full-text search, conversation/step pagination, `transcript_full.jsonl` untruncated reads, and artifact/subagent discovery. See [`docs/antigravity-sessions.md`](./docs/antigravity-sessions.md).
 - **Antigravity Web Multi-Account CDP** — reuses the shared Chrome profile registry (`9225+`) to monitor **5-hour and weekly rate-limit buckets** with reset times across every account (`antigravity_web_query`), connect remote machine profiles or Google Cloud Remote Agents, list/inspect sessions, and dispatch prompts (`antigravity_web_mutate`) with instant cached snapshots and automatic background sync.
 - **Gemini Web Multi-Account CDP** — isolated persistent Chrome profiles (`~/.lm-assist/gemini-web/accounts.json`, ports `9225+`) driving `gemini.google.com` natively via `gemini_web_query`/`gemini_web_mutate` and `/gemini-web/browser/*`: rolling usage pools (`5h`/`weekly`/`daily`), model & thinking-level switching, `Create image`/`Create video`/`Create music`/`Canvas`, conversation CRUD, attachment upload/download, Gems, Saved Info, Scheduled Tasks, and Notebooks. See [`docs/gemini-web-routes.md`](./docs/gemini-web-routes.md).

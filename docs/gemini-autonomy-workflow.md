@@ -1,6 +1,8 @@
 # Gemini Chat Autonomous Engineering Workflow (`gemini` Profile)
 
-Ready-to-use guide and prompt template for driving full end-to-end software engineering (feature development, bug fixes, testing, live/UI validation, and GitHub delivery) from Gemini chat over `https://mcp.langmart.ai/mcp/gemini` (106 tools, zero Claude surfaces).
+Ready-to-use guide and prompt template for driving full end-to-end software engineering (feature development, bug fixes, testing, live/UI validation, and GitHub delivery) from Gemini chat over `https://mcp.langmart.ai/mcp/gemini` (zero Claude surfaces).
+
+**Haven't connected Gemini Web yet?** Follow the illustrated [Gemini Web MCP Connector Install Guide](../examples/gemini-mcp-connector-install/README.md) first.
 
 The live, connector-delivered version of these playbooks lives in [`core/src/mcp-server/tools/gemini-guide.ts`](../core/src/mcp-server/tools/gemini-guide.ts) and is loaded automatically when Gemini calls `bootstrap()`.
 
