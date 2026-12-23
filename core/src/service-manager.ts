@@ -608,6 +608,101 @@ export async function startCore(config?: ServiceConfig): Promise<{ success: bool
   return { success: false, message: `Core API did not become healthy within 30s. Check ${getCoreLog()}` };
 }
 
+export type StandaloneAssetLinkStatus = 'created' | 'linked' | 'replaced' | 'skipped' | 'error';
+
+function removeLinkEntry(linkPath: string): void {
+  try {
+    fs.unlinkSync(linkPath);
+  } catch {
+    // On some Windows environments, removing a junction requires rmdir rather than unlink.
+    fs.rmdirSync(linkPath);
+  }
+}
+
+function sameRealPath(a: string, b: string): boolean {
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ensures `dest` inside Next.js standalone output is a directory link (junction
+ * on Windows, symlink elsewhere) pointing at `src`.
+ *
+ * Unlike a simple `!fs.existsSync(dest)` check, this replaces:
+ *   - stale plain directories left behind by upgrades or partial copies, and
+ *   - broken or mis-targeted symlinks/junctions.
+ *
+ * Uses a rename-then-link swap with rollback so `dest` is never left missing
+ * if link creation fails.
+ */
+export function ensureStandaloneAssetLink(
+  src: string,
+  dest: string,
+  platform: NodeJS.Platform = process.platform,
+): StandaloneAssetLinkStatus {
+  if (!fs.existsSync(src)) return 'skipped';
+
+  const linkType = platform === 'win32' ? 'junction' : 'dir';
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.lstatSync(dest);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') return 'error';
+  }
+
+  if (!stat) {
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.symlinkSync(src, dest, linkType);
+      return 'created';
+    } catch {
+      return 'error';
+    }
+  }
+
+  if (stat.isSymbolicLink()) {
+    if (sameRealPath(dest, src)) return 'linked';
+    try {
+      removeLinkEntry(dest);
+      fs.symlinkSync(src, dest, linkType);
+      return 'replaced';
+    } catch {
+      return 'error';
+    }
+  }
+
+  // Guard against src and dest resolving to the same directory.
+  if (sameRealPath(dest, src)) return 'linked';
+
+  const backup = `${dest}.lm-bak-${process.pid}-${Date.now()}`;
+  try {
+    fs.renameSync(dest, backup);
+  } catch {
+    return 'error';
+  }
+
+  try {
+    fs.symlinkSync(src, dest, linkType);
+  } catch {
+    try {
+      fs.renameSync(backup, dest);
+    } catch {
+      // Leave backup in place rather than deleting the only remaining copy.
+    }
+    return 'error';
+  }
+
+  try {
+    fs.rmSync(backup, { recursive: true, force: true });
+  } catch {
+    // Non-fatal: link is already active.
+  }
+  return 'replaced';
+}
+
 export async function startWeb(config?: ServiceConfig): Promise<{ success: boolean; message: string }> {
   const { webPort } = getConfig(config);
 
@@ -646,27 +741,16 @@ export async function startWeb(config?: ServiceConfig): Promise<{ success: boole
   let child: ChildProcess;
 
   if (hasStandalone) {
-    // Link static assets into standalone dir (standalone doesn't bundle them)
-    const staticSrc = path.join(getWebDir(), '.next', 'static');
-    const staticDest = path.join(getWebDir(), '.next', 'standalone', 'web', '.next', 'static');
-    if (fs.existsSync(staticSrc) && !fs.existsSync(staticDest)) {
-      try {
-        fs.mkdirSync(path.dirname(staticDest), { recursive: true });
-        // Use junction on Windows (no admin required), symlink elsewhere
-        fs.symlinkSync(staticSrc, staticDest, process.platform === 'win32' ? 'junction' : 'dir');
-      } catch {
-        // May already exist or lack permissions — not fatal
-      }
-    }
-    const publicSrc = path.join(getWebDir(), 'public');
-    const publicDest = path.join(getWebDir(), '.next', 'standalone', 'web', 'public');
-    if (fs.existsSync(publicSrc) && !fs.existsSync(publicDest)) {
-      try {
-        fs.symlinkSync(publicSrc, publicDest, process.platform === 'win32' ? 'junction' : 'dir');
-      } catch {
-        // ignore
-      }
-    }
+    // Link static and public assets into standalone dir (standalone doesn't bundle them)
+    // and replace stale plain directories or broken/mis-targeted links after upgrades.
+    ensureStandaloneAssetLink(
+      path.join(getWebDir(), '.next', 'static'),
+      path.join(getWebDir(), '.next', 'standalone', 'web', '.next', 'static'),
+    );
+    ensureStandaloneAssetLink(
+      path.join(getWebDir(), 'public'),
+      path.join(getWebDir(), '.next', 'standalone', 'web', 'public'),
+    );
 
     child = spawnDetached(process.execPath, [standaloneServer], getWebLog(), webEnv, getWebDir());
   } else {
@@ -1056,19 +1140,14 @@ export async function startDevAll(devRepoPath: string): Promise<{ core: { succes
 
       let child: ChildProcess;
       if (hasStandalone) {
-        const staticSrc = path.join(devWebDir, '.next', 'static');
-        const staticDest = path.join(devWebDir, '.next', 'standalone', 'web', '.next', 'static');
-        if (fs.existsSync(staticSrc) && !fs.existsSync(staticDest)) {
-          try {
-            fs.mkdirSync(path.dirname(staticDest), { recursive: true });
-            fs.symlinkSync(staticSrc, staticDest, process.platform === 'win32' ? 'junction' : 'dir');
-          } catch {}
-        }
-        const publicSrc = path.join(devWebDir, 'public');
-        const publicDest = path.join(devWebDir, '.next', 'standalone', 'web', 'public');
-        if (fs.existsSync(publicSrc) && !fs.existsSync(publicDest)) {
-          try { fs.symlinkSync(publicSrc, publicDest, process.platform === 'win32' ? 'junction' : 'dir'); } catch {}
-        }
+        ensureStandaloneAssetLink(
+          path.join(devWebDir, '.next', 'static'),
+          path.join(devWebDir, '.next', 'standalone', 'web', '.next', 'static'),
+        );
+        ensureStandaloneAssetLink(
+          path.join(devWebDir, 'public'),
+          path.join(devWebDir, '.next', 'standalone', 'web', 'public'),
+        );
         child = spawnDetached(process.execPath, [standaloneServer], getDevWebLog(), webEnv, devWebDir);
       } else {
         const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
