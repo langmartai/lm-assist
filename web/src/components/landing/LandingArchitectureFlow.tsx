@@ -195,8 +195,8 @@ export function LandingArchitectureFlow({
                 <GeminiIcon size={15} />
               </div>
               <div className="landing-flow-item-text">
-                <div className="landing-flow-item-title">Gemini Chat &amp; Tasks</div>
-                <div className="landing-flow-item-meta">Remote Hub · /mcp/gemini</div>
+                <div className="landing-flow-item-title">Gemini Chat</div>
+                <div className="landing-flow-item-meta">Chat &amp; Tasks · /mcp/gemini</div>
               </div>
               <StatusPill label="Hub URL" tone="blue" />
             </FlowLink>
@@ -206,7 +206,7 @@ export function LandingArchitectureFlow({
                 <AntigravityIcon size={15} />
               </div>
               <div className="landing-flow-item-text">
-                <div className="landing-flow-item-title">Antigravity IDE &amp; agy</div>
+                <div className="landing-flow-item-title">Antigravity</div>
                 <div className="landing-flow-item-meta">
                   {snapshot.antigravityMcp?.installed
                     ? `Active${snapshot.antigravityMcp.mode ? ` · ${snapshot.antigravityMcp.mode}` : ''}`
@@ -224,7 +224,7 @@ export function LandingArchitectureFlow({
                 <Terminal size={14} />
               </div>
               <div className="landing-flow-item-text">
-                <div className="landing-flow-item-title">Gemini CLI &amp; Desktop</div>
+                <div className="landing-flow-item-title">Gemini CLI &amp; App</div>
                 <div className="landing-flow-item-meta">
                   {snapshot.geminiCliMcp?.installed
                     ? `Active${snapshot.geminiCliMcp.mode ? ` · ${snapshot.geminiCliMcp.mode}` : ''}`
@@ -242,8 +242,8 @@ export function LandingArchitectureFlow({
                 <ClaudeIcon size={15} />
               </div>
               <div className="landing-flow-item-text">
-                <div className="landing-flow-item-title">Claude Code &amp; claude.ai</div>
-                <div className="landing-flow-item-meta">Optional · basic / extended / admin</div>
+                <div className="landing-flow-item-title">Claude Code</div>
+                <div className="landing-flow-item-meta">claude.ai · basic / admin</div>
               </div>
               <StatusPill
                 label={
