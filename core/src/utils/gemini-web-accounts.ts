@@ -43,19 +43,28 @@ export interface GeminiWebAccountRecord {
   profileDir: string;
   lastCheckedAt: string | null;
   lastLoggedIn: boolean;
+  /** Whether Core should auto-open this Chrome profile on boot (default true when omitted). */
+  autoOpen?: boolean;
   createdAt: string;
 }
 
 export interface GeminiAccountsRegistry {
   version: 1;
   defaultProfile: string | null;
+  /** Optional purpose-specific default profile bindings (e.g. `{ "trade-chat": "yi.huang2020" }`). */
+  purposeDefaults?: Record<string, string>;
   accounts: GeminiWebAccountRecord[];
 }
 
 const IGNORED_PROFILE_DIRS = new Set(['crashpad', 'shadercache', 'grshadercache']);
+const PURPOSE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 function emptyRegistry(): GeminiAccountsRegistry {
-  return { version: 1, defaultProfile: null, accounts: [] };
+  return { version: 1, defaultProfile: null, purposeDefaults: {}, accounts: [] };
+}
+
+function normalizePurposeName(purpose: string): string {
+  return String(purpose || '').trim().toLowerCase();
 }
 
 export function loadGeminiAccountsRegistry(): GeminiAccountsRegistry {
@@ -77,6 +86,7 @@ export function loadGeminiAccountsRegistry(): GeminiAccountsRegistry {
                 : geminiProfileDirPath(profile),
               lastCheckedAt: typeof a.lastCheckedAt === 'string' ? a.lastCheckedAt : null,
               lastLoggedIn: Boolean(a.lastLoggedIn),
+              ...(typeof a.autoOpen === 'boolean' ? { autoOpen: a.autoOpen } : {}),
               createdAt: typeof a.createdAt === 'string' ? a.createdAt : new Date().toISOString(),
             };
           })
@@ -85,7 +95,16 @@ export function loadGeminiAccountsRegistry(): GeminiAccountsRegistry {
       typeof raw.defaultProfile === 'string' && raw.defaultProfile.trim()
         ? sanitizeGeminiProfile(raw.defaultProfile)
         : null;
-    return { version: 1, defaultProfile, accounts };
+    const purposeDefaults: Record<string, string> = {};
+    if (raw.purposeDefaults && typeof raw.purposeDefaults === 'object' && !Array.isArray(raw.purposeDefaults)) {
+      for (const [k, v] of Object.entries(raw.purposeDefaults)) {
+        const nk = normalizePurposeName(k);
+        if (nk && PURPOSE_NAME_RE.test(nk) && typeof v === 'string' && v.trim()) {
+          purposeDefaults[nk] = sanitizeGeminiProfile(v);
+        }
+      }
+    }
+    return { version: 1, defaultProfile, purposeDefaults, accounts };
   } catch {
     return emptyRegistry();
   }
@@ -114,7 +133,8 @@ export function allocateGeminiPort(accounts: ReadonlyArray<Pick<GeminiWebAccount
  */
 export function listGeminiAccounts(): {
   defaultProfile: string | null;
-  accounts: Array<GeminiWebAccountRecord & { isDefault: boolean; existsOnDisk: boolean }>;
+  purposeDefaults: Record<string, string>;
+  accounts: Array<GeminiWebAccountRecord & { isDefault: boolean; purposes: string[]; existsOnDisk: boolean }>;
 } {
   const reg = loadGeminiAccountsRegistry();
   const byProfile = new Map<string, GeminiWebAccountRecord>();
@@ -153,11 +173,26 @@ export function listGeminiAccounts(): {
       ? reg.defaultProfile
       : (accounts[0]?.profile ?? null);
 
+  const purposeDefaults: Record<string, string> = {};
+  const purposesByProfile = new Map<string, string[]>();
+  for (const [purpose, prof] of Object.entries(reg.purposeDefaults || {})) {
+    const matched = accounts.find((a) => a.profile.toLowerCase() === prof.toLowerCase());
+    if (!matched) continue;
+    purposeDefaults[purpose] = matched.profile;
+    const key = matched.profile.toLowerCase();
+    const list = purposesByProfile.get(key) || [];
+    list.push(purpose);
+    purposesByProfile.set(key, list);
+  }
+
   return {
     defaultProfile,
+    purposeDefaults,
     accounts: accounts.map((a) => ({
       ...a,
+      autoOpen: a.autoOpen !== false,
       isDefault: defaultProfile !== null && a.profile.toLowerCase() === defaultProfile.toLowerCase(),
+      purposes: purposesByProfile.get(a.profile.toLowerCase()) || [],
       existsOnDisk: fs.existsSync(a.profileDir),
     })),
   };
@@ -186,6 +221,7 @@ export function upsertGeminiAccount(input: {
   label?: string | null;
   lastLoggedIn?: boolean;
   lastCheckedAt?: string | null;
+  autoOpen?: boolean;
   makeDefault?: boolean;
 }): GeminiWebAccountRecord {
   const reg = loadGeminiAccountsRegistry();
@@ -198,6 +234,8 @@ export function upsertGeminiAccount(input: {
       : undefined;
   const port = explicitPort ?? existing?.port ?? allocateGeminiPort(reg.accounts);
 
+  const autoOpenVal =
+    input.autoOpen !== undefined ? input.autoOpen : existing?.autoOpen;
   const record: GeminiWebAccountRecord = {
     profile,
     port,
@@ -206,6 +244,7 @@ export function upsertGeminiAccount(input: {
     profileDir: existing?.profileDir ?? geminiProfileDirPath(profile),
     lastCheckedAt: input.lastCheckedAt !== undefined ? input.lastCheckedAt : (existing?.lastCheckedAt ?? null),
     lastLoggedIn: input.lastLoggedIn !== undefined ? input.lastLoggedIn : (existing?.lastLoggedIn ?? false),
+    ...(typeof autoOpenVal === 'boolean' ? { autoOpen: autoOpenVal } : {}),
     createdAt: existing?.createdAt ?? new Date().toISOString(),
   };
 
@@ -261,6 +300,30 @@ export function setDefaultGeminiAccount(key: string): GeminiWebAccountRecord | n
   return match;
 }
 
+/** Set whether a Gemini Web account should auto-open on Core boot. */
+export function setGeminiAccountAutoOpen(key: string, autoOpen: boolean): GeminiWebAccountRecord | null {
+  const reg = loadGeminiAccountsRegistry();
+  const merged = listGeminiAccounts().accounts;
+  const match = findAccount(merged, key);
+  if (!match) return null;
+  const idx = reg.accounts.findIndex((a) => a.profile.toLowerCase() === match.profile.toLowerCase());
+  const updated: GeminiWebAccountRecord = {
+    profile: match.profile,
+    port: match.port,
+    email: match.email,
+    label: match.label,
+    profileDir: match.profileDir,
+    lastCheckedAt: match.lastCheckedAt,
+    lastLoggedIn: match.lastLoggedIn,
+    autoOpen: Boolean(autoOpen),
+    createdAt: match.createdAt,
+  };
+  if (idx >= 0) reg.accounts[idx] = updated;
+  else reg.accounts.push(updated);
+  saveGeminiAccountsRegistry(reg);
+  return updated;
+}
+
 /** Remove an account from `accounts.json` (leaves Chrome profile dir on disk untouched). */
 export function removeGeminiAccount(key: string): GeminiWebAccountRecord | null {
   const reg = loadGeminiAccountsRegistry();
@@ -270,19 +333,93 @@ export function removeGeminiAccount(key: string): GeminiWebAccountRecord | null 
   if (reg.defaultProfile?.toLowerCase() === match.profile.toLowerCase()) {
     reg.defaultProfile = reg.accounts[0]?.profile ?? null;
   }
+  if (reg.purposeDefaults) {
+    for (const [purpose, prof] of Object.entries(reg.purposeDefaults)) {
+      if (prof.toLowerCase() === match.profile.toLowerCase()) {
+        delete reg.purposeDefaults[purpose];
+      }
+    }
+  }
   saveGeminiAccountsRegistry(reg);
   return match;
 }
 
 /**
+ * Bind (or clear when `key` is null/empty) a named purpose (e.g. `"trade-chat"`)
+ * to a specific Gemini Web account in `accounts.json`.
+ */
+export function setGeminiPurposeDefault(
+  purpose: string,
+  key: string | null,
+):
+  | { ok: true; purpose: string; profile: string | null; account: GeminiWebAccountRecord | null; purposeDefaults: Record<string, string> }
+  | { ok: false; code: 'INVALID_PURPOSE' | 'ACCOUNT_NOT_FOUND'; message: string } {
+  const normPurpose = normalizePurposeName(purpose);
+  if (!normPurpose || !PURPOSE_NAME_RE.test(normPurpose)) {
+    return {
+      ok: false,
+      code: 'INVALID_PURPOSE',
+      message: 'purpose must be 1..64 chars matching /^[a-z0-9][a-z0-9._-]{0,63}$/i (e.g. "trade-chat").',
+    };
+  }
+  const reg = loadGeminiAccountsRegistry();
+  reg.purposeDefaults = { ...(reg.purposeDefaults || {}) };
+  if (key === null || !key.trim()) {
+    delete reg.purposeDefaults[normPurpose];
+    saveGeminiAccountsRegistry(reg);
+    return { ok: true, purpose: normPurpose, profile: null, account: null, purposeDefaults: reg.purposeDefaults };
+  }
+  const merged = listGeminiAccounts().accounts;
+  const match = findAccount(merged, key);
+  if (!match) {
+    return {
+      ok: false,
+      code: 'ACCOUNT_NOT_FOUND',
+      message: `Unknown Gemini Web account/profile "${key}". Register it with login first or check GET /gemini-web/browser/accounts.`,
+    };
+  }
+  if (!reg.accounts.some((a) => a.profile.toLowerCase() === match.profile.toLowerCase())) {
+    reg.accounts.push({
+      profile: match.profile,
+      port: match.port,
+      email: match.email,
+      label: match.label,
+      profileDir: match.profileDir,
+      lastCheckedAt: match.lastCheckedAt,
+      lastLoggedIn: match.lastLoggedIn,
+      createdAt: match.createdAt,
+    });
+  }
+  reg.purposeDefaults[normPurpose] = match.profile;
+  saveGeminiAccountsRegistry(reg);
+  return {
+    ok: true,
+    purpose: normPurpose,
+    profile: match.profile,
+    account: match,
+    purposeDefaults: reg.purposeDefaults,
+  };
+}
+
+/** Return the bound profile for `purpose` (if any), or null. */
+export function getGeminiPurposeDefault(purpose: string): string | null {
+  const normPurpose = normalizePurposeName(purpose);
+  if (!normPurpose) return null;
+  const { purposeDefaults } = listGeminiAccounts();
+  return purposeDefaults[normPurpose] ?? null;
+}
+
+/**
  * Resolve CDP port + optional profile record from explicit `port`, `account`/`profile`,
- * or the registry default. Fails closed with `ACCOUNT_NOT_FOUND` when a named
- * `account` does not match any registered or discovered profile.
+ * optional `purpose` binding (e.g. `"trade-chat"`), or the registry default.
+ * Fails closed with `ACCOUNT_NOT_FOUND` when a named `account` does not match any
+ * registered or discovered profile.
  */
 export function resolveGeminiAccountPort(opts: {
   port?: number;
   account?: string;
   profile?: string;
+  purpose?: string;
 }):
   | { ok: true; port: number; profile: string | null; account: GeminiWebAccountRecord | null }
   | { ok: false; code: 'ACCOUNT_NOT_FOUND'; message: string } {
@@ -290,7 +427,7 @@ export function resolveGeminiAccountPort(opts: {
     return { ok: true, port: Math.floor(opts.port), profile: opts.profile ?? null, account: null };
   }
   const key = (opts.account || opts.profile || '').trim();
-  const { defaultProfile, accounts } = listGeminiAccounts();
+  const { defaultProfile, purposeDefaults, accounts } = listGeminiAccounts();
   if (key) {
     const match = findAccount(accounts, key);
     if (!match) {
@@ -301,6 +438,14 @@ export function resolveGeminiAccountPort(opts: {
       };
     }
     return { ok: true, port: match.port, profile: match.profile, account: match };
+  }
+  const normPurpose = opts.purpose ? normalizePurposeName(opts.purpose) : '';
+  const purposeProfile = normPurpose ? purposeDefaults[normPurpose] : undefined;
+  if (purposeProfile) {
+    const match = accounts.find((a) => a.profile.toLowerCase() === purposeProfile.toLowerCase()) ?? null;
+    if (match) {
+      return { ok: true, port: match.port, profile: match.profile, account: match };
+    }
   }
   const def = defaultProfile
     ? accounts.find((a) => a.profile.toLowerCase() === defaultProfile.toLowerCase()) ?? null

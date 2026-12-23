@@ -22,6 +22,7 @@ import {
   removeGeminiAccount,
   resolveGeminiAccountPort,
   setDefaultGeminiAccount,
+  setGeminiPurposeDefault,
 } from './gemini-web-accounts';
 import {
   DEFAULT_GEMINI_CDP_PORT,
@@ -43,46 +44,133 @@ import type { BrowserKind } from './claudeai-browser-launch';
 import {
   buildGeminiBatchExecuteSnippet,
   normalizeConvId,
+  resolveGeminiMode,
+  resolveGeminiModelAliases,
   resolveGeminiToolLabel,
   snippetCreateConversation,
   snippetDeleteConversation,
   snippetDownloadAttachment,
   snippetExtensions,
   snippetGetUsage,
+  snippetGrantConnectorTools,
   snippetHealthCheck,
   snippetIdentify,
   snippetListAttachments,
+  snippetListConnectors,
   snippetListConversations,
   snippetListGems,
   snippetListModels,
   snippetNotebooks,
   snippetProcessFile,
+  snippetRefreshConnector,
   snippetReadConversation,
   snippetRenameConversation,
   snippetSavedInfo,
   snippetScheduledTasks,
   snippetSelectTool,
   snippetSubscriptionBanner,
+  snippetSwitchMode,
   snippetSwitchModel,
   snippetTurnMetadata,
   snippetUploadAttachment,
   snippetUserProfile,
+  type GeminiChatMode,
   type GeminiViaChromeSnippet,
 } from './gemini-web-via-chrome';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Per-CDP-port async mutex so concurrent sends on the same Chrome tab never interleave. */
+const portLocks = new Map<number, Promise<void>>();
+async function withPortLock<T>(port: number, fn: () => Promise<T>): Promise<T> {
+  const prev = portLocks.get(port) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const tail = prev.then(() => gate, () => gate);
+  portLocks.set(port, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (portLocks.get(port) === tail) portLocks.delete(port);
+  }
+}
+
+export interface GeminiNormalizedChatMessage {
+  uuid: string;
+  sender: 'human' | 'assistant';
+  text: string;
+  responseId?: string;
+}
+
+/**
+ * Convert `hNvQHb` turns (returned newest-first by Gemini Web) into chronological
+ * `ChatMessage[]` (oldest-first, matching `/claude-ai/conversations/:uuid/messages`).
+ */
+export function geminiTurnsToChatMessages(turns: unknown[]): GeminiNormalizedChatMessage[] {
+  if (!Array.isArray(turns) || turns.length === 0) return [];
+  const chronological = [...turns].reverse();
+  const out: GeminiNormalizedChatMessage[] = [];
+  for (let i = 0; i < chronological.length; i++) {
+    const t = chronological[i];
+    if (!t || typeof t !== 'object') continue;
+    const rec = t as { responseId?: unknown; prompt?: unknown; text?: unknown };
+    const respId = typeof rec.responseId === 'string' && rec.responseId.trim() ? rec.responseId.trim() : null;
+    const base = respId || `turn-${i}`;
+    if (typeof rec.prompt === 'string' && rec.prompt.length > 0) {
+      out.push({ uuid: `${base}:human`, sender: 'human', text: rec.prompt });
+    }
+    if (typeof rec.text === 'string' && rec.text.length > 0) {
+      out.push({
+        uuid: `${base}:assistant`,
+        sender: 'assistant',
+        text: rec.text,
+        ...(respId ? { responseId: respId } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export interface GeminiTaskStep {
+  text: string;
+  done: boolean;
+  kind?: 'step' | 'connector' | 'complete';
+}
+
+export interface GeminiSendProgressEvent {
+  type: 'status' | 'delta' | 'steps';
+  stage?: string;
+  text?: string;
+  fullText?: string;
+  convId?: string | null;
+  header?: string | null;
+  steps?: GeminiTaskStep[];
+  waitingForUser?: string | null;
+  done?: boolean;
+}
+
 export interface GeminiCdpSendOptions {
   port?: number;
   account?: string;
   profile?: string;
+  purpose?: string;
   convId?: string;
   createNew?: boolean;
+  /** Optional conversation mode (`chat` or `task`) for new conversations. */
+  mode?: GeminiChatMode;
+  /** Optional title to apply via `MUAZcd` when creating a brand-new conversation (`!convId`). */
+  title?: string;
   prompt: string;
+  /** Optional `@` mention chip names (e.g. `['Lm Assist']`) inserted via the `@` popup before `prompt`. */
+  mentions?: string[];
   model?: string;
   thinkingLevel?: string | number;
   tool?: string;
   timeoutMs?: number;
+  onProgress?: (ev: GeminiSendProgressEvent) => void;
+  signal?: AbortSignal;
 }
 
 export interface GeminiCdpSendResult {
@@ -90,6 +178,9 @@ export interface GeminiCdpSendResult {
   conversationId: string | null;
   bareId: string | null;
   responseId: string | null;
+  account: string | null;
+  port: number;
+  renamed: boolean;
   text: string;
   turns: unknown[];
   attachments: unknown[];
@@ -97,8 +188,11 @@ export interface GeminiCdpSendResult {
     imgs: Array<{ src: string; alt: string; w: number; h: number }>;
     videos: Array<{ tag: string; src: string; poster: string }>;
   };
+  modeSwitch: unknown;
   modelSwitch: unknown;
   toolSelect: unknown;
+  mentionsApplied?: Array<{ name: string; matched: string | null; ok: boolean }>;
+  steps?: GeminiTaskStep[];
   url: string;
   timedOut: boolean;
 }
@@ -110,14 +204,25 @@ export interface GeminiCdpSendError {
   data?: unknown;
 }
 
-async function waitForGeminiReady(port: number, tabId: string, timeoutMs = 10_000): Promise<boolean> {
+async function waitForGeminiReady(
+  port: number,
+  tabId: string,
+  timeoutMs = 10_000,
+  opts: { expectNewApp?: boolean } = {},
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
+  const expectNewApp = Boolean(opts.expectNewApp);
   while (Date.now() < deadline) {
     const r = await evalInTab(port, tabId, {
       expression: `(() => {
         const wiz = window.WIZ_global_data;
         const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
-        return Boolean(wiz && wiz.SNlM0e && ed);
+        if (!wiz || !wiz.SNlM0e || !ed) return false;
+        if (${JSON.stringify(expectNewApp)}) {
+          if (/\\/app\\/[a-f0-9]{8,32}/i.test(location.pathname)) return false;
+          if (document.querySelectorAll('model-response').length > 0) return false;
+        }
+        return true;
       })()`,
       timeoutMs: 3000,
     });
@@ -158,13 +263,24 @@ export async function geminiWebCdpSend(
     }
   }
 
-  const resolved = resolveGeminiAccountPort({ port: opts.port, account: opts.account, profile: opts.profile });
+  const resolved = resolveGeminiAccountPort({
+    port: opts.port,
+    account: opts.account,
+    profile: opts.profile,
+    purpose: opts.purpose,
+  });
   if (!resolved.ok) return resolved;
   const port = resolved.port;
+  const cacheMeta = resolveGeminiCacheMeta(resolved);
   const timeoutMs =
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
       ? Math.min(Math.max(5000, Math.floor(opts.timeoutMs)), 300_000)
       : (toolLabel === 'Create video' ? 180_000 : 120_000);
+
+  return withPortLock(port, async () => {
+  const emit = (ev: GeminiSendProgressEvent) => {
+    try { opts.onProgress?.(ev); } catch { /* ignore listener errors */ }
+  };
 
   let targets;
   try {
@@ -186,6 +302,29 @@ export async function geminiWebCdpSend(
     };
   }
 
+  // Occluded/background Chrome windows have document.visibilityState === 'hidden',
+  // which causes Gemini Angular UI (new-chat, mode switcher, Task submit) to ignore
+  // clicks/Enter. Emulate focus for the entire setup + submit lifecycle without
+  // stealing desktop focus.
+  const preSess = new CDPSession(tab.webSocketDebuggerUrl);
+  let preSessOpen = false;
+  const closePreSess = async () => {
+    if (!preSessOpen) return;
+    preSessOpen = false;
+    try { await preSess.send('Emulation.setFocusEmulationEnabled', { enabled: false }, 2000); } catch { /* ignore */ }
+    preSess.close();
+  };
+  try {
+    await preSess.ready();
+    preSessOpen = true;
+    await preSess.send('Emulation.setFocusEmulationEnabled', { enabled: true }, 3000);
+  } catch {
+    await closePreSess();
+  }
+
+  emit({ type: 'status', stage: 'navigating', convId: cid });
+
+  try {
   // Navigate to target conversation or reset to clean new chat if requested.
   if (bare) {
     const pathCheck = await evalInTab(port, tab.id, {
@@ -212,16 +351,33 @@ export async function geminiWebCdpSend(
       ? (pre.result as { isConvPath?: boolean; respCount?: number })
       : {};
     if (opts.createNew === true || st.isConvPath || (st.respCount || 0) > 0) {
-      await evalInTab(port, tab.id, {
+      const clickedNc = await evalInTab(port, tab.id, {
         expression: `(() => {
-          const nc = document.querySelector('[data-test-id="new-chat-button"] button, [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"], a[data-test-id="side-nav-sparkle-button"]');
-          if (nc && nc.click) nc.click();
-          return !!nc;
+          const nc = document.querySelector('[data-test-id="new-chat-button"] button, [data-test-id="new-chat-button"] a, [data-test-id="new-chat-button"], a[data-test-id="side-nav-sparkle-button"], button[aria-label*="New chat" i], a[aria-label*="New chat" i]');
+          if (nc && nc.click) { nc.click(); return true; }
+          return false;
         })()`,
         timeoutMs: 3000,
       });
-      await sleep(700);
-      await waitForGeminiReady(port, tab.id, 6000);
+      if (clickedNc.ok && clickedNc.result === true) {
+        await sleep(700);
+        await waitForGeminiReady(port, tab.id, 6000, { expectNewApp: true });
+      }
+      const post = await evalInTab(port, tab.id, {
+        expression: `(() => ({
+          isConvPath: /\\/app\\/[a-f0-9]{8,32}/i.test(location.pathname),
+          respCount: document.querySelectorAll('model-response').length,
+        }))()`,
+        timeoutMs: 3000,
+      });
+      const pst = post.ok && post.result && typeof post.result === 'object'
+        ? (post.result as { isConvPath?: boolean; respCount?: number })
+        : {};
+      if (pst.isConvPath || (pst.respCount || 0) > 0) {
+        await navigateTab(port, tab.id, { url: 'https://gemini.google.com/app' });
+        await sleep(600);
+        await waitForGeminiReady(port, tab.id, 12_000, { expectNewApp: true });
+      }
     }
   }
 
@@ -234,20 +390,102 @@ export async function geminiWebCdpSend(
     };
   }
 
+  const resolvedMode = opts.mode ? resolveGeminiMode(opts.mode) : null;
+  if (opts.mode && !resolvedMode) {
+    return {
+      ok: false,
+      code: 'INVALID_MODE',
+      message: 'mode must be "chat" or "task".',
+    };
+  }
+
+  let modeSwitch: unknown = null;
+  if (resolvedMode) {
+    if (cid) {
+      // Gemini locks Chat vs Task when a conversation is created; skip silently on follow-ups.
+      modeSwitch = { ok: true, skipped: 'existing_conversation', requestedMode: resolvedMode };
+    } else {
+      let mds = await evalInTab(port, tab.id, {
+        expression: snippetSwitchMode(resolvedMode).snippet,
+        timeoutMs: 12_000,
+      });
+      modeSwitch = mds.ok ? mds.result : null;
+      if (!mds.ok || !modeSwitch || !(modeSwitch as { ok?: boolean }).ok) {
+        // Retry once after ensuring we're cleanly on /app (handles mid-navigation or late hydration).
+        const errCode = (modeSwitch as { error?: string } | null)?.error;
+        if (!mds.ok || errCode === 'mode_locked_in_conversation' || errCode === 'mode_toggle_not_found' || errCode === 'mode_switch_unconfirmed') {
+          if (errCode === 'mode_locked_in_conversation') {
+            await navigateTab(port, tab.id, { url: 'https://gemini.google.com/app' });
+            await sleep(800);
+          } else {
+            await sleep(800);
+          }
+          await waitForGeminiReady(port, tab.id, 10_000, { expectNewApp: true });
+          mds = await evalInTab(port, tab.id, {
+            expression: snippetSwitchMode(resolvedMode).snippet,
+            timeoutMs: 12_000,
+          });
+          modeSwitch = mds.ok ? mds.result : null;
+        }
+      }
+      if (!mds.ok || !modeSwitch || !(modeSwitch as { ok?: boolean }).ok) {
+        const detail =
+          (modeSwitch as { error?: string; message?: string } | null)?.error ||
+          (!mds.ok ? mds.error.message : null);
+        return {
+          ok: false,
+          code: 'MODE_SWITCH_FAILED',
+          message: detail
+            ? `Failed to switch Gemini mode to "${resolvedMode}" (${detail}).`
+            : `Failed to switch Gemini mode to "${resolvedMode}".`,
+          data: modeSwitch,
+        };
+      }
+    }
+  }
+
   let modelSwitch: unknown = null;
-  if (opts.model) {
-    const ms = await evalInTab(port, tab.id, {
-      expression: snippetSwitchModel(opts.model, { thinkingLevel: opts.thinkingLevel }).snippet,
-      timeoutMs: 12_000,
-    });
-    modelSwitch = ms.ok ? ms.result : null;
-    if (!ms.ok || !modelSwitch || !(modelSwitch as { ok?: boolean }).ok) {
-      return {
-        ok: false,
-        code: 'MODEL_SWITCH_FAILED',
-        message: 'Failed to switch Gemini model.',
-        data: modelSwitch,
-      };
+  const effectiveThinkingLevel = resolvedMode === 'task' ? undefined : opts.thinkingLevel;
+  if (opts.model || (effectiveThinkingLevel !== undefined && String(effectiveThinkingLevel).trim() !== '')) {
+    const aliases = opts.model ? resolveGeminiModelAliases(opts.model) : [];
+    const isAuto = aliases[0] === 'Auto';
+    if (resolvedMode === 'task' && !cid && isAuto) {
+      // Task mode hides the "Auto" model option in Gemini Web; let Task mode keep its default model.
+      modelSwitch = { ok: true, skipped: 'auto_unavailable_in_task_mode', requestedModel: opts.model };
+    } else {
+      const tlToUse = isAuto ? undefined : effectiveThinkingLevel;
+      const hasTlToUse = tlToUse !== undefined && String(tlToUse).trim() !== '';
+      if (opts.model || hasTlToUse) {
+        const ms = await evalInTab(port, tab.id, {
+          expression: snippetSwitchModel(opts.model || '', { thinkingLevel: hasTlToUse ? tlToUse : undefined }).snippet,
+          timeoutMs: 12_000,
+        });
+        modelSwitch = ms.ok ? ms.result : null;
+        const msObj = (modelSwitch && typeof modelSwitch === 'object')
+          ? (modelSwitch as { ok?: boolean; error?: string; availableOptions?: string[] })
+          : null;
+        if (!ms.ok || !msObj || !msObj.ok) {
+          if (msObj?.error === 'mode_button_not_found' || (resolvedMode === 'task' && msObj?.error === 'model_not_found')) {
+            // Some Gemini accounts/views hide the model picker button (or omit certain models in Task mode);
+            // keep Gemini's active default model instead of aborting the send.
+            modelSwitch = {
+              ok: true,
+              skipped: msObj.error,
+              requestedModel: opts.model ?? null,
+              ...(msObj.availableOptions ? { availableOptions: msObj.availableOptions } : {}),
+            };
+          } else {
+            return {
+              ok: false,
+              code: 'MODEL_SWITCH_FAILED',
+              message: msObj?.error
+                ? `Failed to switch Gemini model (${msObj.error}).`
+                : 'Failed to switch Gemini model.',
+              data: modelSwitch,
+            };
+          }
+        }
+      }
     }
   }
 
@@ -300,43 +538,233 @@ export async function geminiWebCdpSend(
     }
   }
 
-  // Fill prompt editor, wait briefly for Angular/Quill, then send trusted Enter via CDP.
-  const fillEval = await evalInTab(port, tab.id, {
-    expression: `(async () => {
-      const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
-      if (!ed) return { ok: false, error: 'editor_not_found' };
-      ed.focus();
-      const text = ${JSON.stringify(opts.prompt)};
-      if (ed.tagName === 'TEXTAREA') {
-        const proto = Object.getPrototypeOf(ed);
-        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-        if (desc && desc.set) desc.set.call(ed, text);
-        else ed.value = text;
-        ed.dispatchEvent(new Event('input', { bubbles: true }));
-      } else {
-        ed.textContent = text;
-        try { ed.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' })); }
-        catch (_e) { ed.dispatchEvent(new Event('input', { bubbles: true })); }
-      }
-      await new Promise((r) => setTimeout(r, 250));
-      ed.focus();
-      return { ok: true };
-    })()`,
-    timeoutMs: 5000,
-  });
-  if (!fillEval.ok || !(fillEval.result as { ok?: boolean })?.ok) {
-    return {
-      ok: false,
-      code: 'EDITOR_NOT_FOUND',
-      message: 'Could not locate or populate Gemini prompt editor.',
-    };
-  }
+  const mentionList = Array.isArray(opts.mentions)
+    ? opts.mentions.map((m) => String(m || '').replace(/^@+/, '').trim()).filter(Boolean)
+    : [];
+  const mentionsApplied: Array<{ name: string; matched: string | null; ok: boolean }> = [];
 
+  // Fill prompt editor (with optional @ mention chips via two-step CDP Input.insertText),
+  // wait briefly for Angular/Quill, then send trusted Enter via CDP.
   const sess = new CDPSession(tab.webSocketDebuggerUrl);
   try {
     await sess.ready();
+    // Gemini Task mode refuses to submit while document.visibilityState === 'hidden'
+    // (common on occluded/background Windows Chrome windows). Focus emulation flips
+    // visibilityState to 'visible' without stealing desktop focus.
+    try { await sess.send('Emulation.setFocusEmulationEnabled', { enabled: true }, 3000); } catch { /* ignore */ }
     await sess.send('Page.bringToFront', {}, 5000);
-    await sleep(100);
+    await sleep(120);
+
+    if (mentionList.length > 0) {
+      // Clear editor safely without assigning innerHTML (TrustedHTML policy on gemini.google.com).
+      const clearEv = await evalInTab(port, tab.id, {
+        expression: `(() => {
+          const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+          if (!ed) return { ok: false };
+          ed.focus();
+          if (ed.tagName === 'TEXTAREA') {
+            ed.value = '';
+            ed.dispatchEvent(new Event('input', { bubbles: true }));
+          } else {
+            try {
+              document.execCommand('selectAll', false);
+              document.execCommand('delete', false);
+            } catch (_e) {}
+          }
+          ed.focus();
+          return { ok: true };
+        })()`,
+        timeoutMs: 5000,
+      });
+      if (!clearEv.ok || !(clearEv.result as { ok?: boolean })?.ok) {
+        return {
+          ok: false,
+          code: 'EDITOR_NOT_FOUND',
+          message: 'Could not locate or clear Gemini prompt editor for @ mentions.',
+        };
+      }
+      await sleep(120);
+
+      for (const mentionName of mentionList) {
+        // Focus editor and place caret at end before inserting '@'.
+        await evalInTab(port, tab.id, {
+          expression: `(() => {
+            const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+            if (!ed) return false;
+            ed.focus();
+            if (ed.tagName !== 'TEXTAREA') {
+              const sel = window.getSelection();
+              if (sel) {
+                sel.selectAllChildren(ed);
+                sel.collapseToEnd();
+              }
+            }
+            return true;
+          })()`,
+          timeoutMs: 3000,
+        });
+        await sleep(60);
+        // Step 1: insert bare '@' to trigger .at-mentions-v2-panel (single-shot '@Name' does NOT open it).
+        await sess.send('Input.insertText', { text: '@' }, 5000);
+        await sleep(550);
+
+        const tryPickMention = async (): Promise<{ ok?: boolean; matched?: string | null }> => {
+          const pickEv = await evalInTab(port, tab.id, {
+            expression: `(() => {
+              const want = ${JSON.stringify(mentionName)}.trim().toLowerCase();
+              const items = Array.from(document.querySelectorAll('button.at-mentions-v2-item, .at-mentions-v2-panel [role="menuitem"]'));
+              if (!items.length) return { ok: false, matched: null };
+              const getLabel = (el) => {
+                const nameEl = el.querySelector('.at-mentions-v2-item-name, .extension-name, .title, span');
+                const primary = (nameEl && nameEl.textContent ? nameEl.textContent : '').trim();
+                const full = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                return { primary: primary || full, full };
+              };
+              let best = null;
+              let bestLabel = null;
+              for (const el of items) {
+                const { primary, full } = getLabel(el);
+                if (primary.toLowerCase() === want || full.toLowerCase() === want) {
+                  best = el; bestLabel = primary; break;
+                }
+              }
+              if (!best) {
+                for (const el of items) {
+                  const { primary, full } = getLabel(el);
+                  if (primary.toLowerCase().startsWith(want) || full.toLowerCase().startsWith(want)) {
+                    best = el; bestLabel = primary; break;
+                  }
+                }
+              }
+              if (!best) {
+                for (const el of items) {
+                  const { primary, full } = getLabel(el);
+                  if (primary.toLowerCase().includes(want) || full.toLowerCase().includes(want)) {
+                    best = el; bestLabel = primary; break;
+                  }
+                }
+              }
+              if (!best) return { ok: false, matched: null };
+              best.click();
+              return { ok: true, matched: bestLabel };
+            })()`,
+            timeoutMs: 5000,
+          });
+          return (pickEv.ok && pickEv.result && typeof pickEv.result === 'object'
+            ? pickEv.result
+            : { ok: false, matched: null }) as { ok?: boolean; matched?: string | null };
+        };
+
+        // Try matching immediately after '@'; if not visible yet, type only the first token
+        // (spaces dismiss Gemini's @ mention popup) and retry.
+        let pick = await tryPickMention();
+        if (!pick.ok) {
+          const filterToken = mentionName.split(/\s+/)[0] || mentionName;
+          await sess.send('Input.insertText', { text: filterToken }, 5000);
+          await sleep(450);
+          pick = await tryPickMention();
+        }
+        if (pick.ok) {
+          mentionsApplied.push({ name: mentionName, matched: pick.matched ?? mentionName, ok: true });
+          await sleep(250);
+        } else {
+          mentionsApplied.push({ name: mentionName, matched: null, ok: false });
+          // Dismiss popup if open and add a trailing space so prompt text stays separate.
+          await sess.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, 3000);
+          await sess.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, 3000);
+          await sess.send('Input.insertText', { text: ' ' }, 3000);
+          await sleep(150);
+        }
+      }
+
+      // Append prompt text AFTER the inserted inline-chip spans (NO selectAll!).
+      const appendEval = await evalInTab(port, tab.id, {
+        expression: `(async () => {
+          const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+          if (!ed) return { ok: false, error: 'editor_not_found' };
+          ed.focus();
+          const text = ${JSON.stringify(opts.prompt)};
+          if (ed.tagName === 'TEXTAREA') {
+            const proto = Object.getPrototypeOf(ed);
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            const next = (ed.value || '') + text;
+            if (desc && desc.set) desc.set.call(ed, next);
+            else ed.value = next;
+            ed.dispatchEvent(new Event('input', { bubbles: true }));
+          } else {
+            const sel = window.getSelection();
+            if (sel) {
+              sel.selectAllChildren(ed);
+              sel.collapseToEnd();
+            }
+            document.execCommand('insertText', false, text);
+          }
+          await new Promise((r) => setTimeout(r, 250));
+          ed.focus();
+          return { ok: true };
+        })()`,
+        timeoutMs: 5000,
+      });
+      if (!appendEval.ok || !(appendEval.result as { ok?: boolean })?.ok) {
+        return {
+          ok: false,
+          code: 'EDITOR_NOT_FOUND',
+          message: 'Could not append prompt text after @ mentions.',
+        };
+      }
+    } else {
+      const fillEval = await evalInTab(port, tab.id, {
+        expression: `(async () => {
+          const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+          if (!ed) return { ok: false, error: 'editor_not_found' };
+          ed.focus();
+          const text = ${JSON.stringify(opts.prompt)};
+          if (ed.tagName === 'TEXTAREA') {
+            const proto = Object.getPrototypeOf(ed);
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) desc.set.call(ed, text);
+            else ed.value = text;
+            ed.dispatchEvent(new Event('input', { bubbles: true }));
+          } else {
+            ed.focus();
+            let inserted = false;
+            try {
+              document.execCommand('selectAll', false);
+              inserted = Boolean(document.execCommand('insertText', false, text));
+            } catch (_e) { inserted = false; }
+            if (!inserted || !(ed.textContent || '').trim()) {
+              ed.textContent = text;
+              try { ed.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' })); }
+              catch (_e) { ed.dispatchEvent(new Event('input', { bubbles: true })); }
+            }
+          }
+          await new Promise((r) => setTimeout(r, 250));
+          ed.focus();
+          return { ok: true };
+        })()`,
+        timeoutMs: 5000,
+      });
+      if (!fillEval.ok || !(fillEval.result as { ok?: boolean })?.ok) {
+        return {
+          ok: false,
+          code: 'EDITOR_NOT_FOUND',
+          message: 'Could not locate or populate Gemini prompt editor.',
+        };
+      }
+    }
+
+    await sess.send('Page.bringToFront', {}, 5000);
+    await sleep(120);
+    // Re-focus editor after Page.bringToFront (some Windows Chrome profiles lose focus on bringToFront)
+    await evalInTab(port, tab.id, {
+      expression: `(() => {
+        const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+        if (ed && ed.focus) ed.focus();
+        return Boolean(ed);
+      })()`,
+      timeoutMs: 3000,
+    });
+    await sleep(60);
     await sess.send(
       'Input.dispatchKeyEvent',
       { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
@@ -347,11 +775,79 @@ export async function geminiWebCdpSend(
       { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
       5000,
     );
+    await sleep(400);
+
+    // Fallback: if Enter did not submit (e.g. Windows Chrome profile dropping CDP key events),
+    // click the Send button via Runtime.evaluate with userGesture: true (never hangs on occluded windows).
+    const tryFallbackClick = async () => {
+      await sess.send(
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            const stop = document.querySelector('button[aria-label*="Stop" i], button.stop-button, mat-icon[fonticon="stop"]');
+            if (stop && stop.getBoundingClientRect().width > 0) return 'already_submitted';
+            const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+            const txt = ed ? (ed.tagName === 'TEXTAREA' ? ed.value : ed.textContent || '').trim() : '';
+            if (!txt) return 'editor_empty';
+            const btn = document.querySelector('gem-icon-button.send-button button, button[aria-label*="Send" i], button.send-button, button[mattooltip*="Send" i]');
+            if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return 'no_send_btn';
+            btn.click();
+            return 'clicked_send';
+          })()`,
+          userGesture: true,
+          returnByValue: true,
+        },
+        5000,
+      );
+    };
+    await tryFallbackClick();
+    await sleep(500);
+
+    // Verify submit actually started; if editor still holds the unsubmitted prompt, retry once and fail fast
+    // rather than stalling for the full response timeout.
+    const checkSubmitted = async (): Promise<boolean> => {
+      const sv = await evalInTab(port, tab.id, {
+        expression: `(() => {
+          const stop = document.querySelector('button[aria-label*="Stop" i], button.stop-button, mat-icon[fonticon="stop"]');
+          if (stop && stop.getBoundingClientRect().width > 0) return true;
+          const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+          const txt = ed ? (ed.tagName === 'TEXTAREA' ? ed.value : ed.textContent || '').trim() : '';
+          if (!txt) return true;
+          if (document.querySelectorAll('model-response').length > ${snap.respCount}) return true;
+          return false;
+        })()`,
+        timeoutMs: 3000,
+      });
+      return sv.ok && sv.result === true;
+    };
+    if (!(await checkSubmitted())) {
+      try { await sess.send('Emulation.setFocusEmulationEnabled', { enabled: true }, 3000); } catch { /* ignore */ }
+      await evalInTab(port, tab.id, {
+        expression: `(() => {
+          const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+          if (ed && ed.focus) ed.focus();
+        })()`,
+        timeoutMs: 3000,
+      });
+      await sleep(100);
+      await sess.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, 5000);
+      await sess.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, 5000);
+      await sleep(400);
+      await tryFallbackClick();
+      await sleep(600);
+      if (!(await checkSubmitted())) {
+        return {
+          ok: false,
+          code: 'SUBMIT_FAILED',
+          message: 'Prompt was placed in the Gemini editor but did not submit.',
+        };
+      }
+    }
   } catch (e) {
     return {
       ok: false,
       code: 'CDP_INPUT_FAILED',
-      message: `Failed sending trusted Enter key via CDP: ${(e as Error).message}`,
+      message: `Failed sending trusted prompt submit via CDP: ${(e as Error).message}`,
     };
   } finally {
     sess.close();
@@ -368,6 +864,10 @@ export async function geminiWebCdpSend(
     imgs: Array<{ src: string; alt: string; w: number; h: number }>;
     videos: Array<{ tag: string; src: string; poster: string }>;
     lastText: string;
+    taskHeader: string | null;
+    taskSteps: GeminiTaskStep[];
+    taskDone: boolean;
+    waitingForUser: string | null;
   }
 
   let state: PollState = {
@@ -380,18 +880,47 @@ export async function geminiWebCdpSend(
     imgs: [],
     videos: [],
     lastText: '',
+    taskHeader: null,
+    taskSteps: [],
+    taskDone: false,
+    waitingForUser: null,
   };
   let timedOut = true;
   let lastDomText = '';
+  let emittedText = '';
+  let lastStepsKey = '';
+  let latestSteps: GeminiTaskStep[] = [];
   let stableTextTicks = 0;
+  let lastRpcCheckAt = 0;
+  let rpcTurnsFromPoll: Array<{ responseId?: string | null; text?: string | null }> | null = null;
+  const pollIntervalMs = opts.onProgress ? 800 : 2000;
+  const requiredStableTicks = opts.onProgress ? 3 : 2;
   const deadline = Date.now() + timeoutMs;
 
+  emit({ type: 'status', stage: 'generating', convId: cid });
+
   while (Date.now() < deadline) {
-    await sleep(2000);
+    if (opts.signal?.aborted) {
+      return { ok: false, code: 'ABORTED', message: 'Client aborted Gemini Web send.' };
+    }
+    await sleep(pollIntervalMs);
+    if (opts.signal?.aborted) {
+      return { ok: false, code: 'ABORTED', message: 'Client aborted Gemini Web send.' };
+    }
     const ev = await evalInTab(port, tab.id, {
       expression: `(() => {
-        const stop = Boolean(document.querySelector('button[aria-label*="Stop" i], button.stop-button, mat-icon[fonticon="stop"]'));
-        const spin = Boolean(document.querySelector('model-response mat-progress-spinner, model-response mat-progress-bar, .generating, [aria-busy="true"]'));
+        const isVisible = (el) => {
+          if (!el) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const anyVisible = (sel) => Array.from(document.querySelectorAll(sel)).some(isVisible);
+        const stop = anyVisible('button[aria-label*="Stop" i], button.stop-button, mat-icon[fonticon="stop"]');
+        // Note: Do NOT match generic [aria-busy="true"] — Gemini Web leaves aria-busy="true"
+        // permanently on completed .markdown-main-panel and .hotline-card-live-region nodes.
+        const spin = anyVisible('model-response mat-progress-spinner, model-response mat-progress-bar, .generating, model-response .loading-indicator');
         const resps = Array.from(document.querySelectorAll('model-response'));
         const last = resps.length ? resps[resps.length - 1] : null;
         let convId = null;
@@ -420,24 +949,119 @@ export async function geminiWebCdpSend(
         const videos = last
           ? Array.from(last.querySelectorAll('video, video source')).map((v) => ({ tag: v.tagName, src: v.currentSrc || v.src || '', poster: v.poster || '' })).filter((x) => x.src)
           : [];
-        const lastText = last ? (last.innerText || '').trim() : '';
-        return { url: location.href, stop, spin, respCount: resps.length, convId, respId, imgs, videos, lastText };
+        const mrc = last ? (last.querySelector('model-response-content') || last.querySelector('.markdown-main-panel')) : null;
+        const lastText = mrc
+          ? (mrc.innerText || '').trim()
+          : (last && !last.querySelector('spark-thinking-steps') ? (last.innerText || '').trim() : '');
+        const sts = last ? last.querySelector('spark-thinking-steps') : null;
+        let taskHeader = null;
+        let taskDone = false;
+        const taskSteps = [];
+        if (sts) {
+          const hdr = sts.querySelector('.thinking-header');
+          taskDone = Boolean(hdr && hdr.classList.contains('done'));
+          const hdrTextEl = sts.querySelector('.thinking-header .gds-body-l') || hdr;
+          const htxt = hdrTextEl ? (hdrTextEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+          if (htxt) taskHeader = htxt;
+          const rows = Array.from(sts.querySelectorAll('.step-row'));
+          for (const row of rows) {
+            const stEl = row.querySelector('.step-text') || row;
+            const stText = (stEl.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!stText) continue;
+            const hasFavicon = Boolean(row.querySelector('.step-marker img'));
+            const hasCheck = Boolean(row.querySelector('[fonticon="check_circle"], [data-mat-icon-name="check_circle"]'));
+            const kind = hasCheck ? 'complete' : (hasFavicon ? 'connector' : 'step');
+            const done = row.classList.contains('is-history') || taskDone || hasCheck;
+            taskSteps.push({ text: stText, done, kind });
+          }
+        }
+        const waitEl = last ? last.querySelector('spark-waiting-for-user-banner') : null;
+        const waitingForUser = waitEl ? (waitEl.innerText || '').replace(/\\s+/g, ' ').trim() || null : null;
+        return { url: location.href, stop, spin, respCount: resps.length, convId, respId, imgs, videos, lastText, taskHeader, taskSteps, taskDone, waitingForUser };
       })()`,
       timeoutMs: 8000,
     });
     if (!ev.ok || !ev.result || typeof ev.result !== 'object') continue;
     state = ev.result as PollState;
 
-    const isNewTurn =
+    const isDistinctDomTurn =
       state.respCount > snap.respCount ||
-      (state.respId !== null && !prevRespIds.has(state.respId)) ||
+      (state.respId !== null && !prevRespIds.has(state.respId));
+    const isNewTurn =
+      isDistinctDomTurn ||
       (state.convId !== null && cid === null);
+
+    if (isNewTurn && (state.taskHeader || (Array.isArray(state.taskSteps) && state.taskSteps.length > 0) || state.waitingForUser)) {
+      const stepsArr = Array.isArray(state.taskSteps) ? state.taskSteps : [];
+      const stepsKey = JSON.stringify({
+        h: state.taskHeader,
+        d: state.taskDone,
+        w: state.waitingForUser,
+        s: stepsArr,
+      });
+      if (stepsKey !== lastStepsKey) {
+        lastStepsKey = stepsKey;
+        latestSteps = stepsArr;
+        emit({
+          type: 'steps',
+          header: state.taskHeader,
+          steps: stepsArr,
+          waitingForUser: state.waitingForUser,
+          done: state.taskDone,
+          convId: state.convId || cid,
+        });
+      }
+    }
 
     const hasMedia = state.imgs.length > 0 || state.videos.length > 0;
     const isTransientPlaceholder =
       !state.lastText ||
       state.lastText === 'Gemini said' ||
       /creating your|generating your|just a sec|working on it/i.test(state.lastText);
+    const hasFreshDomText = !isTransientPlaceholder && (isDistinctDomTurn || state.lastText !== snap.lastText);
+
+    // Fallback for background/minimized Chrome windows where Chromium throttles Angular
+    // rendering: <model-response> either isn't mounted (respCount === 0) OR mounts only
+    // the "Gemini said" header with an empty .markdown-main-panel. Poll hNvQHb every ~2s
+    // once generation isn't visibly active; hNvQHb only returns a completed turn once done.
+    if (!hasFreshDomText && !hasMedia && state.convId && !state.stop && !state.spin && Date.now() - lastRpcCheckAt >= 2000) {
+      lastRpcCheckAt = Date.now();
+      const rpcEv = await evalInTab(port, tab.id, {
+        expression: snippetReadConversation(state.convId, { maxTurns: 3 }).snippet,
+        timeoutMs: 6000,
+      });
+      const rpcRes = rpcEv.ok && rpcEv.result && typeof rpcEv.result === 'object'
+        ? (rpcEv.result as { ok?: boolean; turns?: Array<{ responseId?: string | null; text?: string | null }> })
+        : null;
+      const freshRpcTurn = rpcRes?.ok && Array.isArray(rpcRes.turns)
+        ? rpcRes.turns.find((t) => t?.responseId && !prevRespIds.has(t.responseId) && typeof t.text === 'string' && t.text.trim())
+        : null;
+      if (freshRpcTurn) {
+        const cleanedRpc = String(freshRpcTurn.text || '').trim();
+        state = {
+          ...state,
+          respId: freshRpcTurn.responseId || state.respId,
+          lastText: cleanedRpc,
+        };
+        rpcTurnsFromPoll = rpcRes?.turns || null;
+        if (cleanedRpc && cleanedRpc.length > emittedText.length) {
+          const delta = cleanedRpc.startsWith(emittedText) ? cleanedRpc.slice(emittedText.length) : cleanedRpc;
+          emittedText = cleanedRpc;
+          emit({ type: 'delta', text: delta, fullText: cleanedRpc, convId: state.convId || cid });
+        }
+        timedOut = false;
+        break;
+      }
+    }
+
+    if (isNewTurn && hasFreshDomText) {
+      const cleaned = state.lastText.replace(/^Gemini said\s*/i, '').trim();
+      if (cleaned && cleaned.length > emittedText.length && cleaned.startsWith(emittedText)) {
+        const delta = cleaned.slice(emittedText.length);
+        emittedText = cleaned;
+        emit({ type: 'delta', text: delta, fullText: cleaned, convId: state.convId || cid });
+      }
+    }
 
     if (isNewTurn && !state.stop && !state.spin) {
       if (hasMedia) {
@@ -445,13 +1069,13 @@ export async function geminiWebCdpSend(
         timedOut = false;
         break;
       }
-      if (!isTransientPlaceholder && state.lastText !== snap.lastText) {
+      if (hasFreshDomText) {
         if (state.lastText === lastDomText) stableTextTicks++;
         else {
           lastDomText = state.lastText;
           stableTextTicks = 1;
         }
-        if (stableTextTicks >= 2) {
+        if (stableTextTicks >= requiredStableTicks) {
           timedOut = false;
           break;
         }
@@ -459,33 +1083,59 @@ export async function geminiWebCdpSend(
     }
   }
 
+  emit({ type: 'status', stage: 'reading', convId: state.convId || cid });
+
   const resolvedConvId = state.convId || cid;
   const resolvedBare = resolvedConvId ? resolvedConvId.slice(2) : null;
 
-  let turns: Array<{ responseId?: string | null; text?: string | null }> = [];
+  let turns: Array<{ responseId?: string | null; text?: string | null }> = rpcTurnsFromPoll || [];
   let attachments: unknown[] = [];
-  if (resolvedConvId) {
-    const readEv = await evalInTab(port, tab.id, {
-      expression: snippetReadConversation(resolvedConvId, { maxTurns: 5 }).snippet,
-      timeoutMs: 12_000,
-    });
-    const readRes = readEv.ok && readEv.result && typeof readEv.result === 'object'
-      ? (readEv.result as { ok?: boolean; turns?: Array<{ responseId?: string | null; text?: string | null }> })
-      : null;
-    if (readRes?.ok && Array.isArray(readRes.turns)) {
-      turns = readRes.turns;
-    }
+  let renamed = false;
+  const requestedTitle = typeof opts.title === 'string' ? opts.title.trim() : '';
 
-    const attEv = await evalInTab(port, tab.id, {
-      expression: snippetListAttachments(resolvedConvId, { maxTurns: 5 }).snippet,
-      timeoutMs: 12_000,
-    });
-    const attRes = attEv.ok && attEv.result && typeof attEv.result === 'object'
-      ? (attEv.result as { ok?: boolean; attachments?: unknown[] })
-      : null;
-    if (attRes?.ok && Array.isArray(attRes.attachments)) {
-      attachments = attRes.attachments;
+  if (resolvedConvId) {
+    const tasks: Array<Promise<void>> = [];
+    if (!rpcTurnsFromPoll) {
+      tasks.push((async () => {
+        const readEv = await evalInTab(port, tab.id, {
+          expression: snippetReadConversation(resolvedConvId, { maxTurns: 5 }).snippet,
+          timeoutMs: 12_000,
+        });
+        const readRes = readEv.ok && readEv.result && typeof readEv.result === 'object'
+          ? (readEv.result as { ok?: boolean; turns?: Array<{ responseId?: string | null; text?: string | null }> })
+          : null;
+        if (readRes?.ok && Array.isArray(readRes.turns)) {
+          turns = readRes.turns;
+        }
+      })());
     }
+    tasks.push((async () => {
+      const attEv = await evalInTab(port, tab.id, {
+        expression: snippetListAttachments(resolvedConvId, { maxTurns: 5 }).snippet,
+        timeoutMs: 12_000,
+      });
+      const attRes = attEv.ok && attEv.result && typeof attEv.result === 'object'
+        ? (attEv.result as { ok?: boolean; attachments?: unknown[] })
+        : null;
+      if (attRes?.ok && Array.isArray(attRes.attachments)) {
+        attachments = attRes.attachments;
+      }
+    })());
+    if (requestedTitle && !cid) {
+      tasks.push((async () => {
+        try {
+          const renEv = await evalInTab(port, tab.id, {
+            expression: snippetRenameConversation(resolvedConvId, requestedTitle).snippet,
+            timeoutMs: 10_000,
+          });
+          if (renEv.ok && (renEv.result as { ok?: boolean } | null)?.ok !== false) {
+            renamed = true;
+            updateCachedGeminiConversationTitle(cacheMeta.accountKey, resolvedConvId, requestedTitle);
+          }
+        } catch { /* best-effort rename */ }
+      })());
+    }
+    await Promise.all(tasks);
   }
 
   const freshTurn = turns.find((t) => t?.responseId && !prevRespIds.has(t.responseId)) || turns[0] || null;
@@ -498,15 +1148,25 @@ export async function geminiWebCdpSend(
     conversationId: resolvedConvId,
     bareId: resolvedBare,
     responseId,
+    account: cacheMeta.profile,
+    port,
+    renamed,
     text,
     turns,
     attachments,
     domMedia: { imgs: state.imgs, videos: state.videos },
+    modeSwitch,
     modelSwitch,
     toolSelect,
+    ...(mentionsApplied.length > 0 ? { mentionsApplied } : {}),
+    ...(latestSteps.length > 0 ? { steps: latestSteps } : {}),
     url: state.url,
     timedOut,
   };
+  } finally {
+    await closePreSess();
+  }
+  });
 }
 
 /**
@@ -660,6 +1320,7 @@ export const GEMINI_WEB_READ_ACTIONS = [
   'saved-info',
   'scheduled-tasks',
   'extensions',
+  'connectors',
   'notebooks',
   'subscription',
   'turn',
@@ -674,10 +1335,13 @@ export const GEMINI_WEB_WRITE_ACTIONS = [
   'create',
   'rename',
   'delete',
+  'switch-mode',
   'switch-model',
   'select-tool',
   'upload',
   'process-file',
+  'refresh-connector',
+  'grant-connector-tools',
   'rpc',
 ] as const;
 
@@ -921,18 +1585,27 @@ export async function geminiWebCdpAction(
     typeof params[k] === 'number' && Number.isFinite(params[k]) ? (params[k] as number) : undefined;
   const account = optStr('account');
   const profile = optStr('profile');
+  const purpose = optStr('purpose');
 
   // Account management actions do not require an active CDP port.
   if (action === 'accounts') {
     const probe = params.probe !== false && params.probe !== '0' && params.probe !== 'false';
-    const { defaultProfile, accounts } = listGeminiAccounts();
+    const { defaultProfile, purposeDefaults, accounts } = listGeminiAccounts();
+    const attachCachedUsage = <T extends { profile: string; email: string | null; port: number }>(acc: T) => {
+      const accountKey = resolveAccountCacheKey({ profile: acc.profile, email: acc.email, port: acc.port });
+      const cachedUsage = getCachedEntry('gemini', accountKey, 'usage');
+      return {
+        ...acc,
+        cachedUsage: cachedUsage ? { lastUpdated: cachedUsage.lastUpdated, data: cachedUsage.data } : null,
+      };
+    };
     if (!probe) {
-      return { ok: true, data: { defaultProfile, accounts } };
+      return { ok: true, data: { defaultProfile, purposeDefaults, accounts: accounts.map(attachCachedUsage) } };
     }
     const probed = await Promise.all(
       accounts.map(async (acc) => {
         const status = await geminiWebLoginStatus(acc.port);
-        return {
+        return attachCachedUsage({
           ...acc,
           email: status.email || acc.email,
           live: {
@@ -944,10 +1617,10 @@ export async function geminiWebCdpAction(
             pageUrl: status.pageUrl,
             hint: status.hint ?? null,
           },
-        };
+        });
       }),
     );
-    return { ok: true, data: { defaultProfile, accounts: probed } };
+    return { ok: true, data: { defaultProfile, purposeDefaults, accounts: probed } };
   }
   if (action === 'set-default') {
     const key = account || profile || '';
@@ -955,6 +1628,14 @@ export async function geminiWebCdpAction(
     const updated = setDefaultGeminiAccount(key);
     if (!updated) return { ok: false, code: 'ACCOUNT_NOT_FOUND', message: `Unknown Gemini Web account/profile "${key}"` };
     return { ok: true, data: { defaultProfile: updated.profile, account: updated } };
+  }
+  if (action === 'set-purpose') {
+    const p = purpose || '';
+    if (!p.trim()) return { ok: false, code: 'MISSING_PURPOSE', message: 'purpose is required (e.g. "trade-chat")' };
+    const key = account || profile || null;
+    const res = setGeminiPurposeDefault(p, key);
+    if (!res.ok) return res;
+    return { ok: true, data: res };
   }
   if (action === 'remove-account') {
     const key = account || profile || '';
@@ -975,8 +1656,8 @@ export async function geminiWebCdpAction(
     return { ok: true, data: res };
   }
 
-  // Resolve target port from explicit port, account/profile, or registry default.
-  const resolved = resolveGeminiAccountPort({ port: rawPort, account, profile });
+  // Resolve target port from explicit port, account/profile, purpose binding, or registry default.
+  const resolved = resolveGeminiAccountPort({ port: rawPort, account, profile, purpose });
   if (!resolved.ok) return resolved;
   const port = resolved.port;
   const cacheMeta = resolveGeminiCacheMeta(resolved);
@@ -1101,6 +1782,16 @@ export async function geminiWebCdpAction(
       return geminiWebCdpEvalSnippet(snippetScheduledTasks(), { port, timeoutMs });
     case 'extensions':
       return geminiWebCdpEvalSnippet(snippetExtensions(), { port, timeoutMs });
+    case 'connectors': {
+      const s = safeSnippet(() =>
+        snippetListConnectors({
+          connector: optStr('connector'),
+          includeTools: params.includeTools === true || params.includeTools === 'true',
+        }),
+      );
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 20_000 });
+    }
     case 'notebooks':
       return geminiWebCdpEvalSnippet(snippetNotebooks(), { port, timeoutMs });
     case 'subscription':
@@ -1121,11 +1812,19 @@ export async function geminiWebCdpAction(
         noteText: optStr('noteText'),
       });
     case 'send': {
+      const modeRaw = optStr('mode');
+      const mode = modeRaw ? resolveGeminiMode(modeRaw) ?? undefined : undefined;
+      if (modeRaw && !mode) return { ok: false, code: 'INVALID_MODE', message: 'mode must be "chat" or "task"' };
+      const mentions = Array.isArray(params.mentions) ? params.mentions.map((m) => String(m)) : undefined;
       const res = await geminiWebCdpSend({
         port,
+        account: cacheMeta.profile ?? undefined,
         convId: optStr('convId'),
         createNew: typeof params.createNew === 'boolean' ? params.createNew : undefined,
+        mode,
+        title: optStr('title'),
         prompt: str('prompt'),
+        mentions,
         model: optStr('model'),
         thinkingLevel:
           typeof params.thinkingLevel === 'string' || typeof params.thinkingLevel === 'number'
@@ -1139,15 +1838,28 @@ export async function geminiWebCdpAction(
     }
     case 'create': {
       const prompt = str('prompt');
+      const modeRaw = optStr('mode');
+      const mode = modeRaw ? resolveGeminiMode(modeRaw) ?? undefined : undefined;
+      if (modeRaw && !mode) return { ok: false, code: 'INVALID_MODE', message: 'mode must be "chat" or "task"' };
+      const mentions = Array.isArray(params.mentions) ? params.mentions.map((m) => String(m)) : undefined;
       if (!prompt.trim()) {
-        const s = safeSnippet(() => snippetCreateConversation({}));
+        const tl = params.thinkingLevel ?? params.thinking_level;
+        const s = safeSnippet(() =>
+          snippetCreateConversation({
+            mode,
+            model: optStr('model'),
+            thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
+          }),
+        );
         if (!s.ok) return s;
         return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
       }
       const res = await geminiWebCdpSend({
         port,
         createNew: true,
+        mode,
         prompt,
+        mentions,
         model: optStr('model'),
         thinkingLevel:
           typeof params.thinkingLevel === 'string' || typeof params.thinkingLevel === 'number'
@@ -1182,10 +1894,20 @@ export async function geminiWebCdpAction(
       removeCachedGeminiConversation(cacheMeta.accountKey, res.conversationId);
       return { ok: true, data: res };
     }
+    case 'switch-mode': {
+      const mode = str('mode');
+      if (!mode.trim()) return { ok: false, code: 'MISSING_MODE', message: 'mode is required ("chat" or "task")' };
+      const s = safeSnippet(() => snippetSwitchMode(mode));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs });
+    }
     case 'switch-model': {
       const model = str('model');
-      if (!model.trim()) return { ok: false, code: 'MISSING_MODEL', message: 'model is required (non-empty string)' };
       const tl = params.thinkingLevel ?? params.thinking_level;
+      const hasTl = tl !== undefined && tl !== null && String(tl).trim() !== '';
+      if (!model.trim() && !hasTl) {
+        return { ok: false, code: 'MISSING_MODEL', message: 'model or thinkingLevel is required' };
+      }
       const s = safeSnippet(() =>
         snippetSwitchModel(model, {
           thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
@@ -1224,6 +1946,29 @@ export async function geminiWebCdpAction(
       if (!filename.trim()) return { ok: false, code: 'MISSING_FILENAME', message: 'filename is required' };
       if (!mimeType.trim()) return { ok: false, code: 'MISSING_MIME_TYPE', message: 'mimeType is required' };
       const s = safeSnippet(() => snippetProcessFile({ blobPath, filename, mimeType }));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
+    }
+    case 'refresh-connector': {
+      const connector = optStr('connector');
+      const serverId = optStr('serverId');
+      if (!connector && !serverId) {
+        return { ok: false, code: 'MISSING_CONNECTOR', message: 'connector (name or URL) or serverId is required' };
+      }
+      const s = safeSnippet(() => snippetRefreshConnector({ connector, serverId }));
+      if (!s.ok) return s;
+      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
+    }
+    case 'grant-connector-tools': {
+      const connector = optStr('connector');
+      const serverId = optStr('serverId');
+      if (!connector && !serverId) {
+        return { ok: false, code: 'MISSING_CONNECTOR', message: 'connector (name or URL) or serverId is required' };
+      }
+      const rawState = optStr('state')?.toLowerCase();
+      const state = rawState === 'ask' || rawState === 'always_ask' || rawState === 'state_always_ask' ? 'ask' : 'allow';
+      const tools = Array.isArray(params.tools) ? params.tools.map((t) => String(t)) : undefined;
+      const s = safeSnippet(() => snippetGrantConnectorTools({ connector, serverId, state, tools }));
       if (!s.ok) return s;
       return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
     }

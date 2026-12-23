@@ -138,3 +138,30 @@ export async function proxyRawPost(
     headers,
   };
 }
+
+/**
+ * POST a JSON body to a remote node's local API path via the hub machine-relay and return
+ * the raw Fetch `Response` without buffering the body, so callers can stream SSE chunks
+ * directly to a downstream HTTP client.
+ */
+export async function proxyStreamPost(
+  node: string,
+  urlPath: string,
+  body: unknown,
+  opts?: { extraHeaders?: Record<string, string>; signal?: AbortSignal },
+): Promise<Response> {
+  const cfg = getHubConfig();
+  const base = getHubHttpUrl();
+  const proxyUrl = `${base}/api/tier-agent/machines/${node}/proxy${urlPath}`;
+  return fetch(proxyUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+      ...(opts?.extraHeaders ?? {}),
+    },
+    body: JSON.stringify(body),
+    signal: opts?.signal,
+  });
+}

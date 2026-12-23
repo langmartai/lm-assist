@@ -72,6 +72,11 @@ const RULES_EXPORT_ROUTE = /^\/rules\/export$/;
 // are deliberately NOT here.
 const MEMORY_SYNC_ROUTES = /^\/memory\/(?:export|ingest|projects-by-remote)$/;
 
+// Cross-node Gemini Web chat routes — exact anchored shape over the normalized routedPath,
+// letting a peer node without local Gemini Chrome use another cluster node's Gemini sessions
+// directly over the LAN fabric (bypassing the Cloudflare/hub 30s relay timeout).
+const GEMINI_CHAT_ROUTES = /^\/gemini-web\/browser\/(?:accounts|conversations\/named|conversations\/[^/]+\/(?:messages|rename)|send)$/;
+
 export function createRpcServer(deps: RpcServerDeps): ServerHandler {
   const threshold = deps.offloadThreshold ?? DEFAULT_OFFLOAD;
   return (env, reply) => {
@@ -130,7 +135,8 @@ export function createRpcServer(deps: RpcServerDeps): ServerHandler {
         || (/^\/bus\/[^/]+\/since$/.test(routedPath) && (deps.busEnabled?.() ?? false))
         || (DATA_SYNC_ROUTES.test(routedPath) && (deps.dataSyncEnabled?.() ?? false))
         || (RULES_EXPORT_ROUTE.test(routedPath) && (deps.ruleSyncEnabled?.() ?? false))
-        || (MEMORY_SYNC_ROUTES.test(routedPath) && (deps.memorySyncEnabled?.() ?? false));
+        || (MEMORY_SYNC_ROUTES.test(routedPath) && (deps.memorySyncEnabled?.() ?? false))
+        || GEMINI_CHAT_ROUTES.test(routedPath);
       if (!allowed) { reply(errRes(503, 'rpc_disabled', 'fabric rpc class disabled')); return; }
 
       const reqId = env.headers.reqId ?? id;
@@ -222,7 +228,8 @@ export function loopbackDispatch(selfApiPort: number = loopbackApiPort()): Dispa
       });
     });
     req.on('error', reject);
-    req.setTimeout(25_000, () => { req.destroy(new Error('loopback dispatch timeout')); });
+    const dispatchTimeoutMs = r.path.startsWith('/gemini-web/browser/send') ? 180_000 : 25_000;
+    req.setTimeout(dispatchTimeoutMs, () => { req.destroy(new Error('loopback dispatch timeout')); });
     if (r.body != null && ['POST', 'PUT', 'PATCH'].includes(r.method.toUpperCase())) req.write(JSON.stringify(r.body));
     req.end();
   });

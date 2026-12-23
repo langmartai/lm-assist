@@ -33,18 +33,22 @@ import * as path from 'path';
 import { randomBytes } from 'crypto';
 import { getDataDir } from '../utils/path-utils';
 
-export type ScopeName = 'claude-ai-chat';
+export type ScopeName = 'claude-ai-chat' | 'gemini-web-chat';
 
 export interface ScopedToken {
   id: string;          // short handle for list/revoke (never secret)
   token: string;       // the secret — returned once at mint time
   scope: ScopeName;
   label?: string;      // free-form caller note ("trade-web chart chat")
-  /** Conversation-name prefix this token may LIST (GET /claude-ai/conversations/named).
+  /** Conversation-name prefix this token may LIST (GET /claude-ai/conversations/named
+   *  or GET /gemini-web/browser/conversations/named) and rename under.
    *  Bound at mint time so a leaked token can only ever enumerate its own
    *  app's conversations (e.g. "Chart chat — "), never the whole account.
    *  Tokens without one cannot use the named-list route at all. */
   listPrefix?: string;
+  /** Optional Gemini Web account/profile pin for 'gemini-web-chat' tokens.
+   *  When set, all Gemini requests using this token are restricted to this account. */
+  geminiAccount?: string;
   createdAt: number;
   expiresAt: number;
   lastUsedAt?: number;
@@ -59,6 +63,7 @@ const MAX_TTL_MS = 7 * 24 * 3600 * 1000;
 const MAX_TOKENS = 50;
 
 const UUID_SEG = '[0-9a-fA-F-]{36}';
+const GEMINI_CONV_SEG = '(?:c_)?[0-9a-fA-F]{8,32}';
 const SCOPE_ROUTES: Record<ScopeName, Array<{ method: string; pattern: RegExp }>> = {
   'claude-ai-chat': [
     { method: 'POST', pattern: /^\/claude-ai\/conversations$/ },
@@ -68,6 +73,21 @@ const SCOPE_ROUTES: Record<ScopeName, Array<{ method: string; pattern: RegExp }>
     // Filtered list — the ROUTE further requires the token to carry a bound
     // listPrefix (see claude-ai.routes.ts); tokens without one get 403 there.
     { method: 'GET', pattern: /^\/claude-ai\/conversations\/named$/ },
+  ],
+  'gemini-web-chat': [
+    // Account discovery, model listing, & connector listing (read-only) so embedded UI can
+    // display/select accounts, available models, and @ mention connectors.
+    { method: 'GET', pattern: /^\/gemini-web\/browser\/accounts$/ },
+    { method: 'GET', pattern: /^\/gemini-web\/browser\/models$/ },
+    { method: 'GET', pattern: /^\/gemini-web\/browser\/connectors$/ },
+    // Prefix-filtered conversation list (requires bound listPrefix in route).
+    { method: 'GET', pattern: /^\/gemini-web\/browser\/conversations\/named$/ },
+    // Normalized transcript read (chronological ChatMessage[]).
+    { method: 'GET', pattern: new RegExp(`^/gemini-web/browser/conversations/${GEMINI_CONV_SEG}/messages$`) },
+    // Send (blocking or SSE streaming) and prefix-checked rename.
+    { method: 'POST', pattern: /^\/gemini-web\/browser\/send$/ },
+    { method: 'POST', pattern: /^\/gemini-web\/browser\/send\/stream$/ },
+    { method: 'POST', pattern: new RegExp(`^/gemini-web/browser/conversations/${GEMINI_CONV_SEG}/rename$`) },
   ],
 };
 
@@ -106,6 +126,7 @@ function load(file: string): ScopedToken[] {
             id: t.id, token: t.token, scope: t.scope,
             label: typeof t.label === 'string' ? t.label : undefined,
             listPrefix: typeof t.listPrefix === 'string' && t.listPrefix ? t.listPrefix : undefined,
+            geminiAccount: typeof t.geminiAccount === 'string' && t.geminiAccount ? t.geminiAccount : undefined,
             createdAt: typeof t.createdAt === 'number' ? t.createdAt : 0,
             expiresAt: t.expiresAt,
             lastUsedAt: typeof t.lastUsedAt === 'number' ? t.lastUsedAt : undefined,
@@ -134,17 +155,21 @@ function prune(list: ScopedToken[], now: number): ScopedToken[] {
 
 const publicInfo = (t: ScopedToken): ScopedTokenInfo => ({
   id: t.id, scope: t.scope, label: t.label, listPrefix: t.listPrefix,
+  geminiAccount: t.geminiAccount,
   createdAt: t.createdAt, expiresAt: t.expiresAt, lastUsedAt: t.lastUsedAt,
 });
 
 export function mintScopedToken(
-  opts: { scope: ScopeName; ttlMs?: number; label?: string; listPrefix?: string },
+  opts: { scope: ScopeName; ttlMs?: number; label?: string; listPrefix?: string; geminiAccount?: string },
   file: string = scopedTokenFilePath(),
   now: number = Date.now(),
 ): ScopedToken {
   if (!isKnownScope(opts.scope)) throw new Error(`unknown scope: ${String(opts.scope)}`);
   if (opts.listPrefix !== undefined && (typeof opts.listPrefix !== 'string' || !opts.listPrefix.trim())) {
     throw new Error('listPrefix, when given, must be a non-empty string');
+  }
+  if (opts.geminiAccount !== undefined && (typeof opts.geminiAccount !== 'string' || !opts.geminiAccount.trim())) {
+    throw new Error('geminiAccount, when given, must be a non-empty string');
   }
   const ttl = Math.min(Math.max(1_000, opts.ttlMs ?? DEFAULT_TTL_MS), MAX_TTL_MS);
   const list = prune(load(file), now);
@@ -157,6 +182,7 @@ export function mintScopedToken(
     scope: opts.scope,
     label: opts.label?.slice(0, 120),
     listPrefix: opts.listPrefix?.slice(0, 80),
+    geminiAccount: opts.geminiAccount?.trim().slice(0, 120),
     createdAt: now,
     expiresAt: now + ttl,
   };

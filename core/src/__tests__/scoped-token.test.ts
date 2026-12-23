@@ -134,3 +134,38 @@ test('scopedTokenFor rejects unknown/expired/non-scoped tokens', () => {
 test('empty listPrefix refuses to mint', () => {
   assert.throws(() => mintScopedToken({ scope: 'claude-ai-chat', listPrefix: '  ' }, file, 1000), /listPrefix/);
 });
+
+test('gemini-web-chat scope allow-list and geminiAccount pin', () => {
+  assert.ok(isKnownScope('gemini-web-chat'));
+  const t = mintScopedToken(
+    { scope: 'gemini-web-chat', listPrefix: 'Chart chat — ', geminiAccount: 'yi.huang2020' },
+    file,
+    1000,
+  );
+  const ok = (m: string, p: string) => validateScopedRequest(t.token, m, p, file, 2000);
+  // Allowed surface
+  assert.ok(ok('GET', '/gemini-web/browser/accounts'));
+  assert.ok(ok('GET', '/gemini-web/browser/conversations/named'));
+  assert.ok(ok('GET', '/gemini-web/browser/conversations/c_abcdef1234567890/messages'));
+  assert.ok(ok('GET', '/gemini-web/browser/conversations/abcdef1234567890/messages'));
+  assert.ok(ok('POST', '/gemini-web/browser/send'));
+  assert.ok(ok('POST', '/gemini-web/browser/send/stream'));
+  assert.ok(ok('POST', '/gemini-web/browser/conversations/c_abcdef1234567890/rename'));
+  // Excluded routes (privacy / admin / destructive / cross-scope)
+  assert.ok(!ok('GET', '/gemini-web/browser/conversations'));
+  assert.ok(!ok('GET', '/gemini-web/browser/conversations/c_abcdef1234567890'));
+  assert.ok(!ok('POST', '/gemini-web/browser/conversations/c_abcdef1234567890/delete'));
+  assert.ok(!ok('POST', '/gemini-web/browser/accounts/default'));
+  assert.ok(!ok('POST', '/gemini-web/browser/accounts/purpose'));
+  assert.ok(!ok('POST', '/gemini-web/browser/accounts/remove'));
+  assert.ok(!ok('POST', '/gemini-web/browser/login'));
+  assert.ok(!ok('POST', '/gemini-web/browser/rpc'));
+  assert.ok(!ok('POST', CONV)); // cannot cross into claude-ai-chat
+  // Persistence of geminiAccount
+  __resetScopedTokens(file);
+  const info = scopedTokenFor(t.token, file, 2000);
+  assert.ok(info);
+  assert.strictEqual(info!.geminiAccount, 'yi.huang2020');
+  assert.strictEqual(info!.listPrefix, 'Chart chat — ');
+  assert.throws(() => mintScopedToken({ scope: 'gemini-web-chat', geminiAccount: '   ' }, file, 1000), /geminiAccount/);
+});

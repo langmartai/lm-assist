@@ -421,10 +421,14 @@ export function snippetListConversations(opts: {
     .filter((r) => Array.isArray(r))
     .map((r) => {
       const id = typeof r[0] === 'string' ? r[0] : null;
+      const isTask =
+        (typeof r[21] === 'string' && r[21].includes('remy_actor')) ||
+        r[24] === 2;
       return {
         id,
         bareId: id ? id.replace(/^c_/, '') : null,
         title: typeof r[1] === 'string' ? r[1] : null,
+        mode: isTask ? 'task' : 'chat',
       };
     });
   return { ...res, conversations, nextCursor };
@@ -452,7 +456,8 @@ export function snippetReadConversation(
   const res = await callBatchExecute('hNvQHb', ${JSON.stringify(args)}, ${JSON.stringify(`/app/${bare}`)});
   if (!res.ok) return res;
   const turns = parseGeminiTurns(res.body);
-  return { ...res, conversationId: ${JSON.stringify(cid)}, bareId: ${JSON.stringify(bare)}, turns };
+  const mode = (Array.isArray(res.body) && typeof res.body[11] === 'string' && res.body[11].length > 0) ? 'task' : 'chat';
+  return { ...res, conversationId: ${JSON.stringify(cid)}, bareId: ${JSON.stringify(bare)}, mode, turns };
 })()`;
 
   return {
@@ -1342,20 +1347,142 @@ const GEMINI_SUBMIT_PROMPT_JS = `
   }
 `;
 
-function resolveGeminiModelAliases(model: string): string[] {
+export type GeminiChatMode = 'chat' | 'task';
+
+export function resolveGeminiMode(mode: string | undefined | null): GeminiChatMode | null {
+  const lower = String(mode || '').trim().toLowerCase();
+  if (!lower) return null;
+  if (lower === 'chat') return 'chat';
+  if (lower === 'task' || lower === 'tasks' || lower === 'agent') return 'task';
+  return null;
+}
+
+const GEMINI_SWITCH_MODE_JS = `
+  async function switchGeminiMode(targetMode) {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const readLabel = (el) => String((el && (el.innerText || el.textContent)) || '').trim().replace(/\\s+/g, ' ');
+    const findButtons = () => {
+      const primary = Array.from(document.querySelectorAll('button.gem-segmented-button-action'));
+      const pool = primary.length >= 2
+        ? primary
+        : Array.from(document.querySelectorAll('button[aria-pressed], button[role="tab"]'));
+      return pool.filter((b) => {
+        const t = readLabel(b).toLowerCase();
+        return t === 'chat' || t === 'task';
+      });
+    };
+    let buttons = findButtons();
+    const waitDeadline = Date.now() + 6000;
+    while (buttons.length < 2 && Date.now() < waitDeadline) {
+      await sleep(150);
+      buttons = findButtons();
+    }
+    if (buttons.length < 2) {
+      const isConv = /\\/app\\/[a-f0-9]{8,32}/i.test(location.pathname);
+      return {
+        ok: false,
+        error: isConv ? 'mode_locked_in_conversation' : 'mode_toggle_not_found',
+        message: isConv
+          ? 'Chat/Task mode toggle is only available on a new conversation (/app).'
+          : 'Could not locate Gemini Chat/Task mode toggle.',
+        pageUrl: location.href,
+      };
+    }
+    const availableModes = buttons.map((b) => readLabel(b).toLowerCase());
+    const activeBtn = buttons.find((b) => b.getAttribute('aria-pressed') === 'true') || null;
+    const previousMode = activeBtn ? readLabel(activeBtn).toLowerCase() : null;
+    const targetBtn = buttons.find((b) => readLabel(b).toLowerCase() === targetMode) || null;
+    if (!targetBtn) {
+      return {
+        ok: false,
+        error: 'mode_not_found',
+        previousMode,
+        requestedMode: targetMode,
+        availableModes,
+      };
+    }
+    if (targetBtn.getAttribute('aria-pressed') === 'true') {
+      return {
+        ok: true,
+        previousMode,
+        currentMode: targetMode,
+        requestedMode: targetMode,
+        changed: false,
+        availableModes,
+      };
+    }
+    if (targetBtn.focus) targetBtn.focus();
+    targetBtn.click();
+    const confirmDeadline = Date.now() + 2500;
+    while (Date.now() < confirmDeadline) {
+      if (targetBtn.getAttribute('aria-pressed') === 'true') break;
+      await sleep(100);
+    }
+    await sleep(250);
+    const nowActive = findButtons().find((b) => b.getAttribute('aria-pressed') === 'true') || null;
+    const currentMode = nowActive ? readLabel(nowActive).toLowerCase() : null;
+    if (currentMode !== targetMode) {
+      return {
+        ok: false,
+        error: 'mode_switch_unconfirmed',
+        previousMode,
+        currentMode,
+        requestedMode: targetMode,
+        availableModes,
+      };
+    }
+    return {
+      ok: true,
+      previousMode,
+      currentMode,
+      requestedMode: targetMode,
+      changed: previousMode !== currentMode,
+      availableModes,
+    };
+  }
+`;
+
+/**
+ * Switch the Gemini Web composer mode between `chat` and `task` on `/app`.
+ */
+export function snippetSwitchMode(mode: string): GeminiViaChromeSnippet {
+  const resolved = resolveGeminiMode(mode);
+  if (!resolved) {
+    throw new Error('mode must be "chat" or "task"');
+  }
+  const snippet = `(async () => {${GEMINI_SWITCH_MODE_JS}
+  if (location.hostname !== 'gemini.google.com') {
+    return { ok: false, error: 'wrong_tab', reason: 'wrong_tab', pageUrl: location.href };
+  }
+  return await switchGeminiMode(${JSON.stringify(resolved)});
+})()`;
+
+  return {
+    snippet,
+    description: `Switch Gemini Web mode to "${resolved}"`,
+    url: 'https://gemini.google.com/app',
+    method: 'POST',
+    instructions: INSTRUCTIONS,
+  };
+}
+
+export function resolveGeminiModelAliases(model: string): string[] {
   const raw = String(model || '').trim();
   const lower = raw.toLowerCase();
   if (lower === '8c46e95b1a07cecc' || lower === 'cf41b0e0dd7d53e5' || lower === 'auto') {
     return ['Auto'];
   }
-  if (lower === '56fdd199312815e2' || lower === '4 hydrogen' || lower === 'hydrogen') {
-    return ['4 Hydrogen', 'Hydrogen'];
+  if (lower === '56fdd199312815e2' || lower === 'helium' || lower === '4 helium' || lower === '4 hydrogen' || lower === 'hydrogen') {
+    return ['Helium', '4 Helium', '4 Hydrogen', 'Hydrogen'];
   }
   if (lower === 'e6fa609c3fa255c0' || lower === '4 neon' || lower === 'neon') {
     return ['Neon', '4 Neon'];
   }
   if (lower === '95a4c0abcba24364' || lower === '4 carbon' || lower === 'carbon') {
     return ['Carbon', '4 Carbon'];
+  }
+  if (lower === 'argon' || lower === '4 argon') {
+    return ['Argon', '4 Argon'];
   }
   return [raw];
 }
@@ -1382,38 +1509,24 @@ const GEMINI_SWITCH_MODEL_JS = `
       'button[aria-label*="mode picker" i]',
       'button[aria-label*="model" i]',
     ];
-    let modeBtn = null;
-    for (const sel of btnSelectors) {
-      const cand = document.querySelector(sel);
-      if (cand) { modeBtn = cand; break; }
+    const findModeBtn = () => {
+      for (const sel of btnSelectors) {
+        const cand = document.querySelector(sel);
+        if (cand) return cand;
+      }
+      return null;
+    };
+    let modeBtn = findModeBtn();
+    const btnDeadline = Date.now() + 1500;
+    while (!modeBtn && Date.now() < btnDeadline) {
+      await sleep(100);
+      modeBtn = findModeBtn();
     }
     if (!modeBtn) {
       return { ok: false, error: 'mode_button_not_found', message: 'Could not locate Gemini model picker button.' };
     }
     const readLabel = (el) => String((el && (el.innerText || el.textContent)) || '').trim().replace(/\\s+/g, ' ');
     const previousModel = readLabel(modeBtn);
-    const openMenu = () => {
-      if (modeBtn.focus) modeBtn.focus();
-      if (!modeBtn.getAttribute || modeBtn.getAttribute('aria-expanded') !== 'true') {
-        modeBtn.click();
-      }
-    };
-    openMenu();
-
-    const itemSelector = '[role="menuitem"], [role="menuitemradio"], [role="option"], button.mat-mdc-menu-item, .mat-mdc-menu-content button';
-    let items = [];
-    const deadline = Date.now() + 2500;
-    let retriedOpen = false;
-    while (Date.now() < deadline) {
-      items = Array.from(document.querySelectorAll(itemSelector));
-      if (items.length > 0) break;
-      if (!retriedOpen && (deadline - Date.now()) < 1800) {
-        retriedOpen = true;
-        openMenu();
-      }
-      await sleep(100);
-    }
-    const availableOptions = items.map((el) => readLabel(el)).filter(Boolean);
     const matchesAlias = (text, aliases) => {
       const tl = text.toLowerCase();
       return aliases.some((a) => {
@@ -1421,31 +1534,93 @@ const GEMINI_SWITCH_MODEL_JS = `
         return tl === al || tl.startsWith(al + ' ') || tl.includes(al);
       });
     };
-
-    const targetItem = items.find((el) => matchesAlias(readLabel(el), modelAliases));
-    if (!targetItem) {
-      if (modeBtn.getAttribute && modeBtn.getAttribute('aria-expanded') === 'true') {
-        try { modeBtn.click(); } catch (_e) {}
-      }
+    const hasModelTarget = Array.isArray(modelAliases) && modelAliases.length > 0;
+    const hasThinkingTarget = Array.isArray(thinkingAliases) && thinkingAliases.length > 0;
+    if (hasModelTarget && matchesAlias(previousModel, modelAliases) && !hasThinkingTarget) {
       return {
-        ok: false,
-        error: 'model_not_found',
+        ok: true,
         previousModel,
+        currentModel: previousModel,
         requestedModel: modelAliases[0] || null,
-        availableOptions,
+        thinkingLevel: null,
+        changed: false,
       };
     }
-    targetItem.click();
-    await sleep(350);
+    const openMenu = () => {
+      if (modeBtn.focus) modeBtn.focus();
+      if (!modeBtn.getAttribute || modeBtn.getAttribute('aria-expanded') !== 'true') {
+        modeBtn.click();
+      }
+    };
+    const modelItemSelector = '[data-test-id^="bard-mode-option-"]';
+    const itemSelector = 'gem-menu-item, [role="menuitem"], [role="menuitemradio"], [role="option"], button.mat-mdc-menu-item, .mat-mdc-menu-content button';
+    const isVisible = (el) => {
+      if (!el || !el.getBoundingClientRect) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const findMenuItems = () => {
+      const primary = Array.from(document.querySelectorAll(modelItemSelector)).filter(isVisible);
+      if (primary.length > 0) return primary;
+      return Array.from(document.querySelectorAll(itemSelector)).filter(isVisible);
+    };
+
+    let availableOptions = [];
+    if (hasModelTarget && !matchesAlias(previousModel, modelAliases)) {
+      openMenu();
+      let items = [];
+      const deadline = Date.now() + 2500;
+      let retriedOpen = false;
+      while (Date.now() < deadline) {
+        const primary = Array.from(document.querySelectorAll(modelItemSelector)).filter(isVisible);
+        if (primary.length > 0) { items = primary; break; }
+        if (!retriedOpen && (deadline - Date.now()) < 1800) {
+          retriedOpen = true;
+          openMenu();
+        }
+        await sleep(100);
+      }
+      if (items.length === 0) {
+        items = findMenuItems();
+      }
+      availableOptions = items.map((el) => readLabel(el)).filter(Boolean);
+
+      const targetItem = items.find((el) => matchesAlias(readLabel(el), modelAliases));
+      if (!targetItem) {
+        if (modeBtn.getAttribute && modeBtn.getAttribute('aria-expanded') === 'true') {
+          try { modeBtn.click(); } catch (_e) {}
+        }
+        return {
+          ok: false,
+          error: 'model_not_found',
+          previousModel,
+          requestedModel: modelAliases[0] || null,
+          availableOptions,
+        };
+      }
+      targetItem.click();
+      await sleep(350);
+    }
 
     let selectedThinking = null;
-    if (Array.isArray(thinkingAliases) && thinkingAliases.length) {
-      let subItems = Array.from(document.querySelectorAll(itemSelector));
-      if (!subItems.some((el) => matchesAlias(readLabel(el), thinkingAliases))) {
-        openMenu();
+    if (hasThinkingTarget) {
+      // Ensure model menu is open, then click the "Thinking level" submenu item before picking Low/Medium/High.
+      openMenu();
+      const menuDeadline = Date.now() + 2000;
+      let thinkTrigger = null;
+      let subItems = [];
+      while (Date.now() < menuDeadline) {
+        subItems = Array.from(document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"]')).filter(isVisible);
+        if (subItems.some((el) => matchesAlias(readLabel(el), thinkingAliases))) break;
+        thinkTrigger = subItems.find((el) => /thinking level/i.test(readLabel(el))) || null;
+        if (thinkTrigger) break;
+        await sleep(100);
+      }
+      if (thinkTrigger && !subItems.some((el) => matchesAlias(readLabel(el), thinkingAliases))) {
+        thinkTrigger.click();
         const td = Date.now() + 2000;
         while (Date.now() < td) {
-          subItems = Array.from(document.querySelectorAll(itemSelector));
+          subItems = Array.from(document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitem"]')).filter(isVisible);
           if (subItems.some((el) => matchesAlias(readLabel(el), thinkingAliases))) break;
           await sleep(100);
         }
@@ -1455,6 +1630,10 @@ const GEMINI_SWITCH_MODEL_JS = `
         selectedThinking = readLabel(thinkEl);
         thinkEl.click();
         await sleep(300);
+      } else {
+        // Close menu cleanly if thinking level is unavailable for the active model/mode (e.g. Auto or Task).
+        try { document.body.click(); } catch (_e) {}
+        await sleep(150);
       }
     }
 
@@ -1464,7 +1643,7 @@ const GEMINI_SWITCH_MODEL_JS = `
       ok: true,
       previousModel,
       currentModel,
-      requestedModel: modelAliases[0] || null,
+      requestedModel: hasModelTarget ? (modelAliases[0] || null) : null,
       thinkingLevel: selectedThinking,
       availableOptions,
     };
@@ -1480,11 +1659,12 @@ export function snippetSwitchModel(
   model: string,
   opts: { thinkingLevel?: string | number } = {},
 ): GeminiViaChromeSnippet {
-  if (typeof model !== 'string' || !model.trim()) {
-    throw new Error('model is required (non-empty string)');
-  }
-  const aliases = resolveGeminiModelAliases(model);
+  const hasModel = typeof model === 'string' && model.trim().length > 0;
   const thinkingAliases = resolveGeminiThinkingAliases(opts.thinkingLevel);
+  if (!hasModel && !thinkingAliases.length) {
+    throw new Error('model or thinkingLevel is required');
+  }
+  const aliases = hasModel ? resolveGeminiModelAliases(model) : [];
 
   const snippet = `(async () => {${GEMINI_SWITCH_MODEL_JS}
   if (location.hostname !== 'gemini.google.com') {
@@ -1495,7 +1675,9 @@ export function snippetSwitchModel(
 
   return {
     snippet,
-    description: `Switch Gemini Web model to "${aliases[0]}"${thinkingAliases.length ? ` (thinking: ${thinkingAliases[0]})` : ''}`,
+    description: hasModel
+      ? `Switch Gemini Web model to "${aliases[0]}"${thinkingAliases.length ? ` (thinking: ${thinkingAliases[0]})` : ''}`
+      : `Switch Gemini Web thinking level to "${thinkingAliases[0]}"`,
     url: 'https://gemini.google.com/app',
     method: 'POST',
     instructions: INSTRUCTIONS,
@@ -1509,6 +1691,7 @@ export function snippetSwitchModel(
  */
 export function snippetCreateConversation(opts: {
   prompt?: string;
+  mode?: GeminiChatMode | string;
   model?: string;
   thinkingLevel?: string | number;
   tool?: string;
@@ -1519,6 +1702,10 @@ export function snippetCreateConversation(opts: {
     throw new Error('prompt must be a non-empty string when provided');
   }
   const hasPrompt = typeof opts.prompt === 'string' && opts.prompt.trim().length > 0;
+  const resolvedMode = opts.mode ? resolveGeminiMode(opts.mode) : null;
+  if (opts.mode && !resolvedMode) {
+    throw new Error('mode must be "chat" or "task"');
+  }
   const modelAliases = opts.model ? resolveGeminiModelAliases(opts.model) : null;
   const thinkingAliases = resolveGeminiThinkingAliases(opts.thinkingLevel);
   const toolLabel = opts.tool ? resolveGeminiToolLabel(opts.tool) : null;
@@ -1528,7 +1715,7 @@ export function snippetCreateConversation(opts: {
       : (toolLabel === 'Create video' ? 180_000 : 120_000);
   const ov = buildOverlayHelpers(hasPrompt && !!opts.showOverlay);
 
-  const snippet = `(async () => {${GEMINI_BATCHEXECUTE_HELPER_JS}${GEMINI_PARSE_TURNS_JS}${GEMINI_EXTRACT_ATTACHMENTS_JS}${GEMINI_SWITCH_MODEL_JS}${GEMINI_SELECT_TOOL_JS}${GEMINI_SUBMIT_PROMPT_JS}
+  const snippet = `(async () => {${GEMINI_BATCHEXECUTE_HELPER_JS}${GEMINI_PARSE_TURNS_JS}${GEMINI_EXTRACT_ATTACHMENTS_JS}${GEMINI_SWITCH_MODE_JS}${GEMINI_SWITCH_MODEL_JS}${GEMINI_SELECT_TOOL_JS}${GEMINI_SUBMIT_PROMPT_JS}
   if (location.hostname !== 'gemini.google.com') {
     return { ok: false, error: 'wrong_tab', reason: 'wrong_tab', pageUrl: location.href };
   }
@@ -1565,12 +1752,34 @@ export function snippetCreateConversation(opts: {
     await sleep(250);
   }
 
+  let modeSwitch = null;
+  const wantMode = ${JSON.stringify(resolvedMode)};
+  if (wantMode) {
+    modeSwitch = await switchGeminiMode(wantMode);
+    if (!modeSwitch.ok) return { ...modeSwitch, stage: 'switch_mode' };
+  }
+
   let modelSwitch = null;
   const wantModel = ${JSON.stringify(modelAliases)};
   const wantThinking = ${JSON.stringify(thinkingAliases)};
   if (wantModel) {
-    modelSwitch = await switchGeminiModel(wantModel, wantThinking);
-    if (!modelSwitch.ok) return { ...modelSwitch, stage: 'switch_model' };
+    if (wantMode === 'task' && wantModel[0] === 'Auto') {
+      modelSwitch = { ok: true, skipped: 'auto_unavailable_in_task_mode', requestedModel: 'Auto' };
+    } else {
+      modelSwitch = await switchGeminiModel(wantModel, wantThinking);
+      if (!modelSwitch.ok) {
+        if (modelSwitch.error === 'mode_button_not_found' || (wantMode === 'task' && modelSwitch.error === 'model_not_found')) {
+          modelSwitch = {
+            ok: true,
+            skipped: modelSwitch.error,
+            requestedModel: wantModel[0] || null,
+            ...(modelSwitch.availableOptions ? { availableOptions: modelSwitch.availableOptions } : {}),
+          };
+        } else {
+          return { ...modelSwitch, stage: 'switch_model' };
+        }
+      }
+    }
   }
 
   let toolSelect = null;
@@ -1982,4 +2191,337 @@ export function snippetDownloadAttachment(url: string): GeminiViaChromeSnippet {
     instructions: INSTRUCTIONS,
   };
 }
+
+const GEMINI_CONNECTOR_DETAIL_GQL_SIGNATURE = '2/53cVIMkyGYM8hiccnWyzGRQM3wTlOqB7ovrKWGSB/Rg=';
+const GEMINI_CONNECTOR_CONSENT_MUTATE_GQL_SIGNATURE = '2/RLmbDwSNpUVydSvXzn30koh4GvSGTDhL4AqcgKZw74w=';
+
+/**
+ * Shared in-page helper for listing custom MCP connectors, fetching a
+ * connector's tool schema & permission state, and resolving a connector by
+ * `serverId`, `displayName`, or `url`.
+ */
+const GEMINI_CONNECTOR_HELPER_JS = `
+  const _gqlPrefix = String((window.WIZ_global_data && window.WIZ_global_data.eptZe) || '/_/BardChatUi/').replace(/\\/?$/, '/');
+  const _gqlBase = _gqlPrefix + 'graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery';
+
+  function _parseGqlJson(text) {
+    const parsed = JSON.parse(String(text || '').replace(/^\\)\\]\\}'\\s*/, ''));
+    return Array.isArray(parsed) ? parsed[0] : parsed;
+  }
+
+  function _extractBalancedJsonArray(src, startIdx) {
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = startIdx; i < src.length; i++) {
+      const ch = src[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === '\\\\') { esc = true; continue; }
+        if (ch === '"') inStr = false;
+      } else {
+        if (ch === '"') inStr = true;
+        else if (ch === '[') depth++;
+        else if (ch === ']') {
+          depth--;
+          if (depth === 0) return src.slice(startIdx, i + 1);
+        }
+      }
+    }
+    return null;
+  }
+
+  async function listCustomConnectors() {
+    const r = await fetch('/customize/connectors', { credentials: 'include' });
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' loading /customize/connectors');
+    const html = await r.text();
+    const markers = ['"listCustomMcpServers":{"servers":[', '\\\\"listCustomMcpServers\\\\":{\\\\"servers\\\\":['];
+    for (const marker of markers) {
+      const idx = html.indexOf(marker);
+      if (idx < 0) continue;
+      const isEscaped = marker.startsWith('\\\\');
+      const arrStart = idx + marker.length - 1;
+      const slice = isEscaped
+        ? html.slice(arrStart, arrStart + 120000).replace(/\\\\"/g, '"').replace(/\\\\\\\\/g, '\\\\')
+        : html.slice(arrStart, arrStart + 120000);
+      const rawArr = _extractBalancedJsonArray(slice, 0);
+      if (!rawArr) continue;
+      try {
+        const arr = JSON.parse(rawArr);
+        if (Array.isArray(arr)) {
+          return arr.map((s) => ({
+            serverId: s.serverId || null,
+            displayName: s.displayName || null,
+            url: s.url || null,
+            description: s.serverDescription || null,
+            updateTime: s.updateTime || null,
+            state: (s.state && s.state.state) || null,
+          })).filter((s) => s.serverId);
+        }
+      } catch { /* try next marker */ }
+    }
+    return [];
+  }
+
+  async function getCustomMcpServer(serverId, includePermissions) {
+    const qs = new URLSearchParams({
+      query_signature: ${JSON.stringify(GEMINI_CONNECTOR_DETAIL_GQL_SIGNATURE)},
+      variables: JSON.stringify({ serverId, includePermissions: includePermissions !== false }),
+    });
+    const r = await fetch(_gqlBase + '?' + qs.toString(), { credentials: 'include' });
+    const text = await r.text();
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' getCustomMcpServer: ' + text.slice(0, 200));
+    const root = _parseGqlJson(text);
+    const srv = root && root.data && root.data.viewer && root.data.viewer.rpcs && root.data.viewer.rpcs.getCustomMcpServer;
+    if (!srv) throw new Error('Missing getCustomMcpServer payload');
+    return srv;
+  }
+
+  function summarizePermissions(perms) {
+    const list = Array.isArray(perms) ? perms : [];
+    let alwaysAllow = 0;
+    let alwaysAsk = 0;
+    let other = 0;
+    for (const p of list) {
+      if (p && p.state === 'STATE_ALWAYS_ALLOW') alwaysAllow++;
+      else if (p && p.state === 'STATE_ALWAYS_ASK') alwaysAsk++;
+      else other++;
+    }
+    return { total: list.length, alwaysAllow, alwaysAsk, other };
+  }
+
+  async function resolveConnectorTarget(opts) {
+    const serverIdArg = typeof opts.serverId === 'string' ? opts.serverId.trim() : '';
+    const connectorArg = typeof opts.connector === 'string' ? opts.connector.trim() : '';
+    const servers = await listCustomConnectors();
+    if (serverIdArg) {
+      const exact = servers.find((s) => s.serverId === serverIdArg);
+      return exact || { serverId: serverIdArg, displayName: null, url: null, updateTime: null, state: null };
+    }
+    if (!connectorArg) {
+      throw new Error('connector (name or URL) or serverId is required');
+    }
+    const needle = connectorArg.toLowerCase();
+    const exact = servers.find((s) =>
+      (s.serverId && s.serverId.toLowerCase() === needle) ||
+      (s.displayName && s.displayName.toLowerCase() === needle) ||
+      (s.url && s.url.toLowerCase() === needle)
+    );
+    if (exact) return exact;
+    const partial = servers.filter((s) =>
+      (s.displayName && s.displayName.toLowerCase().includes(needle)) ||
+      (s.url && s.url.toLowerCase().includes(needle))
+    );
+    if (partial.length === 1) return partial[0];
+    if (partial.length > 1) {
+      throw new Error('Ambiguous connector "' + connectorArg + '" matches: ' + partial.map((s) => s.displayName || s.serverId).join(', '));
+    }
+    throw new Error('Connector "' + connectorArg + '" not found. Available: ' + (servers.map((s) => s.displayName || s.serverId).join(', ') || '(none)'));
+  }
+`;
+
+/** List custom MCP connectors configured on the Gemini Web account (optionally with tool/permission details). */
+export function snippetListConnectors(opts: {
+  connector?: string;
+  includeTools?: boolean;
+} = {}): GeminiViaChromeSnippet {
+  const snippet = `(async () => {
+  if (location.hostname !== 'gemini.google.com') {
+    return { ok: false, error: 'wrong_tab', pageUrl: location.href };
+  }
+  ${GEMINI_CONNECTOR_HELPER_JS}
+  try {
+    const servers = await listCustomConnectors();
+    const filter = ${JSON.stringify(opts.connector?.trim() || '')}.toLowerCase();
+    const includeTools = ${JSON.stringify(Boolean(opts.includeTools))};
+    const matched = filter
+      ? servers.filter((s) =>
+          (s.serverId && s.serverId.toLowerCase() === filter) ||
+          (s.displayName && s.displayName.toLowerCase().includes(filter)) ||
+          (s.url && s.url.toLowerCase().includes(filter))
+        )
+      : servers;
+    const connectors = [];
+    for (const s of matched) {
+      if (filter || includeTools) {
+        try {
+          const detail = await getCustomMcpServer(s.serverId, true);
+          const perms = Array.isArray(detail.clientPermissions) ? detail.clientPermissions : [];
+          const ops = Array.isArray(detail.operations) ? detail.operations : [];
+          connectors.push({
+            ...s,
+            updateTime: detail.updateTime || s.updateTime,
+            operationCount: ops.length,
+            permissionSummary: summarizePermissions(perms),
+            ...(includeTools ? {
+              tools: perms.map((p) => ({
+                name: (p.permissionId && p.permissionId.functionCallId && p.permissionId.functionCallId.functionName) || null,
+                displayName: (p.toolMetadata && p.toolMetadata.operationDisplayName) || null,
+                category: (p.toolMetadata && p.toolMetadata.category) || null,
+                state: p.state || null,
+              })),
+            } : {}),
+          });
+        } catch (e) {
+          connectors.push({ ...s, detailError: String((e && e.message) || e) });
+        }
+      } else {
+        connectors.push(s);
+      }
+    }
+    return { ok: true, count: connectors.length, connectors };
+  } catch (e) {
+    return { ok: false, error: 'list_connectors_failed', message: String((e && e.message) || e) };
+  }
+})()`;
+
+  return {
+    snippet,
+    description: 'List custom MCP connectors on Gemini Web',
+    url: 'https://gemini.google.com/customize/connectors',
+    method: 'GET',
+    instructions: INSTRUCTIONS,
+  };
+}
+
+/**
+ * Refresh (resync) a custom MCP connector's tool schema via Gemini Web's
+ * Developer Mode `Sync schema` RPC (`PXXNzd`).
+ */
+export function snippetRefreshConnector(opts: {
+  connector?: string;
+  serverId?: string;
+}): GeminiViaChromeSnippet {
+  const snippet = `(async () => {${GEMINI_BATCHEXECUTE_HELPER_JS}
+  ${GEMINI_CONNECTOR_HELPER_JS}
+  try {
+    const target = await resolveConnectorTarget(${JSON.stringify({
+      connector: opts.connector,
+      serverId: opts.serverId,
+    })});
+    const res = await callBatchExecute('PXXNzd', [target.serverId, 1], '/devmode');
+    if (!res.ok) {
+      return { ok: false, error: 'refresh_rpc_failed', serverId: target.serverId, displayName: target.displayName, rpc: res };
+    }
+    let detail = null;
+    try {
+      detail = await getCustomMcpServer(target.serverId, true);
+    } catch { /* non-fatal */ }
+    const ops = detail && Array.isArray(detail.operations) ? detail.operations : null;
+    const perms = detail && Array.isArray(detail.clientPermissions) ? detail.clientPermissions : null;
+    return {
+      ok: true,
+      serverId: target.serverId,
+      displayName: target.displayName,
+      url: target.url,
+      updateTime: (detail && detail.updateTime) || target.updateTime,
+      operationCount: ops ? ops.length : null,
+      permissionSummary: perms ? summarizePermissions(perms) : null,
+    };
+  } catch (e) {
+    return { ok: false, error: 'refresh_connector_failed', message: String((e && e.message) || e) };
+  }
+})()`;
+
+  return {
+    snippet,
+    description: `Refresh Gemini Web custom MCP connector schema (${opts.connector || opts.serverId || 'connector'}) via Developer Mode Sync schema (PXXNzd)`,
+    url: batchexecuteUrl('PXXNzd'),
+    method: 'POST',
+    instructions: INSTRUCTIONS,
+  };
+}
+
+/**
+ * Grant (or reset) tool-execution consent for all tools (or a specified subset)
+ * of a custom MCP connector on Gemini Web via `GEMINI_WEB_GRAPHQL`.
+ */
+export function snippetGrantConnectorTools(opts: {
+  connector?: string;
+  serverId?: string;
+  state?: 'allow' | 'ask';
+  tools?: string[];
+}): GeminiViaChromeSnippet {
+  const targetState = opts.state === 'ask' ? 'STATE_ALWAYS_ASK' : 'STATE_ALWAYS_ALLOW';
+  const snippet = `(async () => {
+  if (location.hostname !== 'gemini.google.com') {
+    return { ok: false, error: 'wrong_tab', pageUrl: location.href };
+  }
+  ${GEMINI_CONNECTOR_HELPER_JS}
+  try {
+    const target = await resolveConnectorTarget(${JSON.stringify({
+      connector: opts.connector,
+      serverId: opts.serverId,
+    })});
+    const detail = await getCustomMcpServer(target.serverId, true);
+    const allPerms = Array.isArray(detail.clientPermissions) ? detail.clientPermissions : [];
+    const filterList = ${JSON.stringify(Array.isArray(opts.tools) ? opts.tools.map((t) => String(t).trim()).filter(Boolean) : null)};
+    const filterSet = filterList && filterList.length > 0 ? new Set(filterList) : null;
+    const selected = filterSet
+      ? allPerms.filter((p) => {
+          const fn = p && p.permissionId && p.permissionId.functionCallId && p.permissionId.functionCallId.functionName;
+          return fn && filterSet.has(fn);
+        })
+      : allPerms;
+    const targetState = ${JSON.stringify(targetState)};
+    const toUpdate = selected.filter((p) => p && p.state !== targetState);
+    const writes = toUpdate.map((p) => ({
+      permissionKey: (p.permissionKey && p.permissionKey.id) || null,
+      permissionId: p.permissionId,
+      newState: targetState,
+    }));
+
+    if (writes.length > 0) {
+      const xsrf = String((window.WIZ_global_data && window.WIZ_global_data.SNlM0e) || '');
+      const r = await fetch(_gqlBase, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-same-domain': '1',
+          ...(xsrf ? { 'x-framework-xsrf-token': xsrf } : {}),
+        },
+        body: JSON.stringify({
+          querySignature: ${JSON.stringify(GEMINI_CONNECTOR_CONSENT_MUTATE_GQL_SIGNATURE)},
+          variables: { request: { writes } },
+        }),
+      });
+      const text = await r.text();
+      if (!r.ok) {
+        return { ok: false, error: 'grant_http_error', status: r.status, message: text.slice(0, 300) };
+      }
+      const root = _parseGqlJson(text);
+      if (root && Array.isArray(root.errors) && root.errors.length > 0) {
+        return { ok: false, error: 'grant_graphql_error', errors: root.errors };
+      }
+    }
+
+    const after = await getCustomMcpServer(target.serverId, true);
+    const afterPerms = Array.isArray(after.clientPermissions) ? after.clientPermissions : [];
+    return {
+      ok: true,
+      serverId: target.serverId,
+      displayName: target.displayName,
+      url: target.url,
+      targetState,
+      totalTools: allPerms.length,
+      matchedTools: selected.length,
+      updatedCount: writes.length,
+      alreadyMatchingCount: selected.length - writes.length,
+      permissionSummary: summarizePermissions(afterPerms),
+    };
+  } catch (e) {
+    return { ok: false, error: 'grant_connector_tools_failed', message: String((e && e.message) || e) };
+  }
+})()`;
+
+  return {
+    snippet,
+    description: `Set Gemini Web connector tool permissions to ${targetState} (${opts.connector || opts.serverId || 'connector'})`,
+    url: 'https://gemini.google.com/customize/connectors',
+    method: 'POST',
+    instructions: INSTRUCTIONS,
+  };
+}
+
 

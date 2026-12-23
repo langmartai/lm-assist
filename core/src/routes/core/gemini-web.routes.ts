@@ -13,9 +13,13 @@
  * completed turn via `hNvQHb`.
  */
 
+import type * as http from 'http';
 import type { RouteHandler, RouteContext } from '../index';
+import { scopedTokenFor, type ScopedTokenInfo } from '../../auth/scoped-token';
 import {
   buildGeminiBatchExecuteSnippet,
+  normalizeConvId,
+  resolveGeminiMode,
   snippetHealthCheck,
   snippetListModels,
   snippetListConversations,
@@ -43,12 +47,25 @@ import {
   type GeminiViaChromeSnippet,
 } from '../../utils/gemini-web-via-chrome';
 import {
+  geminiTurnsToChatMessages,
   geminiWebCdpAction,
   geminiWebCdpDeleteConversation,
   geminiWebCdpInstallIdleBanner,
   geminiWebCdpOverview,
   geminiWebCdpSend,
 } from '../../utils/gemini-web-cdp';
+import { resolveGeminiAccountPort } from '../../utils/gemini-web-accounts';
+import {
+  discoverPeerGeminiSnapshots,
+  getLocalGeminiSnapshot,
+  hasFabricPeerLink,
+  invalidateGeminiPeerCache,
+  mergeFleetGeminiAccounts,
+  proxyPeerGeminiGet,
+  proxyPeerGeminiPost,
+  proxyPeerGeminiStreamPost,
+  resolveGeminiExecutionTarget,
+} from '../../utils/gemini-web-peer';
 import { listChromeProfiles } from '../../utils/claudeai-browser-profile';
 import type { BrowserKind } from '../../utils/claudeai-browser-launch';
 import {
@@ -69,17 +86,76 @@ function queryInt(q: Record<string, string | undefined>, key: string): number | 
 
 function queryAccount(q: Record<string, string | undefined>): {
   port?: number;
+  node?: string;
   account?: string;
   profile?: string;
+  purpose?: string;
+  localOnly?: boolean;
   cacheOnly?: boolean;
   preferCache?: boolean;
 } {
   return {
     port: queryPort(q),
+    node: typeof q.node === 'string' && q.node.trim() ? q.node.trim() : undefined,
     account: typeof q.account === 'string' && q.account.trim() ? q.account.trim() : undefined,
     profile: typeof q.profile === 'string' && q.profile.trim() ? q.profile.trim() : undefined,
+    purpose: typeof q.purpose === 'string' && q.purpose.trim() ? q.purpose.trim() : undefined,
+    ...(q._localOnly === '1' || q._localOnly === 'true' || q.localOnly === '1' || q.localOnly === 'true'
+      ? { localOnly: true }
+      : {}),
     ...(q.cacheOnly === '1' || q.cacheOnly === 'true' ? { cacheOnly: true } : {}),
     ...(q.preferCache === '1' || q.preferCache === 'true' ? { preferCache: true } : {}),
+  };
+}
+
+/**
+ * Enforce optional `geminiAccount` pin on `'gemini-web-chat'` scoped tokens.
+ * Full-token callers are unrestricted.
+ */
+function enforceScopedGeminiAccount(
+  headers: Record<string, string | string[] | undefined> | undefined,
+  requested: { port?: number; account?: string; profile?: string; purpose?: string },
+):
+  | {
+      ok: true;
+      scoped: ScopedTokenInfo | null;
+      port?: number;
+      account?: string;
+      profile?: string;
+      purpose?: string;
+    }
+  | { ok: false; code: string; message: string; httpStatus: number } {
+  const scoped = scopedTokenFor(headers?.['x-api-key']);
+  if (!scoped) {
+    return { ok: true, scoped: null, ...requested };
+  }
+  if (scoped.geminiAccount) {
+    const reqKey = (requested.account || requested.profile || '').trim();
+    if (reqKey && reqKey.toLowerCase() !== scoped.geminiAccount.toLowerCase()) {
+      return {
+        ok: false,
+        code: 'ACCOUNT_NOT_ALLOWED',
+        message: `This scoped token is pinned to Gemini account "${scoped.geminiAccount}".`,
+        httpStatus: 403,
+      };
+    }
+    return {
+      ok: true,
+      scoped,
+      port: undefined,
+      account: scoped.geminiAccount,
+      profile: undefined,
+      purpose: undefined,
+    };
+  }
+  return {
+    ok: true,
+    scoped,
+    // Scoped tokens cannot specify raw CDP ports directly; select by account/profile/purpose.
+    port: undefined,
+    account: requested.account,
+    profile: requested.profile,
+    purpose: requested.purpose,
   };
 }
 
@@ -569,21 +645,73 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
     },
 
     // POST /gemini-web/browser/send
-    //   Body: { port?, account?, profile?, convId?, createNew?, prompt, model?, thinkingLevel?, tool?, timeoutMs? }
+    //   Body: { port?, account?, profile?, purpose?, convId?, createNew?, title?, prompt, model?, thinkingLevel?, tool?, timeoutMs? }
     //   Core-side trusted CDP send (uses Input.dispatchKeyEvent Enter + BardVeMetadataKey + hNvQHb).
     {
       method: 'POST',
       pattern: /^\/gemini-web\/browser\/send$/,
       handler: async (req) => {
         const b = (req.body || {}) as Record<string, unknown>;
-        const tl = b.thinkingLevel ?? b.thinking_level;
-        const res = await geminiWebCdpSend({
+        const acct = enforceScopedGeminiAccount(req.headers, {
           port: typeof b.port === 'number' && b.port > 0 ? b.port : undefined,
           account: typeof b.account === 'string' ? b.account : undefined,
           profile: typeof b.profile === 'string' ? b.profile : undefined,
+          purpose: typeof b.purpose === 'string' ? b.purpose : undefined,
+        });
+        if (!acct.ok) {
+          return { success: false, error: { code: acct.code, message: acct.message }, httpStatus: acct.httpStatus };
+        }
+        const title = typeof b.title === 'string' && b.title.trim() ? b.title.trim() : undefined;
+        if (acct.scoped && title) {
+          if (!acct.scoped.listPrefix || !title.startsWith(acct.scoped.listPrefix)) {
+            return {
+              success: false,
+              error: {
+                code: 'PREFIX_REQUIRED',
+                message: 'Scoped tokens may only assign conversation titles starting with their bound listPrefix.',
+              },
+              httpStatus: 403,
+            };
+          }
+        }
+        const localOnly =
+          req.query?._localOnly === '1' ||
+          req.query?._localOnly === 'true' ||
+          b._localOnly === true ||
+          b.localOnly === true;
+        const target = await resolveGeminiExecutionTarget({
+          localOnly,
+          port: acct.port,
+          node: typeof b.node === 'string' ? b.node : undefined,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!target.isLocal && target.peerNode) {
+          return proxyPeerGeminiPost(target.peerNode, '/gemini-web/browser/send', {
+            ...b,
+            port: undefined,
+            node: undefined,
+            account: target.account || acct.account,
+            profile: undefined,
+            purpose: acct.purpose,
+            title,
+          });
+        }
+        const tl = b.thinkingLevel ?? b.thinking_level;
+        const mode = typeof b.mode === 'string' ? resolveGeminiMode(b.mode) ?? undefined : undefined;
+        const mentions = Array.isArray(b.mentions) ? b.mentions.map((m) => String(m)) : undefined;
+        const res = await geminiWebCdpSend({
+          port: acct.port,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
           convId: typeof b.convId === 'string' ? b.convId : undefined,
           createNew: typeof b.createNew === 'boolean' ? b.createNew : undefined,
+          mode,
+          title,
           prompt: typeof b.prompt === 'string' ? b.prompt : '',
+          mentions,
           model: typeof b.model === 'string' ? b.model : undefined,
           thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
           tool: typeof b.tool === 'string' ? b.tool : undefined,
@@ -640,18 +768,77 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       handler: async (req) => {
         const q = req.query || {};
         const probe = q.probe !== '0' && q.probe !== 'false';
-        return actionResult(await geminiWebCdpAction('accounts', { probe }));
+        const localOnly =
+          q._localOnly === '1' || q._localOnly === 'true' || q.localOnly === '1' || q.localOnly === 'true';
+
+        let payload: {
+          defaultProfile?: string | null;
+          purposeDefaults?: Record<string, string>;
+          accounts?: Array<{ profile?: string; email?: string | null; label?: string | null }>;
+          peerNodes?: Array<{ node: string; hostname: string; readyCount: number }>;
+        };
+
+        if (localOnly) {
+          const res = await geminiWebCdpAction('accounts', { probe });
+          if (!res.ok) return actionResult(res);
+          payload = (res.data && typeof res.data === 'object' ? res.data : {}) as typeof payload;
+        } else {
+          const [localSnap, peerSnaps] = await Promise.all([
+            getLocalGeminiSnapshot(probe),
+            discoverPeerGeminiSnapshots(),
+          ]);
+          payload = mergeFleetGeminiAccounts(localSnap, peerSnaps);
+        }
+
+        const scoped = scopedTokenFor(req.headers?.['x-api-key']);
+        if (scoped?.geminiAccount) {
+          const pin = scoped.geminiAccount.toLowerCase();
+          const filtered = Array.isArray(payload.accounts)
+            ? payload.accounts.filter(
+                (a) =>
+                  a.profile?.toLowerCase() === pin ||
+                  a.email?.toLowerCase() === pin ||
+                  a.label?.toLowerCase() === pin,
+              )
+            : [];
+          return {
+            success: true,
+            data: {
+              ...payload,
+              pinnedAccount: scoped.geminiAccount,
+              accounts: filtered,
+            },
+          };
+        }
+        return { success: true, data: payload };
       },
     },
     {
       method: 'POST',
       pattern: /^\/gemini-web\/browser\/accounts\/default$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('set-default', (req.body || {}) as Record<string, unknown>)),
+      handler: async (req) => {
+        const out = actionResult(await geminiWebCdpAction('set-default', (req.body || {}) as Record<string, unknown>));
+        invalidateGeminiPeerCache();
+        return out;
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/accounts\/purpose$/,
+      handler: async (req) => {
+        const out = actionResult(await geminiWebCdpAction('set-purpose', (req.body || {}) as Record<string, unknown>));
+        invalidateGeminiPeerCache();
+        return out;
+      },
     },
     {
       method: 'POST',
       pattern: /^\/gemini-web\/browser\/accounts\/remove$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('remove-account', (req.body || {}) as Record<string, unknown>)),
+      handler: async (req) => {
+        const out = actionResult(await geminiWebCdpAction('remove-account', (req.body || {}) as Record<string, unknown>));
+        invalidateGeminiPeerCache();
+        return out;
+      },
     },
 
     // Direct Core-side CDP routes covering the rest of the Gemini Web surface:
@@ -668,7 +855,45 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
     {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/models$/,
-      handler: async (req) => actionResult(await geminiWebCdpAction('models', queryAccount(req.query || {}))),
+      handler: async (req) => {
+        const q = req.query || {};
+        const qa = queryAccount(q);
+        const acct = enforceScopedGeminiAccount(req.headers, qa);
+        if (!acct.ok) {
+          return { success: false, error: { code: acct.code, message: acct.message }, httpStatus: acct.httpStatus };
+        }
+        const target = await resolveGeminiExecutionTarget({
+          localOnly: qa.localOnly,
+          port: acct.port,
+          node: qa.node,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!target.isLocal && target.peerNode) {
+          const qs = new URLSearchParams();
+          if (target.account || acct.account) qs.set('account', target.account || acct.account!);
+          if (acct.purpose) qs.set('purpose', acct.purpose);
+          if (q.preferCache) qs.set('preferCache', q.preferCache);
+          if (q.cacheOnly) qs.set('cacheOnly', q.cacheOnly);
+          const qStr = qs.toString();
+          return proxyPeerGeminiGet(target.peerNode, `/gemini-web/browser/models${qStr ? `?${qStr}` : ''}`);
+        }
+        return actionResult(
+          await geminiWebCdpAction('models', {
+            ...qa,
+            port: acct.port,
+            account: acct.account,
+            profile: acct.profile,
+            purpose: acct.purpose,
+          }),
+        );
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/mode\/switch$/,
+      handler: async (req) => actionResult(await geminiWebCdpAction('switch-mode', (req.body || {}) as Record<string, unknown>)),
     },
     {
       method: 'POST',
@@ -694,7 +919,120 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         );
       },
     },
-    // Static /conversations/create MUST precede /conversations/:id (first-match-wins).
+    // Static /conversations/named & /conversations/create MUST precede /conversations/:id (first-match-wins).
+    // GET /gemini-web/browser/conversations/named?limit=30&account=...&purpose=...&prefix=...&preferCache=true
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/conversations\/named$/,
+      handler: async (req) => {
+        const q = req.query || {};
+        const acct = enforceScopedGeminiAccount(req.headers, queryAccount(q));
+        if (!acct.ok) {
+          return { success: false, error: { code: acct.code, message: acct.message }, httpStatus: acct.httpStatus };
+        }
+        let prefix: string;
+        if (acct.scoped) {
+          if (!acct.scoped.listPrefix) {
+            return {
+              success: false,
+              error: {
+                code: 'PREFIX_REQUIRED',
+                message: 'Scoped tokens must carry a bound listPrefix to list named Gemini conversations.',
+              },
+              httpStatus: 403,
+            };
+          }
+          prefix = acct.scoped.listPrefix;
+        } else {
+          prefix = typeof q.prefix === 'string' ? q.prefix : '';
+        }
+
+        const limit = Math.min(Math.max(1, queryInt(q, 'limit') ?? 30), 100);
+        const includeRelated = q.includeRelated === '1' || q.includeRelated === 'true';
+        const qa = queryAccount(q);
+        const target = await resolveGeminiExecutionTarget({
+          localOnly: qa.localOnly,
+          port: acct.port,
+          node: qa.node,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!target.isLocal && target.peerNode) {
+          const qs = new URLSearchParams();
+          qs.set('limit', String(limit));
+          if (prefix) qs.set('prefix', prefix);
+          if (includeRelated) qs.set('includeRelated', '1');
+          if (target.account || acct.account) qs.set('account', target.account || acct.account!);
+          if (acct.purpose) qs.set('purpose', acct.purpose);
+          if (q.preferCache) qs.set('preferCache', q.preferCache);
+          if (q.cacheOnly) qs.set('cacheOnly', q.cacheOnly);
+          return proxyPeerGeminiGet(target.peerNode, `/gemini-web/browser/conversations/named?${qs.toString()}`);
+        }
+
+        const fetchLimit = Math.min(Math.max(limit * 3, 60), 150);
+        const resolved = resolveGeminiAccountPort({
+          port: acct.port,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!resolved.ok) {
+          return { success: false, error: { code: resolved.code, message: resolved.message } };
+        }
+
+        const res = await geminiWebCdpAction('conversations', {
+          port: acct.port,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+          limit: fetchLimit,
+          ...(q.preferCache === '1' || q.preferCache === 'true' ? { preferCache: true } : {}),
+          ...(q.cacheOnly === '1' || q.cacheOnly === 'true' ? { cacheOnly: true } : {}),
+        });
+        if (!res.ok) return actionResult(res);
+
+        const TRADE_RELATED_RE =
+          /\b(trade|trading|trader|chart|strategy|market|stock|futures|forex|option|nas100|ndx|spx|spy|qqq|btc|eth|gold|xau|oil|wti|ngas|signal|backtest|order|position|portfolio|price.?event|oanda)\b|交易|策略|行情|图表|期货|股票|黄金|原油|天然气|持仓|复盘/i;
+
+        const rawList =
+          res.data && typeof res.data === 'object' && Array.isArray((res.data as { conversations?: unknown[] }).conversations)
+            ? ((res.data as { conversations: Array<{ id?: string | null; bareId?: string | null; title?: string | null; mode?: 'chat' | 'task' }> }).conversations)
+            : [];
+        const filtered = rawList
+          .filter((c) => {
+            if (!c || typeof c.id !== 'string') return false;
+            const title = typeof c.title === 'string' ? c.title : '';
+            if (!prefix) return true;
+            if (title.startsWith(prefix)) return true;
+            return includeRelated && TRADE_RELATED_RE.test(title);
+          })
+          .slice(0, limit)
+          .map((c) => {
+            const title = typeof c.title === 'string' ? c.title : '';
+            return {
+              id: c.id!,
+              uuid: c.id!,
+              bareId: c.bareId || c.id!.replace(/^c_/, ''),
+              name: title,
+              title,
+              mode: c.mode === 'task' ? 'task' : (c.mode === 'chat' ? 'chat' : undefined),
+              account: resolved.profile,
+              isChartChat: !prefix || title.startsWith(prefix),
+            };
+          });
+
+        return {
+          success: true,
+          data: {
+            conversations: filtered,
+            prefix,
+            account: resolved.profile,
+            total: filtered.length,
+          },
+        };
+      },
+    },
     {
       method: 'POST',
       pattern: /^\/gemini-web\/browser\/conversations\/create$/,
@@ -705,7 +1043,138 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       pattern: /^\/gemini-web\/browser\/conversations\/(?<id>[^/?]+)\/rename$/,
       handler: async (req) => {
         const b = (req.body || {}) as Record<string, unknown>;
-        return actionResult(await geminiWebCdpAction('rename', { ...b, convId: req.params.id || '' }));
+        const acct = enforceScopedGeminiAccount(req.headers, {
+          port: typeof b.port === 'number' && b.port > 0 ? b.port : undefined,
+          account: typeof b.account === 'string' ? b.account : undefined,
+          profile: typeof b.profile === 'string' ? b.profile : undefined,
+          purpose: typeof b.purpose === 'string' ? b.purpose : undefined,
+        });
+        if (!acct.ok) {
+          return { success: false, error: { code: acct.code, message: acct.message }, httpStatus: acct.httpStatus };
+        }
+        const title = typeof b.title === 'string' ? b.title.trim() : (typeof b.name === 'string' ? b.name.trim() : '');
+        if (acct.scoped) {
+          if (!acct.scoped.listPrefix || !title.startsWith(acct.scoped.listPrefix)) {
+            return {
+              success: false,
+              error: {
+                code: 'PREFIX_REQUIRED',
+                message: 'Scoped tokens may only rename conversations with a title starting with their bound listPrefix.',
+              },
+              httpStatus: 403,
+            };
+          }
+        }
+        const localOnly =
+          req.query?._localOnly === '1' ||
+          req.query?._localOnly === 'true' ||
+          b._localOnly === true ||
+          b.localOnly === true;
+        const target = await resolveGeminiExecutionTarget({
+          localOnly,
+          port: acct.port,
+          node: typeof b.node === 'string' ? b.node : undefined,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!target.isLocal && target.peerNode) {
+          return proxyPeerGeminiPost(
+            target.peerNode,
+            `/gemini-web/browser/conversations/${encodeURIComponent(req.params.id || '')}/rename`,
+            {
+              ...b,
+              port: undefined,
+              node: undefined,
+              account: target.account || acct.account,
+              profile: undefined,
+              purpose: acct.purpose,
+            },
+          );
+        }
+        return actionResult(
+          await geminiWebCdpAction('rename', {
+            ...b,
+            port: acct.port,
+            account: acct.account,
+            profile: acct.profile,
+            purpose: acct.purpose,
+            convId: req.params.id || '',
+          }),
+        );
+      },
+    },
+    // GET /gemini-web/browser/conversations/:id/messages?account=...&purpose=...&maxTurns=50
+    // Normalized chronological ChatMessage[] matching /claude-ai/conversations/:uuid/messages.
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/conversations\/(?<id>[^/?]+)\/messages$/,
+      handler: async (req) => {
+        const q = req.query || {};
+        const qa = queryAccount(q);
+        const acct = enforceScopedGeminiAccount(req.headers, qa);
+        if (!acct.ok) {
+          return { success: false, error: { code: acct.code, message: acct.message }, httpStatus: acct.httpStatus };
+        }
+        const target = await resolveGeminiExecutionTarget({
+          localOnly: qa.localOnly,
+          port: acct.port,
+          node: qa.node,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!target.isLocal && target.peerNode) {
+          const qs = new URLSearchParams();
+          if (target.account || acct.account) qs.set('account', target.account || acct.account!);
+          if (acct.purpose) qs.set('purpose', acct.purpose);
+          if (q.maxTurns) qs.set('maxTurns', q.maxTurns);
+          if (q.preferCache) qs.set('preferCache', q.preferCache);
+          if (q.cacheOnly) qs.set('cacheOnly', q.cacheOnly);
+          return proxyPeerGeminiGet(
+            target.peerNode,
+            `/gemini-web/browser/conversations/${encodeURIComponent(req.params.id || '')}/messages?${qs.toString()}`,
+          );
+        }
+        const resolved = resolveGeminiAccountPort({
+          port: acct.port,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!resolved.ok) {
+          return { success: false, error: { code: resolved.code, message: resolved.message } };
+        }
+        const res = await geminiWebCdpAction('conversation', {
+          port: acct.port,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+          convId: req.params.id || '',
+          maxTurns: queryInt(q, 'maxTurns') ?? 50,
+          ...(q.preferCache === '1' || q.preferCache === 'true' ? { preferCache: true } : {}),
+          ...(q.cacheOnly === '1' || q.cacheOnly === 'true' ? { cacheOnly: true } : {}),
+        });
+        if (!res.ok) return actionResult(res);
+        const obj = (res.data && typeof res.data === 'object' ? res.data : {}) as {
+          conversationId?: string;
+          bareId?: string;
+          mode?: 'chat' | 'task';
+          turns?: unknown[];
+        };
+        let normId = obj.conversationId || req.params.id || '';
+        try { normId = normalizeConvId(normId); } catch { /* leave as-is */ }
+        return {
+          success: true,
+          data: {
+            uuid: normId,
+            conversationId: normId,
+            bareId: obj.bareId || normId.replace(/^c_/, ''),
+            mode: obj.mode === 'task' ? 'task' : 'chat',
+            account: resolved.profile,
+            messages: geminiTurnsToChatMessages(obj.turns || []),
+          },
+        };
       },
     },
     {
@@ -783,6 +1252,88 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
     },
     {
       method: 'GET',
+      pattern: /^\/gemini-web\/browser\/connectors$/,
+      handler: async (req) => {
+        const q = req.query || {};
+        const qa = queryAccount(q);
+        const acct = enforceScopedGeminiAccount(req.headers, qa);
+        if (!acct.ok) {
+          return { success: false, error: { code: acct.code, message: acct.message }, httpStatus: acct.httpStatus };
+        }
+        const target = await resolveGeminiExecutionTarget({
+          localOnly: qa.localOnly,
+          port: acct.port,
+          node: qa.node,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+        });
+        if (!target.isLocal && target.peerNode) {
+          const sp = new URLSearchParams();
+          if (target.account || acct.account) sp.set('account', target.account || acct.account!);
+          if (acct.purpose) sp.set('purpose', acct.purpose);
+          if (typeof q.connector === 'string' && q.connector) sp.set('connector', q.connector);
+          if (q.includeTools) sp.set('includeTools', q.includeTools);
+          sp.set('_localOnly', '1');
+          return proxyPeerGeminiGet(target.peerNode, `/gemini-web/browser/connectors?${sp.toString()}`);
+        }
+        return actionResult(
+          await geminiWebCdpAction('connectors', {
+            ...qa,
+            port: acct.port,
+            account: acct.account,
+            profile: acct.profile,
+            purpose: acct.purpose,
+            connector: typeof q.connector === 'string' ? q.connector : undefined,
+            includeTools: q.includeTools === 'true' || q.includeTools === '1',
+          }),
+        );
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/connectors\/refresh$/,
+      handler: async (req) => {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const target = await resolveGeminiExecutionTarget({
+          localOnly: body._localOnly === true || body.localOnly === true,
+          port: typeof body.port === 'number' ? body.port : undefined,
+          node: typeof body.node === 'string' ? body.node : undefined,
+          account: typeof body.account === 'string' ? body.account : undefined,
+          profile: typeof body.profile === 'string' ? body.profile : undefined,
+        });
+        if (!target.isLocal && target.peerNode) {
+          return proxyPeerGeminiPost(target.peerNode, '/gemini-web/browser/connectors/refresh', {
+            ...body,
+            _localOnly: true,
+          });
+        }
+        return actionResult(await geminiWebCdpAction('refresh-connector', body));
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/connectors\/grant-tools$/,
+      handler: async (req) => {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const target = await resolveGeminiExecutionTarget({
+          localOnly: body._localOnly === true || body.localOnly === true,
+          port: typeof body.port === 'number' ? body.port : undefined,
+          node: typeof body.node === 'string' ? body.node : undefined,
+          account: typeof body.account === 'string' ? body.account : undefined,
+          profile: typeof body.profile === 'string' ? body.profile : undefined,
+        });
+        if (!target.isLocal && target.peerNode) {
+          return proxyPeerGeminiPost(target.peerNode, '/gemini-web/browser/connectors/grant-tools', {
+            ...body,
+            _localOnly: true,
+          });
+        }
+        return actionResult(await geminiWebCdpAction('grant-connector-tools', body));
+      },
+    },
+    {
+      method: 'GET',
       pattern: /^\/gemini-web\/browser\/notebooks$/,
       handler: async (req) => actionResult(await geminiWebCdpAction('notebooks', queryAccount(req.query || {}))),
     },
@@ -808,4 +1359,295 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       handler: async (req) => actionResult(await geminiWebCdpAction('rpc', (req.body || {}) as Record<string, unknown>)),
     },
   ];
+}
+
+function readJsonBodyRaw(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) { resolve({}); return; }
+      try {
+        const parsed = JSON.parse(raw);
+        resolve(parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {});
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function writeSseEvent(res: http.ServerResponse, event: string, data: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+/**
+ * Raw SSE streaming handler for `POST /gemini-web/browser/send/stream`.
+ * Special-cased in `rest-server.ts` after the auth gate (mirrors `handleCompletionStream`
+ * in `claude-ai.routes.ts`). Streams incremental DOM text deltas as Claude-compatible
+ * `content_block_delta` events and terminates with `lm_result` or `lm_error`.
+ */
+export async function handleGeminiSendStream(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonBodyRaw(req);
+  } catch (err) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: false, error: { code: 'BAD_REQUEST', message: (err as Error).message } }));
+    return;
+  }
+
+  const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+  if (!prompt.trim()) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: false, error: { code: 'MISSING_PROMPT', message: 'body.prompt is required' } }));
+    return;
+  }
+
+  const acct = enforceScopedGeminiAccount(req.headers, {
+    port: typeof body.port === 'number' && body.port > 0 ? body.port : undefined,
+    account: typeof body.account === 'string' ? body.account : undefined,
+    profile: typeof body.profile === 'string' ? body.profile : undefined,
+    purpose: typeof body.purpose === 'string' ? body.purpose : undefined,
+  });
+  if (!acct.ok) {
+    res.writeHead(acct.httpStatus, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: false, error: { code: acct.code, message: acct.message } }));
+    return;
+  }
+
+  const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
+  if (acct.scoped && title) {
+    if (!acct.scoped.listPrefix || !title.startsWith(acct.scoped.listPrefix)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: false,
+        error: {
+          code: 'PREFIX_REQUIRED',
+          message: 'Scoped tokens may only assign conversation titles starting with their bound listPrefix.',
+        },
+      }));
+      return;
+    }
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  if (typeof (res as http.ServerResponse & { flushHeaders?: () => void }).flushHeaders === 'function') {
+    (res as http.ServerResponse & { flushHeaders: () => void }).flushHeaders();
+  }
+
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  req.on('close', onClose);
+  res.on('close', onClose);
+
+  // Keepalive ping every 15s while Chrome generates long responses.
+  const keepalive = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n');
+  }, 15_000);
+
+  try {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const localOnly =
+      reqUrl.searchParams.get('_localOnly') === '1' ||
+      reqUrl.searchParams.get('_localOnly') === 'true' ||
+      body._localOnly === true ||
+      body.localOnly === true;
+    const target = await resolveGeminiExecutionTarget({
+      localOnly,
+      port: acct.port,
+      node: typeof body.node === 'string' ? body.node : undefined,
+      account: acct.account,
+      profile: acct.profile,
+      purpose: acct.purpose,
+    });
+
+    if (!target.isLocal && target.peerNode) {
+      const peerBody = {
+        ...body,
+        port: undefined,
+        node: undefined,
+        account: target.account || acct.account,
+        profile: undefined,
+        purpose: acct.purpose,
+        title,
+        prompt,
+      };
+      // Stream live SSE events (lm_status, lm_steps, content_block_delta, lm_result)
+      // directly from the peer's /gemini-web/browser/send/stream first. The peer
+      // flushes headers immediately and sends 15s keepalive pings + progress events.
+      // Fall back to direct LAN Fabric RPC only if the SSE stream relay fails to open.
+      try {
+        const remoteRes = await proxyPeerGeminiStreamPost(target.peerNode, peerBody, ac.signal);
+        const ct = (remoteRes.headers.get('content-type') || '').toLowerCase();
+        if (remoteRes.ok && remoteRes.body && ct.includes('text/event-stream')) {
+          const reader = remoteRes.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0 && !res.writableEnded && !res.destroyed) {
+                res.write(Buffer.from(value));
+              }
+            }
+          } finally {
+            try { reader.releaseLock(); } catch { /* ignore */ }
+          }
+          return;
+        }
+        if (!hasFabricPeerLink(target.peerNode)) {
+          const errText = await remoteRes.text().catch(() => '');
+          writeSseEvent(res, 'lm_error', {
+            code: 'PEER_STREAM_ERROR',
+            message: errText.slice(0, 400) || `Peer ${target.peerHostname || target.peerNode} returned HTTP ${remoteRes.status}`,
+          });
+          return;
+        }
+      } catch (streamErr) {
+        if (!hasFabricPeerLink(target.peerNode)) {
+          writeSseEvent(res, 'lm_error', {
+            code: 'PEER_STREAM_ERROR',
+            message: (streamErr as Error).message || 'Peer Gemini stream failed',
+          });
+          return;
+        }
+      }
+
+      // Fallback: direct LAN Fabric RPC (non-streaming, 180s timeout).
+      writeSseEvent(res, 'lm_status', { stage: 'sending', conversationId: (body.convId as string) ?? null });
+      const env = await proxyPeerGeminiPost(target.peerNode, '/gemini-web/browser/send', peerBody, {
+        timeoutMs: 180_000,
+      });
+      if (env.success === false || !env.data || typeof env.data !== 'object') {
+        const e = (env.error && typeof env.error === 'object' ? env.error : {}) as { code?: string; message?: string };
+        writeSseEvent(res, 'lm_error', {
+          code: e.code || 'PEER_SEND_ERROR',
+          message: e.message || 'Peer Gemini send failed',
+        });
+        return;
+      }
+      const d = env.data as {
+        text?: string;
+        conversationId?: string | null;
+        bareId?: string | null;
+        responseId?: string | null;
+        account?: string | null;
+        renamed?: boolean;
+        timedOut?: boolean;
+        steps?: Array<{ text: string; done: boolean; kind?: 'step' | 'connector' | 'complete' }>;
+      };
+      if (Array.isArray(d.steps) && d.steps.length > 0) {
+        writeSseEvent(res, 'lm_steps', {
+          header: null,
+          steps: d.steps,
+          waitingForUser: null,
+          done: true,
+          conversationId: d.conversationId ?? null,
+        });
+      }
+      if (d.text) {
+        writeSseEvent(res, 'content_block_delta', {
+          type: 'content_block_delta',
+          delta: { type: 'text_delta', text: d.text },
+        });
+      }
+      writeSseEvent(res, 'lm_result', {
+        text: d.text || '',
+        conversationId: d.conversationId ?? null,
+        bareId: d.bareId ?? null,
+        responseId: d.responseId ?? null,
+        account: d.account ?? target.account ?? null,
+        renamed: d.renamed,
+        timedOut: d.timedOut,
+        ...(Array.isArray(d.steps) && d.steps.length > 0 ? { steps: d.steps } : {}),
+      });
+      return;
+    }
+
+    const tl = body.thinkingLevel ?? body.thinking_level;
+    const mode = typeof body.mode === 'string' ? resolveGeminiMode(body.mode) ?? undefined : undefined;
+    const mentions = Array.isArray(body.mentions) ? body.mentions.map((m) => String(m)) : undefined;
+    const result = await geminiWebCdpSend({
+      port: acct.port,
+      account: acct.account,
+      profile: acct.profile,
+      purpose: acct.purpose,
+      convId: typeof body.convId === 'string' ? body.convId : undefined,
+      createNew: typeof body.createNew === 'boolean' ? body.createNew : undefined,
+      mode,
+      title,
+      prompt,
+      mentions,
+      model: typeof body.model === 'string' ? body.model : undefined,
+      thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
+      tool: typeof body.tool === 'string' ? body.tool : undefined,
+      timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+      signal: ac.signal,
+      onProgress: (ev) => {
+        if (ev.type === 'delta' && ev.text) {
+          writeSseEvent(res, 'content_block_delta', {
+            type: 'content_block_delta',
+            delta: { type: 'text_delta', text: ev.text },
+          });
+        } else if (ev.type === 'steps') {
+          writeSseEvent(res, 'lm_steps', {
+            header: ev.header ?? null,
+            steps: ev.steps ?? [],
+            waitingForUser: ev.waitingForUser ?? null,
+            done: Boolean(ev.done),
+            conversationId: ev.convId ?? null,
+          });
+        } else if (ev.type === 'status') {
+          writeSseEvent(res, 'lm_status', {
+            stage: ev.stage,
+            conversationId: ev.convId ?? null,
+          });
+        }
+      },
+    });
+
+    if (!result.ok) {
+      writeSseEvent(res, 'lm_error', { code: result.code, message: result.message });
+    } else {
+      writeSseEvent(res, 'lm_result', {
+        text: result.text,
+        conversationId: result.conversationId,
+        bareId: result.bareId,
+        responseId: result.responseId,
+        account: result.account,
+        renamed: result.renamed,
+        timedOut: result.timedOut,
+        ...(result.steps && result.steps.length > 0 ? { steps: result.steps } : {}),
+      });
+    }
+  } catch (err) {
+    writeSseEvent(res, 'lm_error', { code: 'INTERNAL_ERROR', message: (err as Error).message });
+  } finally {
+    clearInterval(keepalive);
+    req.off('close', onClose);
+    res.off('close', onClose);
+    if (!res.writableEnded && !res.destroyed) res.end();
+  }
 }

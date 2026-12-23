@@ -62,7 +62,7 @@ export const geminiWebQueryToolDef = {
     'Read Gemini Web (multi-account CDP; pass account or port, def 9225): accounts, ' +
     'overview, login-status, health-check, identify, models, conversations, conversation, ' +
     'attachments, download, usage, profile, gems, saved-info, scheduled-tasks, extensions, ' +
-    'notebooks, subscription, turn. Read-only.',
+    'connectors, notebooks, subscription, turn. Read-only.',
   annotations: { readOnlyHint: true },
   inputSchema: {
     type: 'object' as const,
@@ -73,6 +73,8 @@ export const geminiWebQueryToolDef = {
       convId: { type: 'string', description: 'c_<hex> or <hex> for conversation/attachments.' },
       responseId: { type: 'string', description: 'r_<hex> or <hex> for turn.' },
       url: { type: 'string', description: 'Allowlisted Google attachment URL for download.' },
+      connector: { type: 'string', description: 'Connector display name, URL, or serverId filter (for connectors).' },
+      includeTools: { type: 'boolean', description: 'Include per-tool permission list (for connectors).' },
       limit: { type: 'number', description: 'Conversation list cap.' },
       cursor: { type: 'string', description: 'Pagination cursor.' },
       maxTurns: { type: 'number', description: 'Max turns for conversation/attachments.' },
@@ -88,7 +90,8 @@ export const geminiWebMutateToolDef = {
   description:
     'Drive Gemini Web (multi-account CDP; pass account or port): login, set-default, ' +
     'remove-account, install-idle-banner, send (text/image/video), create, rename, ' +
-    'delete (DESTRUCTIVE), switch-model, select-tool, upload (25MiB), process-file, rpc. WRITE.',
+    'delete (DESTRUCTIVE), switch-mode (chat|task), switch-model, select-tool, upload (25MiB), process-file, ' +
+    'refresh-connector (DevMode Sync schema), grant-connector-tools (Always allow/ask), rpc. WRITE.',
   annotations: { readOnlyHint: false },
   inputSchema: {
     type: 'object' as const,
@@ -100,7 +103,9 @@ export const geminiWebMutateToolDef = {
       headless: { type: 'boolean' },
       convId: { type: 'string', description: 'Target conversation id.' },
       createNew: { type: 'boolean' },
+      mode: { type: 'string', enum: ['chat', 'task'], description: 'Composer mode (chat or task; applies to new conversations or switch-mode).' },
       prompt: { type: 'string' },
+      mentions: { type: 'array', items: { type: 'string' }, description: 'Optional @ mention chip names inserted before the prompt.' },
       model: { type: 'string' },
       thinkingLevel: { description: 'low|medium|high or 1|4|2.' },
       tool: { type: 'string', description: 'image|video|music|canvas or label.' },
@@ -109,6 +114,10 @@ export const geminiWebMutateToolDef = {
       contentBase64: { type: 'string' },
       mimeType: { type: 'string' },
       blobPath: { type: 'string' },
+      connector: { type: 'string', description: 'Custom connector name or URL (for refresh-connector / grant-connector-tools).' },
+      serverId: { type: 'string', description: 'Custom connector serverId (for refresh-connector / grant-connector-tools).' },
+      state: { type: 'string', enum: ['allow', 'ask'], description: 'Target tool permission state (default allow).' },
+      tools: { type: 'array', items: { type: 'string' }, description: 'Optional subset of tool names to grant/update.' },
       rpcId: { type: 'string' },
       args: { type: 'array', items: {} },
       timeoutMs: { type: 'number' },
@@ -155,6 +164,8 @@ export async function handleGeminiWebQuery(args: Record<string, unknown>): Promi
     }
     case 'download':
       return postRaw('/gemini-web/browser/attachments/download', pickDefined(args, ['port', 'account', 'url']));
+    case 'connectors':
+      return getRaw(`/gemini-web/browser/connectors${qs({ port, account, connector: args.connector, includeTools: args.includeTools })}`);
     case 'turn': {
       const id = requireStr(args, 'responseId');
       if (!id) return err('MISSING_RESPONSE_ID: responseId is required');
@@ -182,12 +193,12 @@ export async function handleGeminiWebMutate(args: Record<string, unknown>): Prom
     case 'send':
       return postRaw(
         '/gemini-web/browser/send',
-        pickDefined(args, ['port', 'account', 'convId', 'createNew', 'prompt', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
+        pickDefined(args, ['port', 'account', 'convId', 'createNew', 'mode', 'prompt', 'mentions', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
       );
     case 'create':
       return postRaw(
         '/gemini-web/browser/conversations/create',
-        pickDefined(args, ['port', 'account', 'prompt', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
+        pickDefined(args, ['port', 'account', 'mode', 'prompt', 'mentions', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
       );
     case 'rename': {
       const id = requireStr(args, 'convId');
@@ -202,6 +213,8 @@ export async function handleGeminiWebMutate(args: Record<string, unknown>): Prom
       if (!id) return err('MISSING_CONV_ID: convId is required');
       return postRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}/delete`, pickDefined(args, ['port', 'account']));
     }
+    case 'switch-mode':
+      return postRaw('/gemini-web/browser/mode/switch', pickDefined(args, ['port', 'account', 'mode']));
     case 'switch-model':
       return postRaw('/gemini-web/browser/models/switch', pickDefined(args, ['port', 'account', 'model', 'thinkingLevel']));
     case 'select-tool':
@@ -210,6 +223,10 @@ export async function handleGeminiWebMutate(args: Record<string, unknown>): Prom
       return postRaw('/gemini-web/browser/attachments/upload', pickDefined(args, ['port', 'account', 'filename', 'contentBase64', 'mimeType']));
     case 'process-file':
       return postRaw('/gemini-web/browser/attachments/process-file', pickDefined(args, ['port', 'account', 'blobPath', 'filename', 'mimeType']));
+    case 'refresh-connector':
+      return postRaw('/gemini-web/browser/connectors/refresh', pickDefined(args, ['port', 'account', 'connector', 'serverId', 'timeoutMs']));
+    case 'grant-connector-tools':
+      return postRaw('/gemini-web/browser/connectors/grant-tools', pickDefined(args, ['port', 'account', 'connector', 'serverId', 'state', 'tools', 'timeoutMs']));
     case 'rpc':
       return postRaw('/gemini-web/browser/rpc', pickDefined(args, ['port', 'account', 'rpcId', 'args']));
     default:

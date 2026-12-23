@@ -257,6 +257,18 @@ export class TierRestServer {
       } catch (e) {
         console.warn('[Server] Gemini/Antigravity web cache sync init failed:', e);
       }
+
+      // Auto-open registered Gemini Web Chrome profiles on Core boot (e.g. after Windows restart).
+      // Skips already-running CDP ports, opted-out accounts (autoOpen=false), tests, and headless Linux.
+      try {
+        const { getGeminiWebAutoStartDaemon } = require('./utils/gemini-web-autostart');
+        const autoOpen = getGeminiWebAutoStartDaemon();
+        autoOpen.start();
+        const st = autoOpen.getStatus();
+        console.log(`[Server] Gemini Web auto-open: running=${st.running} disabled=${st.disabled} delayMs=${st.initialDelayMs}`);
+      } catch (e) {
+        console.warn('[Server] Gemini Web auto-open init failed:', e);
+      }
     } catch (err) {
       console.warn('[Server] MemoryCache init failed:', err);
     }
@@ -591,6 +603,11 @@ export class TierRestServer {
         getGeminiAntigravitySyncDaemon().stop();
       } catch { /* ignore */ }
 
+      try {
+        const { getGeminiWebAutoStartDaemon } = require('./utils/gemini-web-autostart');
+        getGeminiWebAutoStartDaemon().stop();
+      } catch { /* ignore */ }
+
       if (this.httpsServer) {
         try { this.httpsServer.close(); } catch { /* already closed */ }
         this.httpsServer = null;
@@ -765,6 +782,11 @@ export class TierRestServer {
       if (m) {
         const { handleCompletionStream } = await import('./routes/core/claude-ai.routes');
         await handleCompletionStream(req, res, m.groups!.uuid);
+        return;
+      }
+      if (req.method === 'POST' && url === '/gemini-web/browser/send/stream') {
+        const { handleGeminiSendStream } = await import('./routes/core/gemini-web.routes');
+        await handleGeminiSendStream(req, res);
         return;
       }
     }

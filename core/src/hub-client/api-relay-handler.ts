@@ -184,6 +184,12 @@ export class ApiRelayHandler {
     '/hub/status',    // mcp-tools pane header (hub connectivity readout)
     '/hub/machines',  // clusters pane node picker
     '/claude-ai/mcp/servers', // mcp-tools pane (connector server list, read-only)
+    '/gemini-web/browser/accounts', // cross-node Gemini chat account discovery
+    '/gemini-web/browser/models', // cross-node Gemini chat model list + switch
+    '/gemini-web/browser/mode', // cross-node Gemini chat/task mode switch
+    '/gemini-web/browser/conversations', // cross-node Gemini chat history/messages/rename
+    '/gemini-web/browser/send', // cross-node Gemini chat send + SSE stream
+    '/gemini-web/browser/connectors', // cross-node Gemini custom connector list / schema refresh / tool grant
     '/dag/unified',   // sessions pane FlowGraph — GET /dag/unified/:sessionId only. NOT a bare
                       //   '/dag': the DAG cache mutators live under '/session-dag/cache/*'
                       //   (POST warm/clear/warm-all) and must stay unreachable from a pane.
@@ -384,7 +390,10 @@ export class ApiRelayHandler {
     // Track if we've already responded (to prevent race condition with timeout)
     let hasResponded = false;
 
-    // Set timeout for the request
+    // Set timeout for the request (long-running Gemini browser generations need >30s)
+    const isLongGeminiSend = reqPath.split('?')[0].startsWith('/gemini-web/browser/send');
+    const relayTimeoutMs = isLongGeminiSend ? 180_000 : 30_000;
+    const localTimeoutMs = isLongGeminiSend ? 175_000 : 25_000;
     const timeout = setTimeout(() => {
       if (hasResponded) return; // Already responded, don't send duplicate
       hasResponded = true;
@@ -397,7 +406,7 @@ export class ApiRelayHandler {
         error: 'Gateway timeout - local API did not respond',
       });
       this.pendingRequests.delete(requestId);
-    }, 30000); // 30 second timeout
+    }, relayTimeoutMs);
 
     this.pendingRequests.set(requestId, timeout);
 
@@ -413,7 +422,7 @@ export class ApiRelayHandler {
       }
 
       // Make request to local service
-      const response = await this.makeLocalRequest(method, url, body, headers, targetPort);
+      const response = await this.makeLocalRequest(method, url, body, headers, targetPort, localTimeoutMs);
 
       // Check if timeout already fired
       if (hasResponded) {
@@ -468,6 +477,7 @@ export class ApiRelayHandler {
     body?: unknown,
     headers?: Record<string, string>,
     port?: number,
+    timeoutMs = 25000,
   ): Promise<{ status: number; data: unknown; headers: Record<string, string>; encoding?: string }> {
     const targetPort = port || this.options.localApiPort;
 
@@ -553,7 +563,7 @@ export class ApiRelayHandler {
       });
 
       // Set request timeout
-      req.setTimeout(25000, () => {
+      req.setTimeout(timeoutMs, () => {
         req.destroy();
         reject(new Error('Local API request timeout'));
       });
