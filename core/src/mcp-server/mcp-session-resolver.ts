@@ -876,19 +876,36 @@ export function sessionStatusProfile(
 
 async function handleSessionStatus(_args: Record<string, unknown>): Promise<McpToolResult> {
   const c = await resolveCallerCandidates();
-  const bootstrapped = (id?: string) => (id ? isBootstrappedFor(id) : false);
   const clusterInfo = await getNodeClusterInfo();
   // The connector's EFFECTIVE profile: the request context's (set by HTTP /mcp, by Core's
   // /mcp-call for a stdio server, and by a pinned stdio process), else — an entry point that
   // predates pins — the node default, which is what that call is served. No pin + default
   // admin ⇒ no field and the legacy identity block.
   const ep: EffectiveProfile = currentEffectiveProfile() ?? { name: activeProfileName(), source: 'node-default' };
+  const bootstrapped = (id?: string) => (id ? isBootstrappedFor(id, ep) : false);
   const profile = sessionStatusProfile(ep);
   const profileField = profile ? { profile } : {};
-  const obj = c.precise && c.claudeCode ? {
+  const isGemini = ep.name === 'gemini';
+  const agField = c.antigravity
+    ? { antigravitySession: { ...c.antigravity, bootstrapped: bootstrapped(c.antigravity.id) } }
+    : {};
+  const gwField = c.geminiWeb
+    ? { geminiWebConversation: { ...c.geminiWeb, bootstrapped: bootstrapped(c.geminiWeb.id) } }
+    : {};
+  const obj = isGemini ? {
+    note: 'Profile `gemini` — showing Gemini & Antigravity surface candidates (Claude surfaces excluded).',
+    antigravitySession: c.antigravity ? { ...c.antigravity, bootstrapped: bootstrapped(c.antigravity.id) } : 'none recent',
+    geminiWebConversation: c.geminiWeb ? { ...c.geminiWeb, bootstrapped: bootstrapped(c.geminiWeb.id) } : 'none cached',
+    bootstrapped: gateCandidatesFor(c, ep).some((cand) => bootstrapped(cand.id)),
+    ...clusterInfo,
+    ...profileField,
+    howTo: 'If you have not bootstrapped, call bootstrap() once to load all lm-assist capabilities.',
+  } : c.precise && c.claudeCode ? {
     note: 'PRECISE: this MCP call carried a tool-call id (_meta["claudecode/toolUseId"]) that matched the calling conversation exactly — no guessing.',
     callerType: 'claude-code',
     claudeCodeSession: { ...c.claudeCode, matchedBy: 'tool-call-id', bootstrapped: bootstrapped(c.claudeCode.id) },
+    ...agField,
+    ...gwField,
     ...clusterInfo,
     ...profileField,
     howTo: 'If you have not bootstrapped, call bootstrap() once to load all lm-assist capabilities.',
@@ -896,6 +913,8 @@ async function handleSessionStatus(_args: Record<string, unknown>): Promise<McpT
     note: 'No tool-call id on this call. These are the most-recently-active candidates resolved from the node APIs — PICK the one matching your runtime (claude.ai conversation vs Claude Code session). Heuristic by recency.',
     claudeAiConversation: c.claudeAi ? { ...c.claudeAi, bootstrapped: bootstrapped(c.claudeAi.id) } : 'unavailable (claude.ai not configured on this node)',
     claudeCodeSession: c.claudeCode ? { ...c.claudeCode, bootstrapped: bootstrapped(c.claudeCode.id) } : 'none recent',
+    ...agField,
+    ...gwField,
     ...clusterInfo,
     ...profileField,
     howTo: 'If you have not bootstrapped, call bootstrap() once to load all lm-assist capabilities.',

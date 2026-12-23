@@ -20,10 +20,14 @@ import {
   recordBootstrapped,
   gateCandidatesFor,
   buildBootstrapRefusal,
+  SESSION_STATUS_HANDLERS,
+  resolveRecencyCandidates,
   __registryLookupForTest,
   __resetBootstrapRegistryForTest,
+  __resetRecencyCacheForTest,
   type CallerCandidates,
 } from '../mcp-server/mcp-session-resolver';
+import { runWithMcpContext } from '../mcp-server/principal-context';
 import { __resetPersistForTest } from '../mcp-server/bootstrap-persist';
 import { resolveEffectiveProfile, _resetProfileCacheForTests } from '../mcp-server/registry/profiles';
 import { maxResultBytes } from '../mcp-server/result-cap';
@@ -132,4 +136,36 @@ test('buildBootstrapPage includes optional cross-surface overview on page 1', ()
   const p1 = buildBootstrapPage(1, { entries, pages, lookup: null, identity: 'ID', auth: '\nAUTH', cluster: '\nCL', surfaces });
   assert.match(p1, /Active surfaces overview/);
   assert.match(p1, /Deploy Plan/);
+});
+
+test('session_status surfaces Antigravity & Gemini Web candidates and excludes Claude surfaces under gemini profile', async () => {
+  __resetRecencyCacheForTest();
+  await resolveRecencyCandidates({
+    conversations: async () => ({ status: 200, statusText: 'OK', headers: {}, body: { data: [] } }),
+    sessions: () => [],
+    antigravity: () => ({ id: 'ag:sess-42', label: 'AG Task', updatedAt: '2026-12-23T00:00:00Z' }),
+    geminiWeb: () => ({ id: 'gw:acct1:c_77', label: 'Gemini Chat', updatedAt: '2026-12-23T01:00:00Z' }),
+  });
+
+  const res = await runWithMcpContext(
+    { principal: { type: 'local' }, profile: GEMINI },
+    () => SESSION_STATUS_HANDLERS.session_status({}),
+  );
+  const text = String((res.content[0] as { text: string }).text);
+  const body = JSON.parse(text.slice(text.indexOf('\n\n') + 2));
+  assert.equal(body.claudeAiConversation, undefined);
+  assert.equal(body.claudeCodeSession, undefined);
+  assert.equal(body.antigravitySession.id, 'ag:sess-42');
+  assert.equal(body.geminiWebConversation.id, 'gw:acct1:c_77');
+  assert.equal(body.bootstrapped, false);
+
+  recordBootstrapped({ antigravity: { id: 'ag:sess-42' }, resolvedAt: Date.now() }, GEMINI);
+  const resAfter = await runWithMcpContext(
+    { principal: { type: 'local' }, profile: GEMINI },
+    () => SESSION_STATUS_HANDLERS.session_status({}),
+  );
+  const textAfter = String((resAfter.content[0] as { text: string }).text);
+  const bodyAfter = JSON.parse(textAfter.slice(textAfter.indexOf('\n\n') + 2));
+  assert.equal(bodyAfter.bootstrapped, true);
+  assert.equal(bodyAfter.antigravitySession.bootstrapped, true);
 });
