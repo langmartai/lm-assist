@@ -194,7 +194,7 @@ export const linkedinSearchPeopleToolDef = {
   name: 'linkedin_search_people',
   description:
     'Find people on LinkedIn by name or keywords. Trigger words: "find … on LinkedIn", "search ' +
-    'LinkedIn for …", "look up … on LinkedIn". Pass `q` (e.g. "Yi Huang databunny"). Returns the top ' +
+    'LinkedIn for …", "look up … on LinkedIn". Pass `q` (e.g. "Jane Doe Acme"). Returns the top ' +
     'matching profiles with name, handle, and profile URL — use the handle/URL with linkedin_connect, ' +
     'linkedin_follow, or linkedin_message_profile. Read-only.',
   annotations: { readOnlyHint: true },

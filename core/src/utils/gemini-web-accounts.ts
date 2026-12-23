@@ -51,8 +51,10 @@ export interface GeminiWebAccountRecord {
 export interface GeminiAccountsRegistry {
   version: 1;
   defaultProfile: string | null;
-  /** Optional purpose-specific default profile bindings (e.g. `{ "trade-chat": "yi.huang2020" }`). */
+  /** Optional purpose-specific default profile bindings (e.g. `{ "trade-chat": "trader" }`). */
   purposeDefaults?: Record<string, string>;
+  /** Profiles explicitly removed by the user (prevents disk auto-discovery from resurrecting them). */
+  removedProfiles?: string[];
   accounts: GeminiWebAccountRecord[];
 }
 
@@ -60,7 +62,7 @@ const IGNORED_PROFILE_DIRS = new Set(['crashpad', 'shadercache', 'grshadercache'
 const PURPOSE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 function emptyRegistry(): GeminiAccountsRegistry {
-  return { version: 1, defaultProfile: null, purposeDefaults: {}, accounts: [] };
+  return { version: 1, defaultProfile: null, purposeDefaults: {}, removedProfiles: [], accounts: [] };
 }
 
 function normalizePurposeName(purpose: string): string {
@@ -104,7 +106,16 @@ export function loadGeminiAccountsRegistry(): GeminiAccountsRegistry {
         }
       }
     }
-    return { version: 1, defaultProfile, purposeDefaults, accounts };
+    const removedProfiles = Array.isArray(raw.removedProfiles)
+      ? Array.from(
+          new Set(
+            raw.removedProfiles
+              .filter((p): p is string => typeof p === 'string' && Boolean(p.trim()))
+              .map((p) => sanitizeGeminiProfile(p).toLowerCase()),
+          ),
+        )
+      : [];
+    return { version: 1, defaultProfile, purposeDefaults, removedProfiles, accounts };
   } catch {
     return emptyRegistry();
   }
@@ -139,6 +150,7 @@ export function listGeminiAccounts(): {
   const reg = loadGeminiAccountsRegistry();
   const byProfile = new Map<string, GeminiWebAccountRecord>();
   for (const acc of reg.accounts) byProfile.set(acc.profile.toLowerCase(), acc);
+  const removedSet = new Set((reg.removedProfiles || []).map((p) => p.toLowerCase()));
 
   const root = getGeminiLoginProfilesRoot();
   if (fs.existsSync(root)) {
@@ -153,6 +165,7 @@ export function listGeminiAccounts(): {
       if (IGNORED_PROFILE_DIRS.has(ent.name.toLowerCase())) continue;
       const profile = sanitizeGeminiProfile(ent.name);
       if (byProfile.has(profile.toLowerCase())) continue;
+      if (removedSet.has(profile.toLowerCase())) continue;
       const all = Array.from(byProfile.values());
       byProfile.set(profile.toLowerCase(), {
         profile,
@@ -251,6 +264,11 @@ export function upsertGeminiAccount(input: {
   if (idx >= 0) reg.accounts[idx] = record;
   else reg.accounts.push(record);
 
+  if (Array.isArray(reg.removedProfiles) && reg.removedProfiles.length > 0) {
+    const lc = record.profile.toLowerCase();
+    reg.removedProfiles = reg.removedProfiles.filter((p) => p.toLowerCase() !== lc);
+  }
+
   if (input.makeDefault || !reg.defaultProfile) {
     reg.defaultProfile = record.profile;
   }
@@ -324,24 +342,60 @@ export function setGeminiAccountAutoOpen(key: string, autoOpen: boolean): Gemini
   return updated;
 }
 
-/** Remove an account from `accounts.json` (leaves Chrome profile dir on disk untouched). */
-export function removeGeminiAccount(key: string): GeminiWebAccountRecord | null {
+function isPathInsideRoot(candidate: string, root: string): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(candidate));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Remove an account from `accounts.json`.
+ * - Records the profile in `removedProfiles` when its profile directory still exists
+ *   on disk so `listGeminiAccounts()` and the auto-restore watchdog do not resurrect it.
+ * - When `opts.deleteProfileDir` is true, also deletes its isolated Chrome profile dir
+ *   (guarded to only delete inside `~/.lm-assist/gemini-web/login-profile/`).
+ */
+export function removeGeminiAccount(
+  key: string,
+  opts: { deleteProfileDir?: boolean } = {},
+): (GeminiWebAccountRecord & { profileDirDeleted?: boolean }) | null {
   const reg = loadGeminiAccountsRegistry();
-  const match = findAccount(reg.accounts, key);
+  const merged = listGeminiAccounts().accounts;
+  const match = findAccount(reg.accounts, key) || findAccount(merged, key);
   if (!match) return null;
-  reg.accounts = reg.accounts.filter((a) => a.profile.toLowerCase() !== match.profile.toLowerCase());
-  if (reg.defaultProfile?.toLowerCase() === match.profile.toLowerCase()) {
+
+  const lc = match.profile.toLowerCase();
+  reg.accounts = reg.accounts.filter((a) => a.profile.toLowerCase() !== lc);
+  if (reg.defaultProfile?.toLowerCase() === lc) {
     reg.defaultProfile = reg.accounts[0]?.profile ?? null;
   }
   if (reg.purposeDefaults) {
     for (const [purpose, prof] of Object.entries(reg.purposeDefaults)) {
-      if (prof.toLowerCase() === match.profile.toLowerCase()) {
+      if (prof.toLowerCase() === lc) {
         delete reg.purposeDefaults[purpose];
       }
     }
   }
+
+  let profileDirDeleted = false;
+  if (opts.deleteProfileDir && match.profileDir && isPathInsideRoot(match.profileDir, getGeminiLoginProfilesRoot())) {
+    try {
+      if (fs.existsSync(match.profileDir)) {
+        fs.rmSync(match.profileDir, { recursive: true, force: true });
+      }
+      profileDirDeleted = !fs.existsSync(match.profileDir);
+    } catch {
+      profileDirDeleted = false;
+    }
+  }
+
+  const stillOnDisk = Boolean(match.profileDir && fs.existsSync(match.profileDir));
+  const nextRemoved = new Set((reg.removedProfiles || []).map((p) => p.toLowerCase()));
+  if (stillOnDisk) nextRemoved.add(lc);
+  else nextRemoved.delete(lc);
+  reg.removedProfiles = Array.from(nextRemoved);
+
   saveGeminiAccountsRegistry(reg);
-  return match;
+  return { ...match, profileDirDeleted };
 }
 
 /**

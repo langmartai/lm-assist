@@ -29,22 +29,22 @@ const win107Ready: NodeGeminiSnapshot = {
   node: 'gw4-107',
   hostname: 'DESKTOP-GDKLATG',
   isLocal: false,
-  defaultProfile: 'xiaoqiang3020',
-  purposeDefaults: { 'trade-chat': 'yi.huang2013' },
+  defaultProfile: 'alice',
+  purposeDefaults: { 'trade-chat': 'bob' },
   accounts: [
     {
-      profile: 'xiaoqiang3020',
+      profile: 'alice',
       port: 9225,
-      email: 'xiaoqiang3020@gmail.com',
+      email: 'alice@example.com',
       label: 'Alice',
       isDefault: true,
       lastLoggedIn: true,
       live: { reachable: true, loggedIn: true },
     },
     {
-      profile: 'yi.huang2013',
+      profile: 'bob',
       port: 9226,
-      email: 'yi.huang2013@gmail.com',
+      email: 'bob@example.com',
       label: 'Yi 2013',
       isDefault: false,
       lastLoggedIn: true,
@@ -59,7 +59,7 @@ test('selectGeminiExecutionTarget: auto-falls back to peer purpose binding when 
   });
   assert.equal(target.isLocal, false);
   assert.equal(target.peerNode, 'gw4-107');
-  assert.equal(target.account, 'yi.huang2013');
+  assert.equal(target.account, 'bob');
 });
 
 test('selectGeminiExecutionTarget: falls back to peer defaultProfile when purpose is unbound', () => {
@@ -68,7 +68,7 @@ test('selectGeminiExecutionTarget: falls back to peer defaultProfile when purpos
   });
   assert.equal(target.isLocal, false);
   assert.equal(target.peerNode, 'gw4-107');
-  assert.equal(target.account, 'xiaoqiang3020');
+  assert.equal(target.account, 'alice');
 });
 
 test('selectGeminiExecutionTarget: stays local when localOnly=true (loop guard)', () => {
@@ -96,15 +96,15 @@ test('selectGeminiExecutionTarget: explicit peer account routes to owning peer',
   });
   assert.equal(target.isLocal, false);
   assert.equal(target.peerNode, 'gw4-107');
-  assert.equal(target.account, 'xiaoqiang3020');
+  assert.equal(target.account, 'alice');
 });
 
 test('mergeFleetGeminiAccounts: promotes ready peer accounts and drops unlogged-in local default placeholder', () => {
   const merged = mergeFleetGeminiAccounts(linux117Unready, [win107Ready]);
-  assert.equal(merged.defaultProfile, 'xiaoqiang3020');
-  assert.equal(merged.purposeDefaults['trade-chat'], 'yi.huang2013');
+  assert.equal(merged.defaultProfile, 'alice');
+  assert.equal(merged.purposeDefaults['trade-chat'], 'bob');
   assert.equal(merged.accounts.length, 2);
-  assert.equal(merged.accounts[0].profile, 'xiaoqiang3020');
+  assert.equal(merged.accounts[0].profile, 'alice');
   assert.equal(merged.accounts[0].isLocal, false);
   assert.equal(merged.accounts[0].hostname, 'DESKTOP-GDKLATG');
   assert.equal(merged.accounts[0].isDefault, true);

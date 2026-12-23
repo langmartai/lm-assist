@@ -138,7 +138,7 @@ test('empty listPrefix refuses to mint', () => {
 test('gemini-web-chat scope allow-list and geminiAccount pin', () => {
   assert.ok(isKnownScope('gemini-web-chat'));
   const t = mintScopedToken(
-    { scope: 'gemini-web-chat', listPrefix: 'Chart chat — ', geminiAccount: 'yi.huang2020' },
+    { scope: 'gemini-web-chat', listPrefix: 'Chart chat — ', geminiAccount: 'trader' },
     file,
     1000,
   );
@@ -165,7 +165,7 @@ test('gemini-web-chat scope allow-list and geminiAccount pin', () => {
   __resetScopedTokens(file);
   const info = scopedTokenFor(t.token, file, 2000);
   assert.ok(info);
-  assert.strictEqual(info!.geminiAccount, 'yi.huang2020');
+  assert.strictEqual(info!.geminiAccount, 'trader');
   assert.strictEqual(info!.listPrefix, 'Chart chat — ');
   assert.throws(() => mintScopedToken({ scope: 'gemini-web-chat', geminiAccount: '   ' }, file, 1000), /geminiAccount/);
 });

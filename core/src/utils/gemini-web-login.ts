@@ -265,6 +265,8 @@ export async function geminiWebLoginStatus(
 export async function geminiWebLogin(opts: {
   profile?: string;
   account?: string;
+  label?: string;
+  autoOpen?: boolean;
   port?: number;
   headless?: boolean;
   browser?: BrowserKind | 'any-chromium';
@@ -274,6 +276,8 @@ export async function geminiWebLogin(opts: {
     profile: profileName,
     port: opts.port,
     ...(opts.account && opts.account.includes('@') ? { email: opts.account } : {}),
+    ...(typeof opts.label === 'string' ? { label: opts.label.trim() || null } : {}),
+    ...(typeof opts.autoOpen === 'boolean' ? { autoOpen: opts.autoOpen } : {}),
   });
   const port = regRecord.port;
   const profileDir = regRecord.profileDir;

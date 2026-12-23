@@ -265,7 +265,7 @@ export class TierRestServer {
         const autoOpen = getGeminiWebAutoStartDaemon();
         autoOpen.start();
         const st = autoOpen.getStatus();
-        console.log(`[Server] Gemini Web auto-open: running=${st.running} disabled=${st.disabled} delayMs=${st.initialDelayMs}`);
+        console.log(`[Server] Gemini Web auto-open: running=${st.running} disabled=${st.disabled} delayMs=${st.initialDelayMs} watchdogMs=${st.watchdogIntervalMs}`);
       } catch (e) {
         console.warn('[Server] Gemini Web auto-open init failed:', e);
       }

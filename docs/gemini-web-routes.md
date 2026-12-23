@@ -144,7 +144,7 @@ Exposed in both `gemini` and `admin` profiles (`core/src/mcp-server/tools/gemini
 
 Because Windows Chrome isolates App-Bound cookies per `--user-data-dir` and restricts `--remote-debugging-port` on the default `User Data` directory, Gemini Web uses the same persistent-profile guided login pattern as `gmail/login.ts` and `claudeai-browser-launch.ts`:
 
-1. Call `POST /gemini-web/browser/login` with `{ "profile": "xiaoqiang3020", "port": 9225 }` (defaults: `profile: "default"`, `port: 9225`, `headless: false`).
+1. Call `POST /gemini-web/browser/login` with `{ "profile": "alice", "port": 9225 }` (defaults: `profile: "default"`, `port: 9225`, `headless: false`).
 2. `lm-assist` launches a dedicated Chrome window at `~/.lm-assist/gemini-web/login-profile/<profile>` (leaving your normal Chrome untouched), navigates to `https://gemini.google.com/app`, and overlays the `lm-assist-gemini-login` guide banner (`lm-assist · sign in to Gemini Web`).
 3. If the profile is signed out (which otherwise leaves Gemini on a signed-out prompt page instead of a login prompt), `geminiWebLogin` automatically redirects the tab to `https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp&passive=false`.
 4. Sign in manually to your Google account in that window (`lm-assist` never reads or types passwords).

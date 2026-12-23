@@ -269,7 +269,7 @@ function normalizeAddresses(list: unknown): string[] {
  *   • non-breaking / exotic spaces and zero-width characters;
  *   • Unicode composition differences (NFC);
  *   • recipient ORDER and duplicate recipients;
- *   • recipient CASE and display names — `Yi Huang <A@B.io>` === `a@b.io`;
+ *   • recipient CASE and display names — `Jane Doe <A@B.io>` === `a@b.io`;
  *   • everything that is not one of the four inputs: ATTACHMENTS, BCC, HTML
  *     styling, the sending account, and any thread/In-Reply-To context.
  *

@@ -146,11 +146,11 @@ When `ssh-setup` succeeds, Core atomically records only non-secret tunnel metada
 { "action": "credits" }
 
 // Switch to T4 GPU, connect, and bootstrap SSH in one call
-{ "action": "change-runtime", "account": "xiaoqiang3020", "gpu": "t4", "connectAfter": true, "sshAfter": true }
+{ "action": "change-runtime", "account": "alice", "gpu": "t4", "connectAfter": true, "sshAfter": true }
 
 // Run a shell command over the cached tunnel
-{ "action": "ssh-exec", "account": "xiaoqiang3020", "cwd": "/content", "command": "nvidia-smi" }
+{ "action": "ssh-exec", "account": "alice", "cwd": "/content", "command": "nvidia-smi" }
 
 // Tear down runtime and clear cached tunnel
-{ "action": "disconnect", "account": "xiaoqiang3020", "all": true }
+{ "action": "disconnect", "account": "alice", "all": true }
 ```

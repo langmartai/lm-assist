@@ -14,14 +14,17 @@
 import {
   CDPSession,
   evalInTab,
+  httpGetJSON,
   listTargets,
   navigateTab,
+  sendCDP,
 } from './browser-control';
 import {
   listGeminiAccounts,
   removeGeminiAccount,
   resolveGeminiAccountPort,
   setDefaultGeminiAccount,
+  setGeminiAccountAutoOpen,
   setGeminiPurposeDefault,
 } from './gemini-web-accounts';
 import {
@@ -102,6 +105,8 @@ export interface GeminiNormalizedChatMessage {
   sender: 'human' | 'assistant';
   text: string;
   responseId?: string;
+  thinking?: string;
+  steps?: GeminiTaskStep[];
 }
 
 /**
@@ -115,18 +120,41 @@ export function geminiTurnsToChatMessages(turns: unknown[]): GeminiNormalizedCha
   for (let i = 0; i < chronological.length; i++) {
     const t = chronological[i];
     if (!t || typeof t !== 'object') continue;
-    const rec = t as { responseId?: unknown; prompt?: unknown; text?: unknown };
+    const rec = t as {
+      responseId?: unknown;
+      prompt?: unknown;
+      text?: unknown;
+      thinking?: unknown;
+      steps?: unknown;
+    };
     const respId = typeof rec.responseId === 'string' && rec.responseId.trim() ? rec.responseId.trim() : null;
     const base = respId || `turn-${i}`;
     if (typeof rec.prompt === 'string' && rec.prompt.length > 0) {
       out.push({ uuid: `${base}:human`, sender: 'human', text: rec.prompt });
     }
-    if (typeof rec.text === 'string' && rec.text.length > 0) {
+    const thinking = typeof rec.thinking === 'string' && rec.thinking.trim() ? rec.thinking.trim() : undefined;
+    const steps: GeminiTaskStep[] | undefined = Array.isArray(rec.steps)
+      ? (rec.steps as Array<{ text?: unknown; done?: unknown; kind?: unknown }>)
+          .map((s): GeminiTaskStep => {
+            const kind: GeminiTaskStep['kind'] =
+              s?.kind === 'step' || s?.kind === 'connector' || s?.kind === 'complete' ? s.kind : undefined;
+            return {
+              text: typeof s?.text === 'string' ? s.text.trim() : '',
+              done: s?.done !== false,
+              ...(kind ? { kind } : {}),
+            };
+          })
+          .filter((s) => s.text.length > 0)
+      : undefined;
+    const hasSteps = steps && steps.length > 0;
+    if ((typeof rec.text === 'string' && rec.text.length > 0) || thinking || hasSteps) {
       out.push({
         uuid: `${base}:assistant`,
         sender: 'assistant',
-        text: rec.text,
+        text: typeof rec.text === 'string' ? rec.text : '',
         ...(respId ? { responseId: respId } : {}),
+        ...(thinking ? { thinking } : {}),
+        ...(hasSteps ? { steps } : {}),
       });
     }
   }
@@ -140,7 +168,7 @@ export interface GeminiTaskStep {
 }
 
 export interface GeminiSendProgressEvent {
-  type: 'status' | 'delta' | 'steps';
+  type: 'status' | 'delta' | 'thinking' | 'steps';
   stage?: string;
   text?: string;
   fullText?: string;
@@ -192,6 +220,7 @@ export interface GeminiCdpSendResult {
   modelSwitch: unknown;
   toolSelect: unknown;
   mentionsApplied?: Array<{ name: string; matched: string | null; ok: boolean }>;
+  thinking?: string;
   steps?: GeminiTaskStep[];
   url: string;
   timedOut: boolean;
@@ -274,8 +303,8 @@ export async function geminiWebCdpSend(
   const cacheMeta = resolveGeminiCacheMeta(resolved);
   const timeoutMs =
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
-      ? Math.min(Math.max(5000, Math.floor(opts.timeoutMs)), 300_000)
-      : (toolLabel === 'Create video' ? 180_000 : 120_000);
+      ? Math.min(Math.max(5000, Math.floor(opts.timeoutMs)), 600_000)
+      : (opts.mode === 'task' ? 300_000 : toolLabel === 'Create video' ? 180_000 : 120_000);
 
   return withPortLock(port, async () => {
   const emit = (ev: GeminiSendProgressEvent) => {
@@ -864,6 +893,8 @@ export async function geminiWebCdpSend(
     imgs: Array<{ src: string; alt: string; w: number; h: number }>;
     videos: Array<{ tag: string; src: string; poster: string }>;
     lastText: string;
+    thinkingText: string;
+    hasSparkSteps: boolean;
     taskHeader: string | null;
     taskSteps: GeminiTaskStep[];
     taskDone: boolean;
@@ -880,6 +911,8 @@ export async function geminiWebCdpSend(
     imgs: [],
     videos: [],
     lastText: '',
+    thinkingText: '',
+    hasSparkSteps: false,
     taskHeader: null,
     taskSteps: [],
     taskDone: false,
@@ -888,11 +921,13 @@ export async function geminiWebCdpSend(
   let timedOut = true;
   let lastDomText = '';
   let emittedText = '';
+  let emittedThinking = '';
   let lastStepsKey = '';
   let latestSteps: GeminiTaskStep[] = [];
   let stableTextTicks = 0;
+  let stableWaitingTicks = 0;
   let lastRpcCheckAt = 0;
-  let rpcTurnsFromPoll: Array<{ responseId?: string | null; text?: string | null }> | null = null;
+  let rpcTurnsFromPoll: Array<{ responseId?: string | null; text?: string | null; thinking?: string | null; steps?: GeminiTaskStep[] }> | null = null;
   const pollIntervalMs = opts.onProgress ? 800 : 2000;
   const requiredStableTicks = opts.onProgress ? 3 : 2;
   const deadline = Date.now() + timeoutMs;
@@ -954,6 +989,7 @@ export async function geminiWebCdpSend(
           ? (mrc.innerText || '').trim()
           : (last && !last.querySelector('spark-thinking-steps') ? (last.innerText || '').trim() : '');
         const sts = last ? last.querySelector('spark-thinking-steps') : null;
+        const hasSparkSteps = Boolean(sts);
         let taskHeader = null;
         let taskDone = false;
         const taskSteps = [];
@@ -975,9 +1011,17 @@ export async function geminiWebCdpSend(
             taskSteps.push({ text: stText, done, kind });
           }
         }
+        // Extract Chat-mode thinking panel text when present (model-thoughts / thoughts-content).
+        let thinkingText = '';
+        if (last) {
+          const mt = last.querySelector('model-thoughts .thoughts-content, model-thoughts .markdown, [data-test-id="thoughts-content"]');
+          if (mt) {
+            thinkingText = (mt.innerText || mt.textContent || '').trim();
+          }
+        }
         const waitEl = last ? last.querySelector('spark-waiting-for-user-banner') : null;
         const waitingForUser = waitEl ? (waitEl.innerText || '').replace(/\\s+/g, ' ').trim() || null : null;
-        return { url: location.href, stop, spin, respCount: resps.length, convId, respId, imgs, videos, lastText, taskHeader, taskSteps, taskDone, waitingForUser };
+        return { url: location.href, stop, spin, respCount: resps.length, convId, respId, imgs, videos, lastText, thinkingText, hasSparkSteps, taskHeader, taskSteps, taskDone, waitingForUser };
       })()`,
       timeoutMs: 8000,
     });
@@ -1054,6 +1098,17 @@ export async function geminiWebCdpSend(
       }
     }
 
+    if (isNewTurn && typeof state.thinkingText === 'string' && state.thinkingText.length > emittedThinking.length) {
+      const cleanedThink = state.thinkingText.trim();
+      if (cleanedThink && cleanedThink.length > emittedThinking.length) {
+        const delta = cleanedThink.startsWith(emittedThinking)
+          ? cleanedThink.slice(emittedThinking.length)
+          : cleanedThink;
+        emittedThinking = cleanedThink;
+        emit({ type: 'thinking', text: delta, fullText: cleanedThink, convId: state.convId || cid });
+      }
+    }
+
     if (isNewTurn && hasFreshDomText) {
       const cleaned = state.lastText.replace(/^Gemini said\s*/i, '').trim();
       if (cleaned && cleaned.length > emittedText.length && cleaned.startsWith(emittedText)) {
@@ -1063,7 +1118,8 @@ export async function geminiWebCdpSend(
       }
     }
 
-    if (isNewTurn && !state.stop && !state.spin) {
+    const taskStillRunning = Boolean(state.hasSparkSteps && !state.taskDone && !state.waitingForUser);
+    if (isNewTurn && !state.stop && !state.spin && !taskStillRunning) {
       if (hasMedia) {
         await sleep(1200);
         timedOut = false;
@@ -1079,6 +1135,14 @@ export async function geminiWebCdpSend(
           timedOut = false;
           break;
         }
+      } else if (state.waitingForUser) {
+        stableWaitingTicks++;
+        if (stableWaitingTicks >= requiredStableTicks) {
+          timedOut = false;
+          break;
+        }
+      } else {
+        stableWaitingTicks = 0;
       }
     }
   }
@@ -1088,7 +1152,7 @@ export async function geminiWebCdpSend(
   const resolvedConvId = state.convId || cid;
   const resolvedBare = resolvedConvId ? resolvedConvId.slice(2) : null;
 
-  let turns: Array<{ responseId?: string | null; text?: string | null }> = rpcTurnsFromPoll || [];
+  let turns: Array<{ responseId?: string | null; text?: string | null; thinking?: string | null; steps?: GeminiTaskStep[] }> = rpcTurnsFromPoll || [];
   let attachments: unknown[] = [];
   let renamed = false;
   const requestedTitle = typeof opts.title === 'string' ? opts.title.trim() : '';
@@ -1102,7 +1166,7 @@ export async function geminiWebCdpSend(
           timeoutMs: 12_000,
         });
         const readRes = readEv.ok && readEv.result && typeof readEv.result === 'object'
-          ? (readEv.result as { ok?: boolean; turns?: Array<{ responseId?: string | null; text?: string | null }> })
+          ? (readEv.result as { ok?: boolean; turns?: Array<{ responseId?: string | null; text?: string | null; thinking?: string | null; steps?: GeminiTaskStep[] }> })
           : null;
         if (readRes?.ok && Array.isArray(readRes.turns)) {
           turns = readRes.turns;
@@ -1140,8 +1204,14 @@ export async function geminiWebCdpSend(
 
   const freshTurn = turns.find((t) => t?.responseId && !prevRespIds.has(t.responseId)) || turns[0] || null;
   const cleanedDomText = state.lastText.replace(/^Gemini said\s*/i, '').trim();
-  const text = (freshTurn && typeof freshTurn.text === 'string' && freshTurn.text) || cleanedDomText;
+  const text = (freshTurn && typeof freshTurn.text === 'string' && freshTurn.text) || cleanedDomText || (state.waitingForUser || '');
   const responseId = (freshTurn && freshTurn.responseId) || state.respId || null;
+  const thinking = (freshTurn && typeof freshTurn.thinking === 'string' && freshTurn.thinking.trim())
+    || emittedThinking.trim()
+    || undefined;
+  const finalSteps = latestSteps.length > 0
+    ? latestSteps
+    : (freshTurn && Array.isArray(freshTurn.steps) && freshTurn.steps.length > 0 ? freshTurn.steps : []);
 
   return {
     ok: true,
@@ -1159,7 +1229,8 @@ export async function geminiWebCdpSend(
     modelSwitch,
     toolSelect,
     ...(mentionsApplied.length > 0 ? { mentionsApplied } : {}),
-    ...(latestSteps.length > 0 ? { steps: latestSteps } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(finalSteps.length > 0 ? { steps: finalSteps } : {}),
     url: state.url,
     timedOut,
   };
@@ -1329,6 +1400,7 @@ export const GEMINI_WEB_READ_ACTIONS = [
 export const GEMINI_WEB_WRITE_ACTIONS = [
   'login',
   'set-default',
+  'set-auto-open',
   'remove-account',
   'install-idle-banner',
   'send',
@@ -1637,17 +1709,55 @@ export async function geminiWebCdpAction(
     if (!res.ok) return res;
     return { ok: true, data: res };
   }
+  if (action === 'set-auto-open') {
+    const key = account || profile || '';
+    if (!key.trim()) return { ok: false, code: 'MISSING_ACCOUNT', message: 'account or profile is required' };
+    if (typeof params.autoOpen !== 'boolean') {
+      return { ok: false, code: 'INVALID_AUTO_OPEN', message: 'autoOpen (boolean) is required' };
+    }
+    const updated = setGeminiAccountAutoOpen(key, params.autoOpen);
+    if (!updated) return { ok: false, code: 'ACCOUNT_NOT_FOUND', message: `Unknown Gemini Web account/profile "${key}"` };
+    return { ok: true, data: { profile: updated.profile, autoOpen: updated.autoOpen !== false, account: updated } };
+  }
   if (action === 'remove-account') {
     const key = account || profile || '';
     if (!key.trim()) return { ok: false, code: 'MISSING_ACCOUNT', message: 'account or profile is required' };
-    const removed = removeGeminiAccount(key);
+    const closeBrowser = params.closeBrowser !== false;
+    const deleteProfileDir = params.deleteProfileDir === true;
+    const resolvedBefore = resolveGeminiAccountPort({ account: key });
+    let browserClosed = false;
+    if (closeBrowser && resolvedBefore.ok && resolvedBefore.account?.port) {
+      try {
+        const ver = await httpGetJSON<{ webSocketDebuggerUrl?: string }>(
+          `http://127.0.0.1:${resolvedBefore.account.port}/json/version`,
+          800,
+        );
+        if (ver?.webSocketDebuggerUrl) {
+          await sendCDP(ver.webSocketDebuggerUrl, 'Browser.close', {}, 2500).catch(() => undefined);
+          await sleep(600);
+          browserClosed = true;
+        }
+      } catch {
+        // Browser already closed or unreachable
+      }
+    }
+    const removed = removeGeminiAccount(key, { deleteProfileDir });
     if (!removed) return { ok: false, code: 'ACCOUNT_NOT_FOUND', message: `Unknown Gemini Web account/profile "${key}"` };
-    return { ok: true, data: { removed } };
+    return {
+      ok: true,
+      data: {
+        removed,
+        browserClosed,
+        profileDirDeleted: Boolean(removed.profileDirDeleted),
+      },
+    };
   }
   if (action === 'login') {
     const res = await geminiWebLogin({
       profile,
       account,
+      label: optStr('label'),
+      autoOpen: typeof params.autoOpen === 'boolean' ? params.autoOpen : undefined,
       port: rawPort,
       headless: typeof params.headless === 'boolean' ? params.headless : undefined,
       browser: typeof params.browser === 'string' ? (params.browser as BrowserKind | 'any-chromium') : undefined,

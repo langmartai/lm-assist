@@ -21,8 +21,8 @@ test('geminiProfileDir, shouldRedirectToLogin, and login routes behave as expect
     false,
   );
   assert.equal(
-    geminiProfileDir('xiaoqiang3020'),
-    path.join(GEMINI_DATA_DIR, 'login-profile', 'xiaoqiang3020'),
+    geminiProfileDir('alice'),
+    path.join(GEMINI_DATA_DIR, 'login-profile', 'alice'),
   );
   assert.equal(
     geminiProfileDir('a/b:c@example.com'),

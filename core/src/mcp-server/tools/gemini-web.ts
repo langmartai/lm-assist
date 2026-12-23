@@ -89,7 +89,7 @@ export const geminiWebMutateToolDef = {
   name: 'gemini_web_mutate',
   description:
     'Drive Gemini Web (multi-account CDP; pass account or port): login, set-default, ' +
-    'remove-account, install-idle-banner, send (text/image/video), create, rename, ' +
+    'set-auto-open, remove-account, install-idle-banner, send (text/image/video), create, rename, ' +
     'delete (DESTRUCTIVE), switch-mode (chat|task), switch-model, select-tool, upload (25MiB), process-file, ' +
     'refresh-connector (DevMode Sync schema), grant-connector-tools (Always allow/ask), rpc. WRITE.',
   annotations: { readOnlyHint: false },
@@ -100,6 +100,10 @@ export const geminiWebMutateToolDef = {
       account: { type: 'string', description: 'Account email/profile.' },
       port: { type: 'number', description: 'CDP port override.' },
       profile: { type: 'string', description: 'Login profile name.' },
+      label: { type: 'string', description: 'Optional display label when adding/logging in an account.' },
+      autoOpen: { type: 'boolean', description: 'Enable/disable auto-open & auto-restore watchdog for this account.' },
+      deleteProfileDir: { type: 'boolean', description: 'For remove-account: also delete Chrome profile directory on disk.' },
+      closeBrowser: { type: 'boolean', description: 'For remove-account: close running Chrome window (default true).' },
       headless: { type: 'boolean' },
       convId: { type: 'string', description: 'Target conversation id.' },
       createNew: { type: 'boolean' },
@@ -183,11 +187,13 @@ export async function handleGeminiWebMutate(args: Record<string, unknown>): Prom
   }
   switch (action) {
     case 'login':
-      return postRaw('/gemini-web/browser/login', pickDefined(args, ['port', 'account', 'profile', 'headless']));
+      return postRaw('/gemini-web/browser/login', pickDefined(args, ['port', 'account', 'profile', 'label', 'autoOpen', 'headless']));
     case 'set-default':
       return postRaw('/gemini-web/browser/accounts/default', pickDefined(args, ['account', 'profile']));
+    case 'set-auto-open':
+      return postRaw('/gemini-web/browser/accounts/auto-open', pickDefined(args, ['account', 'profile', 'autoOpen']));
     case 'remove-account':
-      return postRaw('/gemini-web/browser/accounts/remove', pickDefined(args, ['account', 'profile']));
+      return postRaw('/gemini-web/browser/accounts/remove', pickDefined(args, ['account', 'profile', 'deleteProfileDir', 'closeBrowser']));
     case 'install-idle-banner':
       return postRaw('/gemini-web/browser/install-idle-banner', pickDefined(args, ['port', 'account']));
     case 'send':

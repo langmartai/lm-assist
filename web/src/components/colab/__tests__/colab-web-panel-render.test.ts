@@ -10,7 +10,7 @@ import {
 } from '../ColabWebPanel';
 
 const FIXTURE: ColabWebCreditsData = {
-  defaultProfile: 'xiaoqiang3020',
+  defaultProfile: 'alice',
   totals: {
     accounts: 2,
     computeUnitsBalance: 497.6,
@@ -19,8 +19,8 @@ const FIXTURE: ColabWebCreditsData = {
   },
   accounts: [
     {
-      profile: 'xiaoqiang3020',
-      email: 'xiaoqiang3020@gmail.com',
+      profile: 'alice',
+      email: 'alice@example.com',
       label: 'Alice',
       port: 9225,
       isDefault: true,
@@ -39,8 +39,8 @@ const FIXTURE: ColabWebCreditsData = {
       sshProvider: 'cloudflared',
     },
     {
-      profile: 'yi.huang2013',
-      email: 'yi.huang2013@gmail.com',
+      profile: 'bob',
+      email: 'bob@example.com',
       label: 'Yi 2013',
       port: 9226,
       isDefault: false,

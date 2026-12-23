@@ -13,6 +13,7 @@
  * completed turn via `hNvQHb`.
  */
 
+import * as crypto from 'crypto';
 import type * as http from 'http';
 import type { RouteHandler, RouteContext } from '../index';
 import { scopedTokenFor, type ScopedTokenInfo } from '../../auth/scoped-token';
@@ -608,7 +609,7 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
     },
 
     // POST /gemini-web/browser/login
-    //   Body: { profile?, account?, port?, headless?, browser? }
+    //   Body: { profile?, account?, label?, autoOpen?, port?, headless?, browser? }
     {
       method: 'POST',
       pattern: /^\/gemini-web\/browser\/login$/,
@@ -616,6 +617,8 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         const b = (req.body || {}) as {
           profile?: string;
           account?: string;
+          label?: string;
+          autoOpen?: boolean;
           port?: number;
           headless?: boolean;
           browser?: BrowserKind | 'any-chromium';
@@ -623,6 +626,8 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         const result = await geminiWebLogin({
           profile: typeof b.profile === 'string' ? b.profile : undefined,
           account: typeof b.account === 'string' ? b.account : undefined,
+          label: typeof b.label === 'string' ? b.label : undefined,
+          autoOpen: typeof b.autoOpen === 'boolean' ? b.autoOpen : undefined,
           port: typeof b.port === 'number' && b.port > 0 ? b.port : undefined,
           headless: typeof b.headless === 'boolean' ? b.headless : undefined,
           browser: typeof b.browser === 'string' ? b.browser : undefined,
@@ -829,6 +834,33 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
         const out = actionResult(await geminiWebCdpAction('set-purpose', (req.body || {}) as Record<string, unknown>));
         invalidateGeminiPeerCache();
         return out;
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/accounts\/auto-open$/,
+      handler: async (req) => {
+        const out = actionResult(await geminiWebCdpAction('set-auto-open', (req.body || {}) as Record<string, unknown>));
+        invalidateGeminiPeerCache();
+        return out;
+      },
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/auto-open\/status$/,
+      handler: async () => {
+        const { getGeminiWebAutoStartDaemon } = await import('../../utils/gemini-web-autostart');
+        return { success: true, data: getGeminiWebAutoStartDaemon().getStatus() };
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/auto-open\/run$/,
+      handler: async () => {
+        const { getGeminiWebAutoStartDaemon } = await import('../../utils/gemini-web-autostart');
+        const summary = await getGeminiWebAutoStartDaemon().runOnce({ ignoreBackoff: true });
+        invalidateGeminiPeerCache();
+        return { success: true, data: summary };
       },
     },
     {
@@ -1358,7 +1390,209 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       pattern: /^\/gemini-web\/browser\/rpc$/,
       handler: async (req) => actionResult(await geminiWebCdpAction('rpc', (req.body || {}) as Record<string, unknown>)),
     },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/send\/start$/,
+      handler: async (req) => {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+        if (!prompt.trim()) {
+          return { success: false, error: { code: 'MISSING_PROMPT', message: 'body.prompt is required' } };
+        }
+        const acct = enforceScopedGeminiAccount(req.headers, {
+          port: typeof body.port === 'number' && body.port > 0 ? body.port : undefined,
+          account: typeof body.account === 'string' ? body.account : undefined,
+          profile: typeof body.profile === 'string' ? body.profile : undefined,
+          purpose: typeof body.purpose === 'string' ? body.purpose : undefined,
+        });
+        if (!acct.ok) {
+          return { success: false, error: { code: acct.code, message: acct.message } };
+        }
+        const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
+        if (acct.scoped && title && (!acct.scoped.listPrefix || !title.startsWith(acct.scoped.listPrefix))) {
+          return {
+            success: false,
+            error: {
+              code: 'PREFIX_REQUIRED',
+              message: 'Scoped tokens may only assign conversation titles starting with their bound listPrefix.',
+            },
+          };
+        }
+        const tl = body.thinkingLevel ?? body.thinking_level;
+        const mode = typeof body.mode === 'string' ? resolveGeminiMode(body.mode) ?? undefined : undefined;
+        const mentions = Array.isArray(body.mentions) ? body.mentions.map((m) => String(m)) : undefined;
+        const jobId = startGeminiStreamJob({
+          port: acct.port,
+          account: acct.account,
+          profile: acct.profile,
+          purpose: acct.purpose,
+          convId: typeof body.convId === 'string' ? body.convId : undefined,
+          createNew: typeof body.createNew === 'boolean' ? body.createNew : undefined,
+          mode,
+          title,
+          prompt,
+          mentions,
+          model: typeof body.model === 'string' ? body.model : undefined,
+          thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
+          tool: typeof body.tool === 'string' ? body.tool : undefined,
+          timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+        });
+        return { success: true, data: { jobId } };
+      },
+    },
+    {
+      method: 'GET',
+      pattern: /^\/gemini-web\/browser\/send\/jobs\/(?<id>[^/?]+)$/,
+      handler: async (req) => {
+        const jobId = req.params.id || '';
+        const job = geminiStreamJobs.get(jobId);
+        if (!job) {
+          return { success: false, error: { code: 'JOB_NOT_FOUND', message: `Stream job ${jobId} not found` } };
+        }
+        const sinceRaw = Number(req.query?.since ?? 0);
+        const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+        const events = job.events.slice(since);
+        return {
+          success: true,
+          data: {
+            jobId,
+            events,
+            nextIndex: since + events.length,
+            done: job.done,
+          },
+        };
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/send\/jobs\/(?<id>[^/?]+)\/cancel$/,
+      handler: async (req) => {
+        const jobId = req.params.id || '';
+        const job = geminiStreamJobs.get(jobId);
+        if (job && !job.done) {
+          job.ac.abort();
+        }
+        return { success: true, data: { jobId, cancelled: Boolean(job) } };
+      },
+    },
   ];
+}
+
+interface GeminiStreamJob {
+  id: string;
+  ac: AbortController;
+  events: Array<{ event: string; data: unknown }>;
+  done: boolean;
+  createdAt: number;
+  finishedAt?: number;
+}
+
+const geminiStreamJobs = new Map<string, GeminiStreamJob>();
+const GEMINI_STREAM_JOB_TTL_MS = 10 * 60_000;
+
+function pruneGeminiStreamJobs(): void {
+  const now = Date.now();
+  for (const [id, job] of geminiStreamJobs.entries()) {
+    const refTime = job.finishedAt ?? job.createdAt;
+    if (now - refTime > GEMINI_STREAM_JOB_TTL_MS) {
+      geminiStreamJobs.delete(id);
+    }
+  }
+}
+
+function mapProgressToSse(ev: {
+  type: 'status' | 'delta' | 'thinking' | 'steps';
+  stage?: string;
+  text?: string;
+  convId?: string | null;
+  header?: string | null;
+  steps?: unknown[];
+  waitingForUser?: string | null;
+  done?: boolean;
+}): { event: string; data: unknown } | null {
+  if (ev.type === 'delta' && ev.text) {
+    return {
+      event: 'content_block_delta',
+      data: { type: 'content_block_delta', delta: { type: 'text_delta', text: ev.text } },
+    };
+  }
+  if (ev.type === 'thinking' && ev.text) {
+    return {
+      event: 'content_block_delta',
+      data: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: ev.text } },
+    };
+  }
+  if (ev.type === 'steps') {
+    return {
+      event: 'lm_steps',
+      data: {
+        header: ev.header ?? null,
+        steps: ev.steps ?? [],
+        waitingForUser: ev.waitingForUser ?? null,
+        done: Boolean(ev.done),
+        conversationId: ev.convId ?? null,
+      },
+    };
+  }
+  if (ev.type === 'status') {
+    return {
+      event: 'lm_status',
+      data: { stage: ev.stage, conversationId: ev.convId ?? null },
+    };
+  }
+  return null;
+}
+
+function startGeminiStreamJob(opts: Parameters<typeof geminiWebCdpSend>[0]): string {
+  pruneGeminiStreamJobs();
+  const id = crypto.randomBytes(12).toString('hex');
+  const ac = new AbortController();
+  const job: GeminiStreamJob = {
+    id,
+    ac,
+    events: [],
+    done: false,
+    createdAt: Date.now(),
+  };
+  geminiStreamJobs.set(id, job);
+
+  void (async () => {
+    try {
+      const result = await geminiWebCdpSend({
+        ...opts,
+        signal: ac.signal,
+        onProgress: (ev) => {
+          const mapped = mapProgressToSse(ev);
+          if (mapped) job.events.push(mapped);
+        },
+      });
+      if (!result.ok) {
+        job.events.push({ event: 'lm_error', data: { code: result.code, message: result.message } });
+      } else {
+        job.events.push({
+          event: 'lm_result',
+          data: {
+            text: result.text,
+            conversationId: result.conversationId,
+            bareId: result.bareId,
+            responseId: result.responseId,
+            account: result.account,
+            renamed: result.renamed,
+            timedOut: result.timedOut,
+            ...(result.thinking ? { thinking: result.thinking } : {}),
+            ...(result.steps && result.steps.length > 0 ? { steps: result.steps } : {}),
+          },
+        });
+      }
+    } catch (err) {
+      job.events.push({ event: 'lm_error', data: { code: 'INTERNAL_ERROR', message: (err as Error).message } });
+    } finally {
+      job.done = true;
+      job.finishedAt = Date.now();
+    }
+  })();
+
+  return id;
 }
 
 function readJsonBodyRaw(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<Record<string, unknown>> {
@@ -1495,38 +1729,96 @@ export async function handleGeminiSendStream(
         title,
         prompt,
       };
-      // Stream live SSE events (lm_status, lm_steps, content_block_delta, lm_result)
-      // directly from the peer's /gemini-web/browser/send/stream first. The peer
-      // flushes headers immediately and sends 15s keepalive pings + progress events.
-      // Fall back to direct LAN Fabric RPC only if the SSE stream relay fails to open.
+      // Prefer non-blocking Fabric-backed start+poll job streaming over the peer's
+      // direct LAN Fabric link: delivers real-time SSE progress (<500ms latency) with
+      // zero Hub/Cloudflare response buffering and zero 504 gateway timeouts on long Tasks.
+      let usedJobStream = false;
       try {
-        const remoteRes = await proxyPeerGeminiStreamPost(target.peerNode, peerBody, ac.signal);
-        const ct = (remoteRes.headers.get('content-type') || '').toLowerCase();
-        if (remoteRes.ok && remoteRes.body && ct.includes('text/event-stream')) {
-          const reader = remoteRes.body.getReader();
+        const startEnv = await proxyPeerGeminiPost(target.peerNode, '/gemini-web/browser/send/start', peerBody, {
+          timeoutMs: 20_000,
+        });
+        const startData = startEnv && startEnv.success !== false && startEnv.data && typeof startEnv.data === 'object'
+          ? (startEnv.data as { jobId?: string })
+          : null;
+        if (startData?.jobId) {
+          usedJobStream = true;
+          const jobId = startData.jobId;
+          let cursor = 0;
+          let consecutiveErrors = 0;
+          const onAbortJob = () => {
+            void proxyPeerGeminiPost(target.peerNode!, `/gemini-web/browser/send/jobs/${encodeURIComponent(jobId)}/cancel`, {}, { timeoutMs: 5000 }).catch(() => {});
+          };
+          ac.signal.addEventListener('abort', onAbortJob, { once: true });
           try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value && value.byteLength > 0 && !res.writableEnded && !res.destroyed) {
-                res.write(Buffer.from(value));
+            while (!ac.signal.aborted && !res.writableEnded && !res.destroyed) {
+              const pollEnv = await proxyPeerGeminiGet(
+                target.peerNode,
+                `/gemini-web/browser/send/jobs/${encodeURIComponent(jobId)}?since=${cursor}`,
+              );
+              if (pollEnv && pollEnv.success !== false && pollEnv.data && typeof pollEnv.data === 'object') {
+                consecutiveErrors = 0;
+                const pd = pollEnv.data as {
+                  events?: Array<{ event: string; data: unknown }>;
+                  nextIndex?: number;
+                  done?: boolean;
+                };
+                if (Array.isArray(pd.events)) {
+                  for (const ev of pd.events) {
+                    writeSseEvent(res, ev.event, ev.data);
+                  }
+                }
+                if (typeof pd.nextIndex === 'number' && pd.nextIndex > cursor) {
+                  cursor = pd.nextIndex;
+                }
+                if (pd.done) break;
+              } else {
+                consecutiveErrors++;
+                if (consecutiveErrors >= 10) {
+                  const e = (pollEnv?.error && typeof pollEnv.error === 'object' ? pollEnv.error : {}) as { code?: string; message?: string };
+                  writeSseEvent(res, 'lm_error', {
+                    code: e.code || 'PEER_POLL_ERROR',
+                    message: e.message || 'Lost connection while polling peer Gemini job',
+                  });
+                  break;
+                }
               }
+              await new Promise((r) => setTimeout(r, 450));
             }
           } finally {
-            try { reader.releaseLock(); } catch { /* ignore */ }
+            ac.signal.removeEventListener('abort', onAbortJob);
           }
           return;
         }
-        if (!hasFabricPeerLink(target.peerNode)) {
+      } catch {
+        // Fall through to legacy SSE stream relay only if /send/start wasn't started.
+      }
+
+      if (!usedJobStream) {
+        try {
+          const remoteRes = await proxyPeerGeminiStreamPost(target.peerNode, peerBody, ac.signal);
+          const ct = (remoteRes.headers.get('content-type') || '').toLowerCase();
+          if (remoteRes.ok && remoteRes.body && ct.includes('text/event-stream')) {
+            const reader = remoteRes.body.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0 && !res.writableEnded && !res.destroyed) {
+                  res.write(Buffer.from(value));
+                }
+              }
+            } finally {
+              try { reader.releaseLock(); } catch { /* ignore */ }
+            }
+            return;
+          }
           const errText = await remoteRes.text().catch(() => '');
           writeSseEvent(res, 'lm_error', {
             code: 'PEER_STREAM_ERROR',
             message: errText.slice(0, 400) || `Peer ${target.peerHostname || target.peerNode} returned HTTP ${remoteRes.status}`,
           });
           return;
-        }
-      } catch (streamErr) {
-        if (!hasFabricPeerLink(target.peerNode)) {
+        } catch (streamErr) {
           writeSseEvent(res, 'lm_error', {
             code: 'PEER_STREAM_ERROR',
             message: (streamErr as Error).message || 'Peer Gemini stream failed',
@@ -1534,55 +1826,6 @@ export async function handleGeminiSendStream(
           return;
         }
       }
-
-      // Fallback: direct LAN Fabric RPC (non-streaming, 180s timeout).
-      writeSseEvent(res, 'lm_status', { stage: 'sending', conversationId: (body.convId as string) ?? null });
-      const env = await proxyPeerGeminiPost(target.peerNode, '/gemini-web/browser/send', peerBody, {
-        timeoutMs: 180_000,
-      });
-      if (env.success === false || !env.data || typeof env.data !== 'object') {
-        const e = (env.error && typeof env.error === 'object' ? env.error : {}) as { code?: string; message?: string };
-        writeSseEvent(res, 'lm_error', {
-          code: e.code || 'PEER_SEND_ERROR',
-          message: e.message || 'Peer Gemini send failed',
-        });
-        return;
-      }
-      const d = env.data as {
-        text?: string;
-        conversationId?: string | null;
-        bareId?: string | null;
-        responseId?: string | null;
-        account?: string | null;
-        renamed?: boolean;
-        timedOut?: boolean;
-        steps?: Array<{ text: string; done: boolean; kind?: 'step' | 'connector' | 'complete' }>;
-      };
-      if (Array.isArray(d.steps) && d.steps.length > 0) {
-        writeSseEvent(res, 'lm_steps', {
-          header: null,
-          steps: d.steps,
-          waitingForUser: null,
-          done: true,
-          conversationId: d.conversationId ?? null,
-        });
-      }
-      if (d.text) {
-        writeSseEvent(res, 'content_block_delta', {
-          type: 'content_block_delta',
-          delta: { type: 'text_delta', text: d.text },
-        });
-      }
-      writeSseEvent(res, 'lm_result', {
-        text: d.text || '',
-        conversationId: d.conversationId ?? null,
-        bareId: d.bareId ?? null,
-        responseId: d.responseId ?? null,
-        account: d.account ?? target.account ?? null,
-        renamed: d.renamed,
-        timedOut: d.timedOut,
-        ...(Array.isArray(d.steps) && d.steps.length > 0 ? { steps: d.steps } : {}),
-      });
       return;
     }
 
@@ -1606,25 +1849,8 @@ export async function handleGeminiSendStream(
       timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
       signal: ac.signal,
       onProgress: (ev) => {
-        if (ev.type === 'delta' && ev.text) {
-          writeSseEvent(res, 'content_block_delta', {
-            type: 'content_block_delta',
-            delta: { type: 'text_delta', text: ev.text },
-          });
-        } else if (ev.type === 'steps') {
-          writeSseEvent(res, 'lm_steps', {
-            header: ev.header ?? null,
-            steps: ev.steps ?? [],
-            waitingForUser: ev.waitingForUser ?? null,
-            done: Boolean(ev.done),
-            conversationId: ev.convId ?? null,
-          });
-        } else if (ev.type === 'status') {
-          writeSseEvent(res, 'lm_status', {
-            stage: ev.stage,
-            conversationId: ev.convId ?? null,
-          });
-        }
+        const mapped = mapProgressToSse(ev);
+        if (mapped) writeSseEvent(res, mapped.event, mapped.data);
       },
     });
 
@@ -1639,6 +1865,7 @@ export async function handleGeminiSendStream(
         account: result.account,
         renamed: result.renamed,
         timedOut: result.timedOut,
+        ...(result.thinking ? { thinking: result.thinking } : {}),
         ...(result.steps && result.steps.length > 0 ? { steps: result.steps } : {}),
       });
     }

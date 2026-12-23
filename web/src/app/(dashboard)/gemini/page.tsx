@@ -70,6 +70,7 @@ interface GeminiAccountRow {
   email: string | null;
   label: string | null;
   profileDir: string;
+  autoOpen?: boolean;
   isDefault: boolean;
   existsOnDisk: boolean;
   live?: {
@@ -111,6 +112,10 @@ export default function GeminiPage() {
   const [cdpPort, setCdpPort] = useState(9225);
   const [portInitialized, setPortInitialized] = useState(false);
   const [profileName, setProfileName] = useState('default');
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newAccountLabel, setNewAccountLabel] = useState('');
+  const [confirmRemoveProfile, setConfirmRemoveProfile] = useState<string | null>(null);
+  const [deleteProfileData, setDeleteProfileData] = useState(false);
   const [accounts, setAccounts] = useState<GeminiAccountRow[]>([]);
   const [overview, setOverview] = useState<GeminiOverviewData | null>(null);
   const [mcpStatus, setMcpStatus] = useState<IdeMcpStatus | null>(null);
@@ -184,7 +189,7 @@ export default function GeminiPage() {
     loadAll();
   }, [loadAll]);
 
-  const handleOpenLogin = async (override?: { profile: string; port?: number }) => {
+  const handleOpenLogin = async (override?: { profile: string; port?: number; label?: string }) => {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -192,6 +197,7 @@ export default function GeminiPage() {
       const targetProfile = (override?.profile ?? profileName).trim() || 'default';
       const body: Record<string, unknown> = { profile: targetProfile, headless: false };
       if (override?.port) body.port = override.port;
+      if (override?.label && override.label.trim()) body.label = override.label.trim();
       const res = await workerFetch(`${apiBase}/gemini-web/browser/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -208,6 +214,75 @@ export default function GeminiPage() {
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const prof = newProfileName.trim();
+    if (!prof) return;
+    await handleOpenLogin({ profile: prof, label: newAccountLabel.trim() || undefined });
+    setNewProfileName('');
+    setNewAccountLabel('');
+  };
+
+  const handleToggleAutoOpen = async (profile: string, nextAutoOpen: boolean) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await workerFetch(`${apiBase}/gemini-web/browser/accounts/auto-open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile, autoOpen: nextAutoOpen }),
+      });
+      const json = await res.json();
+      if (!json.success) {
+        setError(json.error?.message || 'Failed to update auto-restore setting');
+      } else {
+        setNotice(`Auto-restore Chrome ${nextAutoOpen ? 'enabled' : 'disabled'} for ${profile}.`);
+        await loadAll();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveAccount = async (profile: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await workerFetch(`${apiBase}/gemini-web/browser/accounts/remove`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          profile,
+          closeBrowser: true,
+          deleteProfileDir: deleteProfileData,
+        }),
+      });
+      const json = await res.json();
+      if (!json.success) {
+        setError(json.error?.message || 'Failed to remove account');
+      } else {
+        setConfirmRemoveProfile(null);
+        setDeleteProfileData(false);
+        const removedDetail = json.data?.profileDirDeleted
+          ? ' (Chrome closed & profile directory deleted)'
+          : ' (Chrome closed & removed from registry)';
+        setNotice(`Removed Gemini account ${profile}${removedDetail}.`);
+        if (profileName === profile) {
+          setPortInitialized(false);
+        }
+        await loadAll();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -496,6 +571,17 @@ export default function GeminiPage() {
                     <button
                       className="btn btn-ghost btn-sm"
                       disabled={busy}
+                      title="Automatically reopen Chrome if this Gemini browser window is closed"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleAutoOpen(acc.profile, acc.autoOpen === false);
+                      }}
+                    >
+                      {acc.autoOpen === false ? 'Auto-restore: Off' : 'Auto-restore: On'}
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={busy}
                       onClick={(e) => {
                         e.stopPropagation();
                         handleOpenLogin({ profile: acc.profile, port: acc.port });
@@ -503,11 +589,102 @@ export default function GeminiPage() {
                     >
                       {reachable ? 'Focus / Check' : 'Open Browser'}
                     </button>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      style={{ color: 'var(--color-status-red)' }}
+                      disabled={busy}
+                      title="Remove this Gemini account from lm-assist"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDeleteProfileData(false);
+                        setConfirmRemoveProfile(confirmRemoveProfile === acc.profile ? null : acc.profile);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                    {confirmRemoveProfile === acc.profile && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        style={{
+                          width: '100%',
+                          marginTop: 4,
+                          padding: '8px 10px',
+                          borderRadius: 'var(--radius-sm)',
+                          background: 'var(--color-bg-root)',
+                          border: '1px solid var(--color-status-red)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span style={{ color: 'var(--color-text-primary)' }}>
+                          Remove <strong>{acc.email || acc.profile}</strong>?
+                        </span>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--color-text-secondary)' }}>
+                          <input
+                            type="checkbox"
+                            checked={deleteProfileData}
+                            onChange={(e) => setDeleteProfileData(e.target.checked)}
+                          />
+                          Also delete saved Chrome profile folder
+                        </label>
+                        <div style={{ flex: 1 }} />
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          disabled={busy}
+                          onClick={() => setConfirmRemoveProfile(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          style={{ background: 'var(--color-status-red)', color: '#fff', border: 'none' }}
+                          disabled={busy}
+                          onClick={() => handleRemoveAccount(acc.profile)}
+                        >
+                          Confirm Remove
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           )}
+          <form
+            onSubmit={handleAddAccount}
+            style={{
+              display: 'flex',
+              gap: 8,
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              paddingTop: 8,
+              borderTop: '1px solid var(--color-border-default)',
+            }}
+          >
+            <input
+              className="input"
+              style={{ width: 170, fontSize: 12 }}
+              placeholder="New profile (e.g. work)"
+              value={newProfileName}
+              onChange={(e) => setNewProfileName(e.target.value)}
+            />
+            <input
+              className="input"
+              style={{ width: 150, fontSize: 12 }}
+              placeholder="Label (optional)"
+              value={newAccountLabel}
+              onChange={(e) => setNewAccountLabel(e.target.value)}
+            />
+            <button
+              className="btn btn-primary btn-sm"
+              type="submit"
+              disabled={busy || !newProfileName.trim()}
+            >
+              Add Account &amp; Sign In
+            </button>
+          </form>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
