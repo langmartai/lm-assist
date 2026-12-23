@@ -11,6 +11,7 @@ import {
   listGeminiAccounts,
   removeGeminiAccount,
   setGeminiAccountAutoOpen,
+  setGeminiAccountEnabled,
   upsertGeminiAccount,
 } from '../../utils/gemini-web-accounts';
 import {
@@ -249,4 +250,44 @@ test('removeGeminiAccount prevents disk resurrection and supports deleteProfileD
   assert.equal(r2?.profileDirDeleted, true);
   assert.equal(fs.existsSync(dirDel), false);
   assert.equal(listGeminiAccounts().accounts.some((a) => a.profile === profDel), false);
+});
+
+test('GeminiWebAutoStartDaemon skips disabled accounts (enabled=false) without probing or launching', async () => {
+  const prof = 'disabled_acc';
+  fs.mkdirSync(path.join(tmpDir, 'login-profile', prof), { recursive: true });
+  upsertGeminiAccount({ profile: prof, port: 9235, email: 'disabled@example.com' });
+  const toggled = setGeminiAccountEnabled(prof, false);
+  assert.equal(toggled?.enabled, false);
+
+  let probeCalls = 0;
+  let launchCalls = 0;
+  const daemon = new GeminiWebAutoStartDaemon({
+    initialDelayMs: 0,
+    staggerMs: 0,
+    deps: {
+      listAccounts: () => ({
+        defaultProfile: prof,
+        purposeDefaults: {},
+        accounts: listGeminiAccounts().accounts.filter((a) => a.profile === prof),
+      }),
+      isPortReachable: async () => {
+        probeCalls += 1;
+        return false;
+      },
+      login: async () => {
+        launchCalls += 1;
+        return { ok: false, code: 'unexpected', message: 'should not launch' };
+      },
+      onOpened: () => {},
+      hasDisplay: () => true,
+      sleep: async () => {},
+    },
+  });
+
+  const summary = await daemon.runOnce();
+  assert.equal(summary.accountsChecked, 1);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.results[0].reason, 'account_disabled');
+  assert.equal(probeCalls, 0);
+  assert.equal(launchCalls, 0);
 });

@@ -1372,10 +1372,33 @@ export async function cdpStatus(opts: { refreshSendAs?: boolean } = {}): Promise
     }
 
     const cfg = readGmailConfig();
-    let sendAs = Array.isArray(cfg.sendAs) ? cfg.sendAs : [];
-    let checkedAt = typeof cfg.sendAsCheckedAt === 'number' ? cfg.sendAsCheckedAt : null;
+    const scope = (await import('./config')).getGmailAccountScope();
+    const accountsMod = await import('./accounts');
+    const scopedRec = scope
+      ? accountsMod.listGmailAccounts().accounts.find((a) => a.port === scope.port) ?? null
+      : null;
+
+    const cachedEmail = scopedRec?.email ?? cfg.selfEmail ?? null;
+    const identityChanged = Boolean(
+      st.self && cachedEmail && st.self.trim().toLowerCase() !== cachedEmail.trim().toLowerCase(),
+    );
+
+    let sendAs = identityChanged
+      ? []
+      : Array.isArray(scopedRec?.sendAs)
+        ? scopedRec.sendAs
+        : Array.isArray(cfg.sendAs)
+          ? cfg.sendAs
+          : [];
+    let checkedAt = identityChanged
+      ? null
+      : typeof scopedRec?.sendAsCheckedAt === 'number'
+        ? scopedRec.sendAsCheckedAt
+        : typeof cfg.sendAsCheckedAt === 'number'
+          ? cfg.sendAsCheckedAt
+          : null;
     const ttl = sendAsTtlMs();
-    const stale = checkedAt === null || ttl === 0 || Date.now() - checkedAt > ttl;
+    const stale = identityChanged || checkedAt === null || ttl === 0 || Date.now() - checkedAt > ttl;
 
     if (st.loggedIn && ui === 'desktop' && (opts.refreshSendAs === true || stale)) {
       try {
@@ -1383,24 +1406,47 @@ export async function cdpStatus(opts: { refreshSendAs?: boolean } = {}): Promise
         if (fresh.length) {
           sendAs = fresh;
           checkedAt = Date.now();
-          writeGmailConfig({
-            sendAs: fresh,
-            defaultSendAs: fresh.find((r) => r.isDefault)?.email ?? null,
-            sendAsCheckedAt: checkedAt,
-          });
+          const defAlias = fresh.find((r) => r.isDefault)?.email ?? null;
+          if (scope) {
+            accountsMod.recordGmailAccountStatusByPort(scope.port, {
+              loggedIn: st.loggedIn,
+              email: st.self ?? null,
+              sendAs: fresh,
+              defaultSendAs: defAlias,
+              sendAsCheckedAt: checkedAt,
+            });
+          } else {
+            writeGmailConfig({
+              ...(st.self ? { selfEmail: st.self } : {}),
+              sendAs: fresh,
+              defaultSendAs: defAlias,
+              sendAsCheckedAt: checkedAt,
+            });
+          }
         }
       } catch {
         // A settings read that fails must never fail `gmail_status` — the cached
         // (or empty) value is still the honest answer, and `sendAsCheckedAt`
         // tells the caller how old it is.
       }
+    } else if (scope && st.self) {
+      accountsMod.recordGmailAccountStatusByPort(scope.port, {
+        loggedIn: st.loggedIn,
+        email: st.self,
+      });
+    } else if (identityChanged && st.self) {
+      writeGmailConfig({ selfEmail: st.self });
     }
+
+    const fallbackDefaultSendAs = identityChanged
+      ? null
+      : (scopedRec?.defaultSendAs ?? cfg.defaultSendAs ?? null);
 
     return {
       loggedIn: st.loggedIn,
       self: st.self ?? null,
       url: st.url,
-      defaultSendAs: sendAs.find((r) => r.isDefault)?.email ?? cfg.defaultSendAs ?? null,
+      defaultSendAs: sendAs.find((r) => r.isDefault)?.email ?? fallbackDefaultSendAs,
       sendAsCount: sendAs.length,
       sendAsCheckedAt: checkedAt,
       ui,

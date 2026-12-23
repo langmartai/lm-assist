@@ -155,6 +155,7 @@ export class GeminiAntigravitySyncDaemon {
     const results: WebCdpSyncAccountSummary[] = [];
 
     for (const acc of reg.accounts) {
+      if (acc.enabled === false) continue;
       const row: WebCdpSyncAccountSummary = {
         profile: acc.profile,
         port: acc.port,

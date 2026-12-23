@@ -17,13 +17,15 @@
  */
 
 import { keepSessionWarm, gmailSummary } from './cdp-client';
+import { listGmailAccounts } from './accounts';
+import { withGmailAccount } from './config';
 
 type Logger = (...a: unknown[]) => void;
 
 let started = false;
 let timer: NodeJS.Timeout | null = null;
 
-/** Start the keep-alive timer (idempotent). */
+/** Start the keep-alive timer (idempotent). Only checks enabled Gmail accounts. */
 export function startGmailKeepAlive(log: Logger = (...a) => console.error('[gm-keepalive]', ...a)): void {
   if (started) return;
   const min = Number(process.env.GMAIL_KEEPALIVE_MIN ?? '15');
@@ -34,30 +36,33 @@ export function startGmailKeepAlive(log: Logger = (...a) => console.error('[gm-k
   started = true;
   const intervalMs = Math.max(1, min) * 60_000;
 
-  let lastLoggedIn: boolean | null = null;
+  const lastLoggedInByProfile = new Map<string, boolean>();
   const tick = async () => {
-    try {
-      const r = await keepSessionWarm();
-      if (!r.loggedIn && lastLoggedIn !== false) {
-        log('WARNING: Gmail session is NOT logged in — re-run gmail_login to restore the connector.');
-      } else if (r.loggedIn && lastLoggedIn === false) {
-        log('Gmail session restored (logged in again).');
-      }
-      lastLoggedIn = r.loggedIn;
-      // The warm-up already navigated to #inbox, so the summary costs one extra
-      // page read on a page that is right there. This is what keeps checkedAt
-      // fresh without anyone asking: a cached summary nobody refreshes is just a
-      // stale number with a timestamp on it.
-      if (r.loggedIn) {
+    const enabledAccounts = listGmailAccounts().accounts.filter((a) => a.enabled);
+    if (enabledAccounts.length === 0) return;
+
+    for (const acc of enabledAccounts) {
+      await withGmailAccount({ port: acc.port, profile: acc.profile }, async () => {
         try {
-          await gmailSummary();
+          const r = await keepSessionWarm();
+          const prev = lastLoggedInByProfile.get(acc.profile);
+          if (!r.loggedIn && prev !== false) {
+            log(`WARNING: Gmail session (${acc.profile}) is NOT logged in — re-run gmail_login to restore.`);
+          } else if (r.loggedIn && prev === false) {
+            log(`Gmail session (${acc.profile}) restored (logged in again).`);
+          }
+          lastLoggedInByProfile.set(acc.profile, r.loggedIn);
+          if (r.loggedIn) {
+            try {
+              await gmailSummary();
+            } catch {
+              /* a summary refresh must never break the keep-alive */
+            }
+          }
         } catch {
-          /* a summary refresh must never break the keep-alive */
+          // Driver browser not reachable — stay quiet.
         }
-      }
-    } catch {
-      // Driver browser not reachable (not launched yet / closed). Nothing to
-      // keep warm — stay quiet; gmail_status will report it if asked.
+      });
     }
   };
 

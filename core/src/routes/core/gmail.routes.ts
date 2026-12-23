@@ -71,7 +71,15 @@
 
 import type { RouteHandler, RouteContext, ParsedRequest } from '../index';
 import * as os from 'os';
-import { gmailProvider, readGmailConfig, writeGmailConfig } from '../../gmail/config';
+import { gmailProvider, readGmailConfig, writeGmailConfig, withGmailAccount } from '../../gmail/config';
+import {
+  listGmailAccounts,
+  removeGmailAccount,
+  resolveGmailAccount,
+  setDefaultGmailAccount,
+  setGmailAccountEnabled,
+} from '../../gmail/accounts';
+import { httpGetJSON, sendCDP } from '../../utils/browser-control';
 import {
   cdpStatus,
   listThreads,
@@ -228,47 +236,207 @@ function resolveFormat(v: unknown): { format: MailFormat } | { error: string } {
 }
 
 export function createGmailRoutes(_ctx: RouteContext): RouteHandler[] {
-  // Start the session keep-alive once at Core boot (idempotent; quiet unless the
-  // session drops). Keeps the logged-in Google session from idle-expiring.
+  // Start the session keep-alive once at Core boot (idempotent; skips disabled accounts).
   startGmailKeepAlive();
   startGmailArrivalWatch();
-  return [
+
+  const extractAccountSelector = (req: ParsedRequest): { account?: string; profile?: string; port?: number } => {
+    const q = (req.query || {}) as Record<string, unknown>;
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawPort = q.port ?? b.port;
+    const portNum = rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== '' ? Number(rawPort) : NaN;
+    const account = typeof q.account === 'string' && q.account.trim()
+      ? q.account.trim()
+      : typeof b.account === 'string' && b.account.trim()
+        ? b.account.trim()
+        : undefined;
+    const profile = typeof q.profile === 'string' && q.profile.trim()
+      ? q.profile.trim()
+      : typeof b.profile === 'string' && b.profile.trim()
+        ? b.profile.trim()
+        : undefined;
+    return {
+      account,
+      profile,
+      port: Number.isFinite(portNum) && portNum > 0 ? Math.floor(portNum) : undefined,
+    };
+  };
+
+  const routes: RouteHandler[] = [
+    // GET /gmail/accounts?probe=1 — multi-account registry; skips live CDP probing for disabled accounts.
+    {
+      method: 'GET',
+      pattern: /^\/gmail\/accounts$/,
+      handler: async (req: ParsedRequest) => {
+        const q = req.query || {};
+        const probe = q.probe !== '0' && q.probe !== 'false';
+        const { defaultProfile, accounts } = listGmailAccounts();
+        if (!probe) {
+          return { success: true, data: { defaultProfile, accounts } };
+        }
+        const probed = await Promise.all(
+          accounts.map(async (acc) => {
+            if (!acc.enabled) {
+              return {
+                ...acc,
+                live: {
+                  reachable: false,
+                  loggedIn: false,
+                  reason: 'disabled',
+                  hint: 'Account is disabled (default off — not checked).',
+                },
+              };
+            }
+            try {
+              const st = await withGmailAccount({ port: acc.port, profile: acc.profile }, () => cdpStatus());
+              return {
+                ...acc,
+                email: st.self || acc.email,
+                defaultSendAs: st.defaultSendAs ?? acc.defaultSendAs ?? null,
+                live: {
+                  reachable: true,
+                  loggedIn: st.loggedIn,
+                  reason: st.loggedIn ? 'ok' : 'sign_in_required',
+                  ui: st.ui,
+                  hint: st.loggedIn ? null : 'Browser is open; finish Google sign-in.',
+                },
+              };
+            } catch (e) {
+              return {
+                ...acc,
+                live: {
+                  reachable: false,
+                  loggedIn: false,
+                  reason: 'browser_closed',
+                  hint: e instanceof Error ? e.message : String(e),
+                },
+              };
+            }
+          }),
+        );
+        return { success: true, data: { defaultProfile, accounts: probed } };
+      },
+    },
+
+    // POST /gmail/accounts/enabled { account | profile, enabled: boolean }
+    {
+      method: 'POST',
+      pattern: /^\/gmail\/accounts\/enabled$/,
+      handler: async (req: ParsedRequest) => {
+        const b = (req.body || {}) as Record<string, unknown>;
+        const key = (typeof b.account === 'string' ? b.account : typeof b.profile === 'string' ? b.profile : '').trim();
+        if (!key) return { success: false, error: 'account or profile is required', code: 'MISSING_ACCOUNT' };
+        if (typeof b.enabled !== 'boolean') {
+          return { success: false, error: 'enabled (boolean) is required', code: 'INVALID_ENABLED' };
+        }
+        const updated = setGmailAccountEnabled(key, b.enabled);
+        if (!updated) return { success: false, error: `Unknown Gmail account/profile "${key}"`, code: 'ACCOUNT_NOT_FOUND' };
+        return { success: true, data: { profile: updated.profile, enabled: updated.enabled, account: updated } };
+      },
+    },
+
+    // POST /gmail/accounts/default { account | profile }
+    {
+      method: 'POST',
+      pattern: /^\/gmail\/accounts\/default$/,
+      handler: async (req: ParsedRequest) => {
+        const b = (req.body || {}) as Record<string, unknown>;
+        const key = (typeof b.account === 'string' ? b.account : typeof b.profile === 'string' ? b.profile : '').trim();
+        if (!key) return { success: false, error: 'account or profile is required', code: 'MISSING_ACCOUNT' };
+        const updated = setDefaultGmailAccount(key);
+        if (!updated) return { success: false, error: `Unknown Gmail account/profile "${key}"`, code: 'ACCOUNT_NOT_FOUND' };
+        return { success: true, data: { defaultProfile: updated.profile, account: updated } };
+      },
+    },
+
+    // POST /gmail/accounts/remove { account | profile, closeBrowser?, deleteProfileDir? }
+    {
+      method: 'POST',
+      pattern: /^\/gmail\/accounts\/remove$/,
+      handler: async (req: ParsedRequest) => {
+        const b = (req.body || {}) as Record<string, unknown>;
+        const key = (typeof b.account === 'string' ? b.account : typeof b.profile === 'string' ? b.profile : '').trim();
+        if (!key) return { success: false, error: 'account or profile is required', code: 'MISSING_ACCOUNT' };
+        const closeBrowser = b.closeBrowser !== false;
+        const deleteProfileDir = b.deleteProfileDir === true;
+        const resolvedBefore = resolveGmailAccount({ account: key });
+        let browserClosed = false;
+        if (closeBrowser && resolvedBefore.ok && resolvedBefore.port) {
+          try {
+            const ver = await httpGetJSON<{ webSocketDebuggerUrl?: string }>(
+              `http://127.0.0.1:${resolvedBefore.port}/json/version`,
+              800,
+            );
+            if (ver?.webSocketDebuggerUrl) {
+              await sendCDP(ver.webSocketDebuggerUrl, 'Browser.close', {}, 2500).catch(() => undefined);
+              await new Promise((r) => setTimeout(r, 600));
+              browserClosed = true;
+            }
+          } catch {
+            // Already closed
+          }
+        }
+        const removed = removeGmailAccount(key, { deleteProfileDir });
+        if (!removed) return { success: false, error: `Unknown Gmail account/profile "${key}"`, code: 'ACCOUNT_NOT_FOUND' };
+        return {
+          success: true,
+          data: {
+            removed,
+            browserClosed,
+            profileDirDeleted: Boolean(removed.profileDirDeleted),
+          },
+        };
+      },
+    },
+
     // GET /gmail/status — provider + logged-in state + account.
     {
       method: 'GET',
       pattern: /^\/gmail\/status$/,
-      handler: async () => {
+      handler: async (req: ParsedRequest) => {
+        const sel = extractAccountSelector(req);
+        const resolved = resolveGmailAccount(sel);
+        if (!resolved.ok) {
+          return { success: false, error: resolved.message, code: resolved.code };
+        }
+        const watch = arrivalState();
+        if (!resolved.enabled) {
+          return {
+            success: true,
+            data: {
+              provider: gmailProvider(),
+              location: 'local',
+              host: os.hostname(),
+              backend: 'cdp-browser',
+              profile: resolved.profile,
+              port: resolved.port,
+              enabled: false,
+              disabled: true,
+              self: resolved.account?.email ?? null,
+              loggedIn: null,
+              browserRunning: false,
+              credentialOnDisk: gmailProfileHasCredential(),
+              needsAction: 'enable',
+              probeError: null,
+              defaultSendAs: resolved.account?.defaultSendAs ?? null,
+              sendAsCount: resolved.account?.sendAs?.length ?? 0,
+              sendAsCheckedAt: resolved.account?.sendAsCheckedAt ?? null,
+              ui: 'disabled',
+              watch,
+            },
+          };
+        }
         let loggedIn = false;
         let self: string | null = null;
         let defaultSendAs: string | null = null;
         let sendAsCount = 0;
         let sendAsCheckedAt: number | null = null;
         let ui: string = 'unknown';
-        // Surface the arrival watch UNCONDITIONALLY. A background loop nobody can
-        // observe is indistinguishable from one that silently died — and this is
-        // LOCAL state that needs no browser, so it must not be trapped behind the
-        // browser probe. MEASURED 2026-07-31: it was set inside the try after
-        // cdpStatus(), so on a node with no signed-in browser (117) it reported
-        // null — hiding the watch exactly when "is anything running?" is the
-        // question being asked.
-        const watch = arrivalState();
-        // 🔴 "no browser" and "not signed in" are DIFFERENT answers.
-        //
-        // MEASURED 2026-08-01: Core restarts kill the Gmail browser on Linux (Chrome
-        // is a child in Core's cgroup; Windows re-parents and survives). Both 117 and
-        // 123 then reported loggedIn:false — but 123's profile was fully
-        // authenticated and gmail_login restored it in SECONDS with no interaction.
-        // The credential had never gone anywhere; only the process had.
-        //
-        // Collapsing both into `loggedIn:false` tells an operator to go re-do a
-        // Google sign-in when all that was needed was a relaunch. So the probe
-        // failure is now reported as UNKNOWN (null), with `browserRunning` and
-        // `credentialOnDisk` saying which of the two it actually is.
         let browserRunning = false;
         let loggedInKnown = false;
         let probeError: string | null = null;
         try {
-          const s = await cdpStatus();
+          const s = await withGmailAccount({ port: resolved.port, profile: resolved.profile }, () => cdpStatus());
           browserRunning = true;
           loggedInKnown = true;
           loggedIn = s.loggedIn;
@@ -277,15 +445,13 @@ export function createGmailRoutes(_ctx: RouteContext): RouteHandler[] {
           sendAsCount = s.sendAsCount;
           sendAsCheckedAt = s.sendAsCheckedAt;
           ui = s.ui;
-          if (self) writeGmailConfig({ selfEmail: self });
+          if (self && resolved.account?.profile === listGmailAccounts().defaultProfile) {
+            writeGmailConfig({ selfEmail: self });
+          }
         } catch (e) {
           probeError = e instanceof Error ? e.message : String(e);
         }
-        // Does a persisted Google session exist for the driver profile? This is
-        // pure disk state, so it answers even with no browser at all — and it is
-        // what makes "just relaunch" distinguishable from "sign in again".
         const credentialOnDisk = gmailProfileHasCredential();
-        const cfg = readGmailConfig();
         return {
           success: true,
           data: {
@@ -293,13 +459,14 @@ export function createGmailRoutes(_ctx: RouteContext): RouteHandler[] {
             location: 'local',
             host: os.hostname(),
             backend: 'cdp-browser',
-            self: self ?? cfg.selfEmail ?? null,
-            // null = UNKNOWN (no browser to ask), NOT false. A caller that treats
-            // null as "signed out" will send a human to re-authenticate for nothing.
+            profile: resolved.profile,
+            port: resolved.port,
+            enabled: true,
+            disabled: false,
+            self: self ?? resolved.account?.email ?? null,
             loggedIn: loggedInKnown ? loggedIn : null,
             browserRunning,
             credentialOnDisk,
-            /** What to actually DO — so the caller does not have to infer it. */
             needsAction: loggedInKnown
               ? loggedIn
                 ? null
@@ -308,10 +475,7 @@ export function createGmailRoutes(_ctx: RouteContext): RouteHandler[] {
                 ? 'relaunch'
                 : 'sign-in',
             probeError,
-            // 🔴 MEASURED: the compose's hidden input[name="from"] is an ALIAS on
-            // this account, not `self`. Reporting only `self` would misdescribe
-            // every message the caller is about to send.
-            defaultSendAs: defaultSendAs ?? cfg.defaultSendAs ?? null,
+            defaultSendAs: defaultSendAs ?? resolved.account?.defaultSendAs ?? null,
             sendAsCount,
             sendAsCheckedAt,
             ui,
@@ -1250,16 +1414,26 @@ export function createGmailRoutes(_ctx: RouteContext): RouteHandler[] {
       },
     },
 
-    // POST /gmail/login { port?, headless?, profile? }
+    // POST /gmail/login { port?, headless?, profile?, account?, label?, enabled? }
     {
       method: 'POST',
       pattern: /^\/gmail\/login$/,
       handler: async (req: ParsedRequest) => {
-        const b = (req.body || {}) as { port?: number; headless?: boolean; profile?: string };
+        const b = (req.body || {}) as {
+          port?: number;
+          headless?: boolean;
+          profile?: string;
+          account?: string;
+          label?: string;
+          enabled?: boolean;
+        };
         const r = await gmailLogin({
           port: typeof b.port === 'number' ? b.port : undefined,
           headless: typeof b.headless === 'boolean' ? b.headless : undefined,
           profile: typeof b.profile === 'string' ? b.profile : undefined,
+          account: typeof b.account === 'string' ? b.account : undefined,
+          label: typeof b.label === 'string' ? b.label : undefined,
+          enabled: typeof b.enabled === 'boolean' ? b.enabled : undefined,
         });
         if (!r.ok) {
           return { success: false, error: r.message, code: r.code, hint: r.hint, installedBrowsers: r.installedBrowsers };
@@ -1268,12 +1442,17 @@ export function createGmailRoutes(_ctx: RouteContext): RouteHandler[] {
       },
     },
 
-    // GET /gmail/login/status?port=
+    // GET /gmail/login/status?port=&account=&profile=
     {
       method: 'GET',
       pattern: /^\/gmail\/login\/status$/,
       handler: async (req: ParsedRequest) => {
-        const port = req.query?.port ? clampInt(req.query.port, 9224, 1, 65535) : undefined;
+        const sel = extractAccountSelector(req);
+        let port = sel.port;
+        if (!port && (sel.account || sel.profile)) {
+          const resolved = resolveGmailAccount(sel);
+          if (resolved.ok) port = resolved.port;
+        }
         const r = await gmailLoginStatus(port ? { port } : {});
         if ('ok' in r && r.ok === false) {
           return { success: false, error: r.message, code: r.code };
@@ -1295,4 +1474,38 @@ export function createGmailRoutes(_ctx: RouteContext): RouteHandler[] {
       },
     },
   ];
+
+  const BYPASS_ACCOUNT_WRAP = [
+    /^\/gmail\/accounts/,
+    /^\/gmail\/login/,
+    /^\/gmail\/status$/,
+  ];
+
+  return routes.map((route): RouteHandler => {
+    const normalizedPath = route.pattern.source
+      .replace(/^\^/, '')
+      .replace(/\$$/, '')
+      .replace(/\\\//g, '/');
+    if (BYPASS_ACCOUNT_WRAP.some((rx) => rx.test(normalizedPath))) {
+      return route;
+    }
+    return {
+      ...route,
+      handler: async (req, api) => {
+        const sel = extractAccountSelector(req);
+        const resolved = resolveGmailAccount(sel);
+        if (!resolved.ok) {
+          return { success: false, error: resolved.message, code: resolved.code };
+        }
+        if (!resolved.enabled) {
+          return {
+            success: false,
+            code: 'ACCOUNT_DISABLED',
+            error: `Gmail account "${resolved.profile}" is disabled (default off). Enable it in the Gmail UI or via POST /gmail/accounts/enabled before checking or using it.`,
+          };
+        }
+        return withGmailAccount({ port: resolved.port, profile: resolved.profile }, () => route.handler(req, api));
+      },
+    };
+  });
 }

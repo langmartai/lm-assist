@@ -70,6 +70,7 @@ interface GeminiAccountRow {
   email: string | null;
   label: string | null;
   profileDir: string;
+  enabled?: boolean;
   autoOpen?: boolean;
   isDefault: boolean;
   existsOnDisk: boolean;
@@ -243,6 +244,30 @@ export default function GeminiPage() {
         setError(json.error?.message || 'Failed to update auto-restore setting');
       } else {
         setNotice(`Auto-restore Chrome ${nextAutoOpen ? 'enabled' : 'disabled'} for ${profile}.`);
+        await loadAll();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleEnabled = async (profile: string, nextEnabled: boolean) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await workerFetch(`${apiBase}/gemini-web/browser/accounts/enabled`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile, enabled: nextEnabled }),
+      });
+      const json = await res.json();
+      if (!json.success) {
+        setError(json.error?.message || 'Failed to update account active state');
+      } else {
+        setNotice(`Gemini account ${profile} ${nextEnabled ? 'activated' : 'disabled (will not be checked or auto-restored)'}.`);
         await loadAll();
       }
     } catch (err) {
@@ -503,8 +528,9 @@ export default function GeminiPage() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {accounts.map((acc) => {
                 const active = acc.port === cdpPort;
-                const signedIn = Boolean(acc.live?.loggedIn);
-                const reachable = Boolean(acc.live?.reachable);
+                const isEnabled = acc.enabled !== false;
+                const signedIn = isEnabled && Boolean(acc.live?.loggedIn);
+                const reachable = isEnabled && Boolean(acc.live?.reachable);
                 return (
                   <div
                     key={acc.profile}
@@ -518,6 +544,7 @@ export default function GeminiPage() {
                       borderRadius: 'var(--radius-md)',
                       border: `1px solid ${active ? 'var(--color-accent)' : 'var(--color-border-default)'}`,
                       background: active ? 'var(--color-bg-elevated)' : 'transparent',
+                      opacity: isEnabled ? 1 : 0.65,
                       cursor: active ? 'default' : 'pointer',
                       fontSize: 12,
                     }}
@@ -536,16 +563,32 @@ export default function GeminiPage() {
                     {acc.isDefault && <span className="badge" style={{ fontSize: 10 }}>default</span>}
                     <span
                       style={{
-                        color: signedIn
-                          ? 'var(--color-status-green)'
-                          : reachable
-                            ? 'var(--color-status-amber, #f59e0b)'
-                            : 'var(--color-text-secondary)',
+                        color: !isEnabled
+                          ? 'var(--color-text-secondary)'
+                          : signedIn
+                            ? 'var(--color-status-green)'
+                            : reachable
+                              ? 'var(--color-status-amber, #f59e0b)'
+                              : 'var(--color-text-secondary)',
                       }}
                     >
-                      {signedIn ? 'Signed in' : reachable ? (acc.live?.reason || 'Sign-in needed') : 'Browser closed'}
+                      {!isEnabled ? 'Disabled (not checked)' : signedIn ? 'Signed in' : reachable ? (acc.live?.reason || 'Sign-in needed') : 'Browser closed'}
                     </span>
                     <div style={{ flex: 1 }} />
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      style={{
+                        color: isEnabled ? 'var(--color-status-green)' : 'var(--color-text-secondary)',
+                      }}
+                      disabled={busy}
+                      title="Enable or disable checking, syncing, and auto-restoring this account"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleEnabled(acc.profile, !isEnabled);
+                      }}
+                    >
+                      {isEnabled ? 'Active: On' : 'Active: Off'}
+                    </button>
                     <button
                       className={active ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
                       disabled={busy || active}

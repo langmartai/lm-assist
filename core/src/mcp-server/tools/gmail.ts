@@ -54,10 +54,15 @@ import { ok, err, workerGet, workerGetLong, workerPost, workerPostLong, workerPo
 export const gmailStatusToolDef = {
   name: 'gmail_status',
   description:
-    'Gmail connector status on this node: provider, driver-browser login state, signed-in address. ' +
+    'Gmail connector status on this node: provider, active/disabled state, driver-browser login state, signed-in address. ' +
     'If loggedIn is false, run gmail_login. Read-only.',
   annotations: { readOnlyHint: true },
-  inputSchema: { type: 'object' as const, properties: {} },
+  inputSchema: {
+    type: 'object' as const,
+    properties: {
+      account: { type: 'string' as const, description: 'Optional account profile, email, label, or port.' },
+    },
+  },
 };
 
 export const gmailSummaryToolDef = {
@@ -73,6 +78,7 @@ export const gmailSummaryToolDef = {
   inputSchema: {
     type: 'object' as const,
     properties: {
+      account: { type: 'string' as const, description: 'Optional account profile, email, label, or port.' },
       refresh: {
         type: 'boolean' as const,
         description: 'Drive the live page instead of returning the cached read. Slower; use when freshness matters.',
@@ -153,14 +159,17 @@ export const gmailLoginToolDef = {
     'Launch a Chrome at mail.google.com on THIS node so the user can sign in (Google account + 2FA). ' +
     'Trigger words: "log in to Gmail", "connect Gmail". One-time — the session persists in a dedicated ' +
     'profile. ADMIN: launches a real browser. An already-authenticated profile returns loggedIn:true; ' +
-    'otherwise a window opens, then poll gmail_status. Debug port 9224; headed is required to sign in.',
+    'otherwise a window opens, then poll gmail_status. Debug port 9224 (or 9240+ for extra profiles).',
   annotations: { readOnlyHint: false, destructiveHint: true },
   inputSchema: {
     type: 'object' as const,
     properties: {
-      port: { type: 'number', description: 'Debug port (default 9224).' },
+      port: { type: 'number', description: 'Debug port (default auto-allocated: 9224 primary, 9240+ extra).' },
       headless: { type: 'boolean', description: 'No window (default false).' },
       profile: { type: 'string', description: "Persistent profile name (default 'gmail')." },
+      account: { type: 'string', description: 'Optional account selector.' },
+      label: { type: 'string', description: 'Optional human label.' },
+      enabled: { type: 'boolean', description: 'Active state (default false).' },
     },
   },
 };
@@ -176,6 +185,7 @@ export const gmailListThreadsToolDef = {
   inputSchema: {
     type: 'object' as const,
     properties: {
+      account: { type: 'string', description: 'Optional account profile, email, label, or port.' },
       limit: { type: 'number', description: 'Default 25, max 100.' },
       label: { type: 'string', description: "Mailbox/label (default 'inbox'), e.g. 'Sent', 'Starred'." },
     },
@@ -192,6 +202,7 @@ export const gmailReadThreadToolDef = {
   inputSchema: {
     type: 'object' as const,
     properties: {
+      account: { type: 'string', description: 'Optional account profile, email, label, or port.' },
       threadId: { type: 'string', description: 'Thread id from a list/search result.' },
       full: {
         type: 'boolean',
@@ -215,6 +226,7 @@ export const gmailSearchToolDef = {
   inputSchema: {
     type: 'object' as const,
     properties: {
+      account: { type: 'string', description: 'Optional account profile, email, label, or port.' },
       query: { type: 'string', description: 'Gmail query, e.g. "from:bob is:unread".' },
       limit: { type: 'number', description: 'Default 25, max 100.' },
     },
@@ -920,24 +932,32 @@ function fmtSyncStatus(d: SyncStatusOut): string {
 
 // ─── handlers ────────────────────────────────────────────────────────────────
 
-async function handleStatus(): Promise<McpToolResult> {
+async function handleStatus(args: Record<string, unknown> = {}): Promise<McpToolResult> {
   try {
+    const q = new URLSearchParams();
+    if (typeof args.account === 'string' && args.account.trim()) q.set('account', args.account.trim());
     const d = await workerGet<{
-      provider: string; host: string; self: string | null; loggedIn: boolean; backend: string;
+      provider: string; host: string; self: string | null; loggedIn: boolean | null; backend: string;
+      profile?: string; port?: number; enabled?: boolean; disabled?: boolean;
       defaultSendAs?: string | null; sendAsCount?: number; ui?: string;
-    }>('/gmail/status');
+    }>(`/gmail/status${q.toString() ? `?${q}` : ''}`);
     // `sendAs` is reported separately from `account` on purpose: MEASURED, the
     // compose opens as an ALIAS, not as the signed-in address, so collapsing the
     // two would tell the caller the wrong thing about every message they send.
     const lines = [
-      `Gmail connector on ${d.host}`,
+      `Gmail connector on ${d.host}${d.profile ? ` (profile=${d.profile}, port=${d.port ?? '?'})` : ''}`,
       `  provider:  ${d.provider} (${d.backend})`,
+      `  active:    ${d.enabled === false || d.disabled ? 'OFF (disabled — not checked)' : 'ON'}`,
       `  loggedIn:  ${d.loggedIn}`,
       `  account:   ${d.self || '(unknown)'}`,
       `  sends as:  ${d.defaultSendAs || '(unknown)'}${d.sendAsCount ? ` (${d.sendAsCount} identities — gmail_aliases)` : ''}`,
     ];
-    if (d.ui && d.ui !== 'desktop') lines.push(`  UI:        ${d.ui} — reads/writes will refuse (MOBILE_UI)`);
-    if (!d.loggedIn) lines.push('', 'Not logged in — run gmail_login and finish the Google sign-in in the browser window.');
+    if (d.enabled === false || d.disabled) {
+      lines.push('', 'Account is disabled (default off). Enable it in the Gmail Web UI or POST /gmail/accounts/enabled before checking.');
+    } else {
+      if (d.ui && d.ui !== 'desktop') lines.push(`  UI:        ${d.ui} — reads/writes will refuse (MOBILE_UI)`);
+      if (!d.loggedIn) lines.push('', 'Not logged in — run gmail_login and finish the Google sign-in in the browser window.');
+    }
     return ok(lines.join('\n'));
   } catch (e) {
     return err(e instanceof Error ? e.message : String(e));
@@ -960,6 +980,9 @@ async function handleLogin(args: Record<string, unknown>): Promise<McpToolResult
     if (args.port !== undefined) body.port = Number(args.port);
     if (typeof args.headless === 'boolean') body.headless = args.headless;
     if (typeof args.profile === 'string') body.profile = args.profile;
+    if (typeof args.account === 'string' && args.account.trim()) body.account = args.account.trim();
+    if (typeof args.label === 'string' && args.label.trim()) body.label = args.label.trim();
+    if (typeof args.enabled === 'boolean') body.enabled = args.enabled;
     const resp = await workerPostRaw('/gmail/login', body);
     if (resp.success === false) {
       const bits = [`Gmail login failed: ${String(resp.error || 'unknown error')}`];
@@ -986,6 +1009,7 @@ async function handleLogin(args: Record<string, unknown>): Promise<McpToolResult
 async function handleListThreads(args: Record<string, unknown>): Promise<McpToolResult> {
   try {
     const q = new URLSearchParams();
+    if (typeof args.account === 'string' && args.account.trim()) q.set('account', args.account.trim());
     if (typeof args.limit === 'number') q.set('limit', String(args.limit));
     if (typeof args.label === 'string' && args.label.trim()) q.set('label', args.label.trim());
     const d = await workerGet<{ label: string; count: number; limit: number; threads: ThreadRow[] }>(
@@ -1005,6 +1029,7 @@ async function handleReadThread(args: Record<string, unknown>): Promise<McpToolR
   const full = boolArg(args.full);
   try {
     const q = new URLSearchParams({ id: threadId });
+    if (typeof args.account === 'string' && args.account.trim()) q.set('account', args.account.trim());
     if (full === false) q.set('full', 'false');
     const d = await workerGet<{
       threadId: string;
@@ -1039,6 +1064,7 @@ async function handleSearch(args: Record<string, unknown>): Promise<McpToolResul
   if (!query) return err('query is required, e.g. "from:bob is:unread".');
   try {
     const q = new URLSearchParams({ q: query });
+    if (typeof args.account === 'string' && args.account.trim()) q.set('account', args.account.trim());
     if (typeof args.limit === 'number') q.set('limit', String(args.limit));
     const d = await workerGet<{ query: string; count: number; limit: number; threads: ThreadRow[] }>(`/gmail/search?${q}`);
     const more = d.count >= d.limit ? ` (capped at limit=${d.limit})` : '';
@@ -1178,12 +1204,15 @@ function ageLabel(ms: number): string {
 
 async function handleSummary(args: Record<string, unknown>): Promise<McpToolResult> {
   try {
+    const acc = typeof args.account === 'string' && args.account.trim() ? args.account.trim() : '';
     const win = typeof args.window === 'string' ? args.window.trim() : '';
     if (win) {
+      const qs = new URLSearchParams({ window: win });
+      if (acc) qs.set('account', acc);
       const w = await workerGet<{
         window: string; threads: number; unread: number; undated: number;
         covered: boolean; lastSyncAt: number | null; note: string | null;
-      }>(`/gmail/summary?window=${encodeURIComponent(win)}`);
+      }>(`/gmail/summary?${qs}`);
       const lines = [
         `Gmail — ${w.window}: ${w.threads.toLocaleString('en-US')} thread(s), ${w.unread.toLocaleString('en-US')} unread`,
         `  from the local cache${w.lastSyncAt ? `, last synced ${ageLabel(Date.now() - w.lastSyncAt)} ago` : ' (never synced)'}`,
@@ -1192,8 +1221,10 @@ async function handleSummary(args: Record<string, unknown>): Promise<McpToolResu
       if (!w.covered) lines.push(`  ⚠️ ${w.note}`);
       return ok(lines.join('\n'));
     }
-    const q = boolArg(args.refresh) === true ? '?refresh=true' : '';
-    const d = await workerGet<SummaryShape>(`/gmail/summary${q}`);
+    const qs = new URLSearchParams();
+    if (boolArg(args.refresh) === true) qs.set('refresh', 'true');
+    if (acc) qs.set('account', acc);
+    const d = await workerGet<SummaryShape>(`/gmail/summary${qs.toString() ? `?${qs}` : ''}`);
     const n = (v: number | null | undefined) => (typeof v === 'number' ? v.toLocaleString('en-US') : '?');
     const lines = [
       `Gmail — ${d.account || '(unknown account)'}${d.aliases ? `  (${d.aliases} send-as identities` + (d.defaultSendAs ? `, default ${d.defaultSendAs}` : '') + ')' : ''}`,
@@ -1819,7 +1850,7 @@ async function handleMoveTo(args: Record<string, unknown>): Promise<McpToolResul
 }
 
 export const GMAIL_HANDLERS: Record<string, (args: Record<string, unknown>) => Promise<McpToolResult>> = {
-  gmail_status: () => handleStatus(),
+  gmail_status: handleStatus,
   gmail_login: handleLogin,
   gmail_list_threads: handleListThreads,
   gmail_read_thread: handleReadThread,

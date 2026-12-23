@@ -43,6 +43,8 @@ export interface GeminiWebAccountRecord {
   profileDir: string;
   lastCheckedAt: string | null;
   lastLoggedIn: boolean;
+  /** Whether this account is active (checked, synced, and auto-opened). Default true when omitted. */
+  enabled?: boolean;
   /** Whether Core should auto-open this Chrome profile on boot (default true when omitted). */
   autoOpen?: boolean;
   createdAt: string;
@@ -88,6 +90,7 @@ export function loadGeminiAccountsRegistry(): GeminiAccountsRegistry {
                 : geminiProfileDirPath(profile),
               lastCheckedAt: typeof a.lastCheckedAt === 'string' ? a.lastCheckedAt : null,
               lastLoggedIn: Boolean(a.lastLoggedIn),
+              ...(typeof a.enabled === 'boolean' ? { enabled: a.enabled } : {}),
               ...(typeof a.autoOpen === 'boolean' ? { autoOpen: a.autoOpen } : {}),
               createdAt: typeof a.createdAt === 'string' ? a.createdAt : new Date().toISOString(),
             };
@@ -203,6 +206,7 @@ export function listGeminiAccounts(): {
     purposeDefaults,
     accounts: accounts.map((a) => ({
       ...a,
+      enabled: a.enabled !== false,
       autoOpen: a.autoOpen !== false,
       isDefault: defaultProfile !== null && a.profile.toLowerCase() === defaultProfile.toLowerCase(),
       purposes: purposesByProfile.get(a.profile.toLowerCase()) || [],
@@ -234,6 +238,7 @@ export function upsertGeminiAccount(input: {
   label?: string | null;
   lastLoggedIn?: boolean;
   lastCheckedAt?: string | null;
+  enabled?: boolean;
   autoOpen?: boolean;
   makeDefault?: boolean;
 }): GeminiWebAccountRecord {
@@ -247,6 +252,8 @@ export function upsertGeminiAccount(input: {
       : undefined;
   const port = explicitPort ?? existing?.port ?? allocateGeminiPort(reg.accounts);
 
+  const enabledVal =
+    input.enabled !== undefined ? input.enabled : existing?.enabled;
   const autoOpenVal =
     input.autoOpen !== undefined ? input.autoOpen : existing?.autoOpen;
   const record: GeminiWebAccountRecord = {
@@ -257,6 +264,7 @@ export function upsertGeminiAccount(input: {
     profileDir: existing?.profileDir ?? geminiProfileDirPath(profile),
     lastCheckedAt: input.lastCheckedAt !== undefined ? input.lastCheckedAt : (existing?.lastCheckedAt ?? null),
     lastLoggedIn: input.lastLoggedIn !== undefined ? input.lastLoggedIn : (existing?.lastLoggedIn ?? false),
+    ...(typeof enabledVal === 'boolean' ? { enabled: enabledVal } : {}),
     ...(typeof autoOpenVal === 'boolean' ? { autoOpen: autoOpenVal } : {}),
     createdAt: existing?.createdAt ?? new Date().toISOString(),
   };
@@ -333,7 +341,33 @@ export function setGeminiAccountAutoOpen(key: string, autoOpen: boolean): Gemini
     profileDir: match.profileDir,
     lastCheckedAt: match.lastCheckedAt,
     lastLoggedIn: match.lastLoggedIn,
+    enabled: match.enabled !== false,
     autoOpen: Boolean(autoOpen),
+    createdAt: match.createdAt,
+  };
+  if (idx >= 0) reg.accounts[idx] = updated;
+  else reg.accounts.push(updated);
+  saveGeminiAccountsRegistry(reg);
+  return updated;
+}
+
+/** Enable or disable a Gemini Web account. Disabled accounts are skipped by probing, sync, and auto-open. */
+export function setGeminiAccountEnabled(key: string, enabled: boolean): GeminiWebAccountRecord | null {
+  const reg = loadGeminiAccountsRegistry();
+  const merged = listGeminiAccounts().accounts;
+  const match = findAccount(merged, key);
+  if (!match) return null;
+  const idx = reg.accounts.findIndex((a) => a.profile.toLowerCase() === match.profile.toLowerCase());
+  const updated: GeminiWebAccountRecord = {
+    profile: match.profile,
+    port: match.port,
+    email: match.email,
+    label: match.label,
+    profileDir: match.profileDir,
+    lastCheckedAt: match.lastCheckedAt,
+    lastLoggedIn: match.lastLoggedIn,
+    enabled: Boolean(enabled),
+    autoOpen: match.autoOpen !== false,
     createdAt: match.createdAt,
   };
   if (idx >= 0) reg.accounts[idx] = updated;

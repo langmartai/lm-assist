@@ -29,6 +29,24 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+export interface GmailAccountScope {
+  port: number;
+  profile: string;
+}
+
+const gmailAccountAls = new AsyncLocalStorage<GmailAccountScope>();
+
+/** Run `fn` with all Gmail CDP calls scoped to a specific account port/profile. */
+export function withGmailAccount<T>(scope: GmailAccountScope, fn: () => T): T {
+  return gmailAccountAls.run(scope, fn);
+}
+
+/** Return the active scoped Gmail account (if inside `withGmailAccount`), else null. */
+export function getGmailAccountScope(): GmailAccountScope | null {
+  return gmailAccountAls.getStore() ?? null;
+}
 
 // Mirror the dev/prod split used by connectors.ts / hub config: a build that
 // runs from the repo (not node_modules) talks to the dev files.
@@ -179,7 +197,20 @@ export function readGmailConfig(): GmailConfig {
 
 /** Merge `patch` into the saved config and persist (0600). Returns the merged config. */
 export function writeGmailConfig(patch: Partial<GmailConfig>): GmailConfig {
-  const next = { ...readGmailConfig(), ...patch };
+  const prev = readGmailConfig();
+  const selfChanged =
+    Boolean(
+      patch.selfEmail &&
+        prev.selfEmail &&
+        patch.selfEmail.trim().toLowerCase() !== prev.selfEmail.trim().toLowerCase(),
+    );
+  const next: GmailConfig = {
+    ...prev,
+    ...(selfChanged && patch.sendAs === undefined
+      ? { sendAs: undefined, defaultSendAs: null, sendAsCheckedAt: undefined }
+      : {}),
+    ...patch,
+  };
   fs.mkdirSync(LM_DIR, { recursive: true });
   fs.writeFileSync(GM_CONFIG_FILE, JSON.stringify(next, null, 2), { mode: 0o600 });
   return next;
@@ -246,6 +277,10 @@ export function gmailProvider(): string {
  * browser exposes).
  */
 export function resolveCdpBase(): string {
+  const scoped = gmailAccountAls.getStore();
+  if (scoped && Number.isFinite(scoped.port) && scoped.port > 0) {
+    return `http://localhost:${Math.floor(scoped.port)}`;
+  }
   if (process.env.GMAIL_CDP_URL) return String(process.env.GMAIL_CDP_URL).replace(/\/+$/, '');
   const port = process.env.GMAIL_CDP_PORT || String(DEFAULT_LOGIN_PORT);
   return `http://localhost:${port}`;

@@ -25,6 +25,7 @@ import {
   resolveGeminiAccountPort,
   setDefaultGeminiAccount,
   setGeminiAccountAutoOpen,
+  setGeminiAccountEnabled,
   setGeminiPurposeDefault,
 } from './gemini-web-accounts';
 import {
@@ -1401,6 +1402,7 @@ export const GEMINI_WEB_WRITE_ACTIONS = [
   'login',
   'set-default',
   'set-auto-open',
+  'set-enabled',
   'remove-account',
   'install-idle-banner',
   'send',
@@ -1676,6 +1678,20 @@ export async function geminiWebCdpAction(
     }
     const probed = await Promise.all(
       accounts.map(async (acc) => {
+        if (acc.enabled === false) {
+          return attachCachedUsage({
+            ...acc,
+            live: {
+              reachable: false,
+              loggedIn: false,
+              reason: 'disabled',
+              policyName: null,
+              modelCount: null,
+              pageUrl: null,
+              hint: 'Account is disabled (not checked).',
+            },
+          });
+        }
         const status = await geminiWebLoginStatus(acc.port);
         return attachCachedUsage({
           ...acc,
@@ -1718,6 +1734,16 @@ export async function geminiWebCdpAction(
     const updated = setGeminiAccountAutoOpen(key, params.autoOpen);
     if (!updated) return { ok: false, code: 'ACCOUNT_NOT_FOUND', message: `Unknown Gemini Web account/profile "${key}"` };
     return { ok: true, data: { profile: updated.profile, autoOpen: updated.autoOpen !== false, account: updated } };
+  }
+  if (action === 'set-enabled') {
+    const key = account || profile || '';
+    if (!key.trim()) return { ok: false, code: 'MISSING_ACCOUNT', message: 'account or profile is required' };
+    if (typeof params.enabled !== 'boolean') {
+      return { ok: false, code: 'INVALID_ENABLED', message: 'enabled (boolean) is required' };
+    }
+    const updated = setGeminiAccountEnabled(key, params.enabled);
+    if (!updated) return { ok: false, code: 'ACCOUNT_NOT_FOUND', message: `Unknown Gemini Web account/profile "${key}"` };
+    return { ok: true, data: { profile: updated.profile, enabled: updated.enabled !== false, account: updated } };
   }
   if (action === 'remove-account') {
     const key = account || profile || '';

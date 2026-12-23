@@ -267,6 +267,11 @@ export class GeminiWebAutoStartDaemon {
     for (let i = 0; i < accounts.length; i++) {
       const acc = accounts[i];
       const profileKey = acc.profile.toLowerCase();
+      if (acc.enabled === false) {
+        skipped += 1;
+        results.push({ profile: acc.profile, port: acc.port, status: 'skipped', reason: 'account_disabled' });
+        continue;
+      }
       if (acc.autoOpen === false) {
         skipped += 1;
         results.push({ profile: acc.profile, port: acc.port, status: 'skipped', reason: 'disabled' });

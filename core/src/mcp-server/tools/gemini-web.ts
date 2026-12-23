@@ -101,6 +101,7 @@ export const geminiWebMutateToolDef = {
       port: { type: 'number', description: 'CDP port override.' },
       profile: { type: 'string', description: 'Login profile name.' },
       label: { type: 'string', description: 'Optional display label when adding/logging in an account.' },
+      enabled: { type: 'boolean', description: 'Enable/disable checking, syncing, and auto-restoring this account (set-enabled).' },
       autoOpen: { type: 'boolean', description: 'Enable/disable auto-open & auto-restore watchdog for this account.' },
       deleteProfileDir: { type: 'boolean', description: 'For remove-account: also delete Chrome profile directory on disk.' },
       closeBrowser: { type: 'boolean', description: 'For remove-account: close running Chrome window (default true).' },
@@ -192,6 +193,8 @@ export async function handleGeminiWebMutate(args: Record<string, unknown>): Prom
       return postRaw('/gemini-web/browser/accounts/default', pickDefined(args, ['account', 'profile']));
     case 'set-auto-open':
       return postRaw('/gemini-web/browser/accounts/auto-open', pickDefined(args, ['account', 'profile', 'autoOpen']));
+    case 'set-enabled':
+      return postRaw('/gemini-web/browser/accounts/enabled', pickDefined(args, ['account', 'profile', 'enabled']));
     case 'remove-account':
       return postRaw('/gemini-web/browser/accounts/remove', pickDefined(args, ['account', 'profile', 'deleteProfileDir', 'closeBrowser']));
     case 'install-idle-banner':

@@ -31,6 +31,7 @@ import {
   Bot,
   Cloud,
   Rocket,
+  Mail,
 } from 'lucide-react';
 import { useExperiment } from '@/hooks/useExperiment';
 import { usePlatform } from '@/hooks/usePlatform';
@@ -58,6 +59,7 @@ const baseNavItems = [
   { href: '/cowork', icon: Sparkles, label: 'Cowork' },
   { href: '/colab', icon: Cloud, label: 'Colab' },
   { href: '/gemini', icon: Sparkles, label: 'Gemini' },
+  { href: '/gmail', icon: Mail, label: 'Gmail' },
   { href: '/antigravity', icon: Rocket, label: 'Antigravity' },
   { href: '/skills', icon: Zap, label: 'Skills' },
   { href: '/assist-resources', icon: Compass, label: 'Assist Resources' },

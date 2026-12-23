@@ -846,6 +846,15 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
       },
     },
     {
+      method: 'POST',
+      pattern: /^\/gemini-web\/browser\/accounts\/enabled$/,
+      handler: async (req) => {
+        const out = actionResult(await geminiWebCdpAction('set-enabled', (req.body || {}) as Record<string, unknown>));
+        invalidateGeminiPeerCache();
+        return out;
+      },
+    },
+    {
       method: 'GET',
       pattern: /^\/gemini-web\/browser\/auto-open\/status$/,
       handler: async () => {

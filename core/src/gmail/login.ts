@@ -42,6 +42,12 @@ import {
   type CDPTarget,
 } from '../utils/browser-control';
 import { GM_DATA_DIR, DEFAULT_LOGIN_PORT, headlessUa } from './config';
+import {
+  recordGmailAccountStatusByPort,
+  resolveGmailAccount,
+  sanitizeGmailProfile,
+  upsertGmailAccount,
+} from './accounts';
 
 const GMAIL_URL = 'https://mail.google.com/mail/u/0/';
 /** How long gmailLogin waits for the mail UI to appear. */
@@ -164,12 +170,18 @@ async function waitForPage(
 // ─── public API ──────────────────────────────────────────────────────────────
 
 export interface GmailLoginOptions {
-  /** Debug port for the launched browser (default 9224). */
+  /** Debug port for the launched browser (auto-allocated per profile when omitted). */
   port?: number;
   /** Headed (default) is required for the user to log in / solve 2FA. */
   headless?: boolean;
   /** Stable persistent-profile name (default 'gmail'). */
   profile?: string;
+  /** Account email/profile/label selector (alias for profile). */
+  account?: string;
+  /** Optional human-friendly label for this account. */
+  label?: string;
+  /** Whether to activate this account immediately (default false for new Gmail accounts). */
+  enabled?: boolean;
 }
 
 /**
@@ -180,9 +192,33 @@ export interface GmailLoginOptions {
 export async function gmailLogin(
   opts: GmailLoginOptions = {},
 ): Promise<GmailLoginResult | GmailLoginError> {
-  const port = opts.port ?? DEFAULT_LOGIN_PORT;
+  const requestedKey = (opts.account || opts.profile || '').trim();
+  let profile = sanitizeGmailProfile(requestedKey || 'gmail');
+  let port = opts.port;
+
+  if (requestedKey) {
+    const resolved = resolveGmailAccount({ account: requestedKey });
+    if (resolved.ok) {
+      profile = resolved.profile;
+      if (!port) port = resolved.port;
+    }
+  } else if (!port) {
+    const resolved = resolveGmailAccount();
+    if (resolved.ok) {
+      profile = resolved.profile;
+      port = resolved.port;
+    }
+  }
+
+  const record = upsertGmailAccount({
+    profile,
+    port,
+    ...(opts.label !== undefined ? { label: opts.label } : {}),
+    ...(typeof opts.enabled === 'boolean' ? { enabled: opts.enabled } : {}),
+  });
+  port = record.port;
   const headless = opts.headless ?? false;
-  const profileDir = profileDirFor(opts.profile || 'gmail');
+  const profileDir = record.profileDir || profileDirFor(profile);
 
   // Headless MUST carry a normal UA or Google degrades the sign-in flow.
   const extraArgs = headless ? [`--user-agent=${headlessUa()}`] : undefined;
@@ -224,6 +260,13 @@ export async function gmailLogin(
         await sleep(1000);
       }
       const self = loggedIn ? ((await evalValue<string | null>(session, JS_SELF)) ?? null) : null;
+      upsertGmailAccount({
+        profile,
+        port,
+        ...(self ? { email: self } : {}),
+        lastLoggedIn: loggedIn,
+        lastCheckedAt: new Date().toISOString(),
+      });
 
       const base: GmailLoginResult = { ok: true, pid: launch.pid, port, cdpUrl, profileDir, loggedIn, self };
       if (loggedIn) return base;
@@ -266,6 +309,7 @@ export async function gmailLoginStatus(
     await session.send('Runtime.enable').catch(() => undefined);
     const loggedIn = !!(await evalValue<boolean>(session, JS_LOGGED_IN));
     const self = loggedIn ? ((await evalValue<string | null>(session, JS_SELF)) ?? null) : null;
+    recordGmailAccountStatusByPort(port, { loggedIn, ...(self ? { email: self } : {}) });
     if (loggedIn) return { loggedIn: true, self };
     return { loggedIn: false, note: 'Not logged in yet — finish the Google account + 2FA login in the open browser, then retry.' };
   } catch (e) {

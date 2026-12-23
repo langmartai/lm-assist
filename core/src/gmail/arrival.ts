@@ -29,7 +29,8 @@
  */
 
 import WebSocket from 'ws';
-import { resolveCdpBase } from './config';
+import { resolveCdpBase, withGmailAccount } from './config';
+import { listGmailAccounts } from './accounts';
 import { gmailSummary, syncWindow } from './cdp-client';
 
 type Logger = (...a: unknown[]) => void;
@@ -271,7 +272,17 @@ function scheduleReconnect(): void {
 }
 
 async function connect(): Promise<void> {
-  const base = resolveCdpBase();
+  const { defaultProfile, accounts } = listGmailAccounts();
+  const enabledAccounts = accounts.filter((a) => a.enabled);
+  if (enabledAccounts.length === 0) {
+    state.connected = false;
+    state.lastError = 'No Gmail account enabled (default off).';
+    return;
+  }
+  const active =
+    (defaultProfile ? enabledAccounts.find((a) => a.profile.toLowerCase() === defaultProfile.toLowerCase()) : null) ||
+    enabledAccounts[0];
+  const base = withGmailAccount({ port: active.port, profile: active.profile }, () => resolveCdpBase());
   const list = (await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(8000) }).then((r) => r.json())) as Array<{
     type: string;
     url?: string;
