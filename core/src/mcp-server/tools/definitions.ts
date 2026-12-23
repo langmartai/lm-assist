@@ -209,7 +209,7 @@ export const listProjectsToolDef = {
   name: 'list_projects',
   description:
     'List local projects (codebases / git & GitHub repos / directories) on this node, ' +
-    'combining directories with indexed local code sessions AND local git/GitHub checkouts ' +
+    'combining directories with indexed Claude Code sessions AND local git/GitHub checkouts ' +
     'discovered under configured CWD roots (LM_ASSIST_CWD_ROOTS, <dataDir>/cwd-roots), ' +
     '<dataDir>/github-workdirs, common workspace folders under the home directory, and ' +
     'C:\\home on Windows. Sorted by most-recent activity. Trigger words: "what projects", ' +
@@ -232,7 +232,7 @@ export const listProjectsToolDef = {
       source: {
         type: 'string',
         enum: ['all', 'sessions', 'repos'],
-        description: 'Which sources to include: "all" (default, sessions + local git/GitHub repos), "sessions" (indexed code sessions only), or "repos" (local git/GitHub repos only).',
+        description: 'Which sources to include: "all" (default, sessions + local git/GitHub repos), "sessions" (indexed Claude Code sessions only), or "repos" (local git/GitHub repos only).',
       },
       limit: { type: 'number', description: 'Max projects to return (default 20, max 100).' },
     },

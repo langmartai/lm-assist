@@ -65,8 +65,8 @@ export interface ProfileDefinition {
 export const PROFILE_DEFINITIONS: Record<string, ProfileDefinition> = {
   basic: {
     description:
-      'Orientation and the node\'s own data: search, sessions, memory, backlog. ~42 tools. ' +
-      'The smallest surface that can still find things and tell you where they live.',
+      'Orientation and Claude/node data: Claude Code search & sessions, Claude memory/rules, backlog. ~42 tools. ' +
+      'The smallest Claude-oriented surface that can still find things and tell you where they live.',
     // `list_nodes` is pulled in BY NAME even though its category (fleet) is not here.
     // Every tool carries a `node` selector whose description tells the caller to "check
     // list_nodes before concluding absent" — advertising that advice while hiding the
@@ -101,8 +101,7 @@ export const PROFILE_DEFINITIONS: Record<string, ProfileDefinition> = {
   },
   extended: {
     description:
-      'basic + the working surface: missions, agents, terminals, CCR, data, fleet, ' +
-      'transfer, clusters, auth, GitHub. ~168 tools. Everything except the connectors.',
+      'basic + the Claude & fleet working surface: Claude missions, agents, workers, Claude terminals, Claude CCR, Claude auth, plus data, fleet, transfer, clusters, GitHub. ~168 tools. Everything except external connectors.',
     selectors: [
       'core', 'session', 'memory', 'backlog', 'list_nodes',
       'mission', 'agent', 'worker', 'terminal', 'data', 'fleet', 'cluster',

@@ -17,23 +17,27 @@ import {
   CONNECT_STEP,
   applyCreateResult,
   applyDeleteResult,
+  categoryDisplayMeta,
   connectorActions,
   connectorStateLabel,
   connectorStatusLines,
   createConnectorMessage,
   deleteConfirmLabel,
   deleteConnectorMessage,
+  filterToolsByEcosystemAndQuery,
   legacyConnectorLine,
   noHubProfileConnectors,
   orderConnectorRows,
   parseProfileConnectors,
   profileConnectorsHubMissing,
   profileConnectorsRouteMissing,
+  toolEcosystem,
   type ClaudeAiServerRow,
   type ConnectorStatusLine,
   type ConnectorTone,
   type McpProfileStatus,
   type McpProfileSummary,
+  type McpToolEcosystem,
   type McpToolRow,
   type ProfileConnectorCreateResult,
   type ProfileConnectorDeleteResult,
@@ -134,7 +138,7 @@ function ConnectorsTable({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
       <div className="flex flex-wrap items-center gap-2">
-        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-primary)' }}>Connectors — one per profile</span>
+        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-primary)' }}>claude.ai Connectors — one per profile</span>
         <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
           A connector on a profile URL advertises that profile whatever the node default is.
         </span>
@@ -230,6 +234,8 @@ function ConnectorsTable({
         Connect is one browser step per connector: {CONNECT_STEP}. Every enabled connector loads its own tool list, so a
         conversation holding two of them pays for both — keep one per conversation. For Claude Code:{' '}
         <code style={{ fontFamily: 'var(--font-mono)' }}>lm-assist mcp add --profile &lt;name&gt;</code>.
+        For Gemini Web, add <code style={{ fontFamily: 'var(--font-mono)' }}>/mcp/gemini</code> under Gemini Web{' '}
+        <b>Connectors → + Custom</b>.
       </div>
     </div>
   );
@@ -449,6 +455,50 @@ export function ScopeBadge({ scope }: { scope: ToolScope }) {
   );
 }
 
+const ECOSYSTEM_BADGE_STYLE: Record<'claude' | 'google', { color: string; border: string; background: string; label: string }> = {
+  claude: {
+    color: 'rgba(251,146,60,0.95)',
+    border: '1px solid rgba(251,146,60,0.4)',
+    background: 'rgba(251,146,60,0.1)',
+    label: 'Claude',
+  },
+  google: {
+    color: 'rgba(96,165,250,0.95)',
+    border: '1px solid rgba(96,165,250,0.4)',
+    background: 'rgba(96,165,250,0.1)',
+    label: 'Google AI',
+  },
+};
+
+export function EcosystemBadge({ ecosystem }: { ecosystem: McpToolEcosystem }) {
+  if (ecosystem === 'shared') return null;
+  const st = ECOSYSTEM_BADGE_STYLE[ecosystem];
+  return (
+    <span
+      style={{
+        fontSize: 9,
+        fontWeight: 600,
+        padding: '1px 5px',
+        borderRadius: 'var(--radius-sm)',
+        flexShrink: 0,
+        letterSpacing: 0.2,
+        color: st.color,
+        border: st.border,
+        background: st.background,
+      }}
+    >
+      {st.label}
+    </span>
+  );
+}
+
+const ECOSYSTEM_FILTER_TABS: Array<{ id: 'all' | McpToolEcosystem; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'google', label: 'Google AI' },
+  { id: 'claude', label: 'Claude' },
+  { id: 'shared', label: 'Shared' },
+];
+
 /** fetchJson already unwraps the {success,data,meta} envelope; tolerate a still-wrapped
  *  body from other transports. Same one-liner fetchAll/loadStatus inline, named once for
  *  the profile calls below. */
@@ -480,6 +530,8 @@ export function McpToolsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [ecosystemFilter, setEcosystemFilter] = useState<'all' | McpToolEcosystem>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   // Third-party plugins are a separate review surface on the same page: their tools
   // are advertised here, but approving one authorises code execution.
   const [showPlugins, setShowPlugins] = useState(false);
@@ -554,7 +606,11 @@ export function McpToolsPage() {
     return () => clearInterval(t);
   }, [fetchAll]);
 
-  const groups = useMemo(() => groupTools(tools, categories), [tools, categories]);
+  const filteredTools = useMemo(
+    () => filterToolsByEcosystemAndQuery(tools, ecosystemFilter, searchQuery),
+    [tools, ecosystemFilter, searchQuery],
+  );
+  const groups = useMemo(() => groupTools(filteredTools, categories), [filteredTools, categories]);
   const counts = useMemo(() => summarizeCounts(tools), [tools]);
 
   // Manually propagate plugin tool changes to the claude.ai connector without a
@@ -903,34 +959,102 @@ export function McpToolsPage() {
       <div style={{ flex: 1, display: 'flex', overflow: 'hidden', minHeight: 0 }}>
         <div
           style={{
-            width: 320,
+            width: 340,
             flexShrink: 0,
-            overflowY: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
             borderRight: '1px solid var(--color-border-default)',
-            padding: '12px 0',
           }}
         >
+          <div
+            style={{
+              padding: '10px 12px',
+              borderBottom: '1px solid var(--color-border-default)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              flexShrink: 0,
+            }}
+          >
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter tools (e.g. claude session, gemini)…"
+              aria-label="Filter MCP tools"
+              style={{
+                width: '100%',
+                padding: '5px 8px',
+                fontSize: 11,
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--color-border-default)',
+                background: 'var(--color-canvas-subtle)',
+                color: 'var(--color-text-primary)',
+                outline: 'none',
+              }}
+            />
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }} role="tablist" aria-label="Filter MCP tools by ecosystem">
+              {ECOSYSTEM_FILTER_TABS.map((tab) => {
+                const active = ecosystemFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setEcosystemFilter(tab.id)}
+                    style={{
+                      fontSize: 10,
+                      padding: '2px 7px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: active ? '1px solid var(--color-accent)' : '1px solid var(--color-border-default)',
+                      background: active ? 'var(--color-bg-elevated)' : 'transparent',
+                      color: active ? 'var(--color-text-primary)' : 'var(--color-text-secondary)',
+                      fontWeight: active ? 600 : 400,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 0' }}>
           {loading && tools.length === 0 ? (
             <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--color-text-tertiary)' }}>Loading…</div>
+          ) : groups.length === 0 && (searchQuery.trim() || ecosystemFilter !== 'all') ? (
+            <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--color-text-tertiary)' }}>No tools match the current filter.</div>
           ) : (
             <>
-              {groups.map((g) => (
+              {groups.map((g) => {
+                const catMeta = categoryDisplayMeta(g.category);
+                return (
                 <div key={g.category} style={{ marginBottom: 14 }}>
                   <div
+                    title={catMeta.note ? `${g.category} — ${catMeta.note}` : g.category}
                     style={{
                       padding: '2px 16px 6px',
                       fontSize: 11,
                       fontWeight: 600,
-                      letterSpacing: 0.5,
+                      letterSpacing: 0.4,
                       textTransform: 'uppercase',
                       color: 'var(--color-text-tertiary)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
                     }}
                   >
-                    {g.category} <span style={{ fontWeight: 400 }}>({g.tools.length})</span>
+                    <span>
+                      {catMeta.label} <span style={{ fontWeight: 400 }}>({g.tools.length})</span>
+                    </span>
+                    <EcosystemBadge ecosystem={catMeta.ecosystem} />
                   </div>
                   {g.tools.map((row) => {
                     const isSel = row.name === selected;
                     const badges = toolBadges(row);
+                    const eco = toolEcosystem(row);
                     return (
                       <button
                         key={row.name}
@@ -959,6 +1083,7 @@ export function McpToolsPage() {
                           >
                             {row.name}
                           </span>
+                          <EcosystemBadge ecosystem={eco} />
                           <ScopeBadge scope={badges.scope} />
                           {badges.off && (
                             <span className="badge" style={{ fontSize: 9, ...SCOPE_BADGE_STYLE.admin }}>off</span>
@@ -986,8 +1111,9 @@ export function McpToolsPage() {
                     );
                   })}
                 </div>
-              ))}
-              {orphanDocs.length > 0 && (
+                );
+              })}
+              {orphanDocs.length > 0 && ecosystemFilter === 'all' && !searchQuery.trim() && (
                 <div style={{ marginBottom: 14 }}>
                   <div
                     style={{
@@ -1027,6 +1153,7 @@ export function McpToolsPage() {
               )}
             </>
           )}
+          </div>
         </div>
 
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>

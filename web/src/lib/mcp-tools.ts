@@ -491,3 +491,93 @@ export function legacyConnectorLine(servers: ClaudeAiServerRow[]): ConnectorStat
     detail: `${lm.name || 'langmart'} · ${lm.connected ? 'connected' : 'disconnected'}${n != null ? ` · ${n} tools` : ''}`,
   };
 }
+
+// ── ecosystem classification & readable category labels ───────────────────────
+// Keeps raw category slugs intact for API/overlay compatibility while clearly
+// separating Claude-only, Google AI, and shared/generic tools in the UI.
+
+export type McpToolEcosystem = 'google' | 'claude' | 'shared';
+
+export interface McpCategoryDisplay {
+  label: string;
+  ecosystem: McpToolEcosystem;
+  note?: string;
+}
+
+const CLAUDE_ONLY_CORE_TOOLS = new Set(['search', 'detail', 'feedback']);
+const CLAUDE_ONLY_TERMINAL_TOOLS = new Set([
+  'terminal_prompt', 'terminal_slash', 'terminal_interrupt',
+  'windows_terminal_list', 'windows_terminal_capture', 'windows_terminal_state',
+  'windows_terminal_create', 'windows_terminal_send', 'windows_terminal_restart',
+  'windows_terminal_auto_handle', 'windows_terminal_close',
+]);
+const CLAUDE_ONLY_CATEGORIES = new Set([
+  'mission', 'worker', 'agent', 'memory', 'ccr', 'claudeai', 'auth', 'backup',
+]);
+const GOOGLE_CATEGORIES = new Set(['gemini-web', 'antigravity', 'colab']);
+
+export const MCP_CATEGORY_DISPLAY: Readonly<Record<string, McpCategoryDisplay>> = {
+  core: { label: 'Core & Orientation', ecosystem: 'shared', note: 'Mixed: search/detail/feedback are Claude Code only' },
+  session: { label: 'Claude Sessions', ecosystem: 'claude', note: 'Claude Code sessions (list_projects is shared)' },
+  mission: { label: 'Claude Missions', ecosystem: 'claude' },
+  backlog: { label: 'Backlog', ecosystem: 'shared' },
+  worker: { label: 'Claude Worker Role', ecosystem: 'claude' },
+  agent: { label: 'Claude Agents', ecosystem: 'claude' },
+  terminal: { label: 'Terminals (Generic + Claude)', ecosystem: 'shared', note: 'Generic tmux/WT launch + Claude Code terminal controls' },
+  memory: { label: 'Claude Memory & Rules', ecosystem: 'claude' },
+  data: { label: 'Data Service', ecosystem: 'shared' },
+  transfer: { label: 'Files & Transfer', ecosystem: 'shared' },
+  fleet: { label: 'Fleet & Nodes', ecosystem: 'shared' },
+  cluster: { label: 'Clusters', ecosystem: 'shared' },
+  'machine-access': { label: 'SSH / Machine Access', ecosystem: 'shared' },
+  ccr: { label: 'Claude Code Remote (CCR)', ecosystem: 'claude' },
+  claudeai: { label: 'claude.ai Web', ecosystem: 'claude' },
+  auth: { label: 'Claude Auth', ecosystem: 'claude' },
+  github: { label: 'GitHub', ecosystem: 'shared' },
+  colab: { label: 'Google Colab', ecosystem: 'google' },
+  whatsapp: { label: 'WhatsApp', ecosystem: 'shared' },
+  linkedin: { label: 'LinkedIn', ecosystem: 'shared' },
+  gmail: { label: 'Gmail', ecosystem: 'shared' },
+  desktop: { label: 'Desktop GUI & OCR', ecosystem: 'shared' },
+  backup: { label: 'Claude Backup', ecosystem: 'claude' },
+  elevated: { label: 'Windows Elevated', ecosystem: 'shared' },
+  vm: { label: 'VMs (Hyper-V / KVM)', ecosystem: 'shared' },
+  container: { label: 'Docker Containers', ecosystem: 'shared' },
+  antigravity: { label: 'Antigravity', ecosystem: 'google' },
+  workspace: { label: 'Workspace Ops', ecosystem: 'shared' },
+  'gemini-web': { label: 'Gemini Web', ecosystem: 'google' },
+  ui: { label: 'Pluggable UI Pages', ecosystem: 'shared' },
+};
+
+/** Readable display metadata for a raw MCP category slug. */
+export function categoryDisplayMeta(category: string): McpCategoryDisplay {
+  return Object.hasOwn(MCP_CATEGORY_DISPLAY, category)
+    ? MCP_CATEGORY_DISPLAY[category]
+    : { label: category, ecosystem: 'shared' };
+}
+
+/** Classify an individual tool as Google AI, Claude-only, or shared/generic. */
+export function toolEcosystem(row: Pick<McpToolRow, 'name' | 'category'>): McpToolEcosystem {
+  if (GOOGLE_CATEGORIES.has(row.category)) return 'google';
+  if (row.category === 'session') return row.name === 'list_projects' ? 'shared' : 'claude';
+  if (row.category === 'core') return CLAUDE_ONLY_CORE_TOOLS.has(row.name) ? 'claude' : 'shared';
+  if (row.category === 'terminal') return CLAUDE_ONLY_TERMINAL_TOOLS.has(row.name) ? 'claude' : 'shared';
+  if (CLAUDE_ONLY_CATEGORIES.has(row.category)) return 'claude';
+  return 'shared';
+}
+
+/** Filter tools by ecosystem tab and case-insensitive substring query. */
+export function filterToolsByEcosystemAndQuery(
+  rows: McpToolRow[],
+  ecosystem: 'all' | McpToolEcosystem,
+  query: string,
+): McpToolRow[] {
+  const q = query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (ecosystem !== 'all' && toolEcosystem(row) !== ecosystem) return false;
+    if (!q) return true;
+    const catLabel = categoryDisplayMeta(row.category).label;
+    const hay = `${row.name} ${row.category} ${catLabel} ${row.module} ${row.effectiveDescription}`.toLowerCase();
+    return hay.includes(q);
+  });
+}

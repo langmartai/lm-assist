@@ -928,7 +928,7 @@ export const SESSION_STATUS_TOOL_DEFS = [
   {
     name: 'session_status',
     description:
-      'Report WHICH conversation/session is driving this MCP call (so a conversation can learn its own id) and whether it has bootstrapped. When the call carries a tool-call id (Claude Code clients tag it), lm-assist pins the EXACT caller session. Otherwise it returns the most-recently-active candidates from the node APIs — the claude.ai conversation AND the Claude Code session — and YOU pick the one matching your runtime. Read-only.',
+      'Report WHICH conversation/session is driving this MCP call (so a conversation can learn its own id) and whether it has bootstrapped. Under the `gemini` profile, returns Gemini Web & Antigravity candidates (Claude surfaces excluded). Under Claude/default profiles, pins the exact Claude Code session when `claudecode/toolUseId` is tagged, or returns the most-recent `claude.ai` conversation and Claude Code session candidates so you pick the one matching your runtime. Read-only.',
     annotations: { readOnlyHint: true },
     inputSchema: { type: 'object' as const, properties: {}, required: [] as string[] },
   },

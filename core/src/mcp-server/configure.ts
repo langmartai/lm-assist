@@ -38,6 +38,7 @@ import {
   NODE_PARAM,
 } from './tools/definitions';
 import { EXPANDED_TOOL_DEFS } from './tools/expanded';
+import { withClaudeLabeling } from './registry/claude-labels';
 import { logToolCall, logToolsList } from './mcp-logger';
 import { applyOverlayToToolDefs, isToolDisabled, disabledResult, type OverlayProvider, type ToolOverlay } from './registry/overlay';
 
@@ -116,7 +117,7 @@ function withNodeParam<T extends { name: string; inputSchema: { properties?: Rec
  * Every tool carries the optional `node` selector (see withNodeParam) so the
  * connector is multi-node aware end-to-end.
  */
-export const LM_ASSIST_TOOL_DEFS = BASE_TOOL_DEFS.map(withNodeParam);
+export const LM_ASSIST_TOOL_DEFS = BASE_TOOL_DEFS.map(withClaudeLabeling).map(withNodeParam);
 
 /** Names of every tool advertised by lm-assist's MCP server. */
 export const LM_ASSIST_TOOL_NAMES: ReadonlyArray<string> = LM_ASSIST_TOOL_DEFS.map((t) => t.name);

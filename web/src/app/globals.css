@@ -3215,6 +3215,11 @@ code, pre, .font-mono {
   align-items: center;
   gap: 4px;
 }
+.landing-profile-sub {
+  font-size: 10px;
+  color: var(--color-text-tertiary);
+  line-height: 1.3;
+}
 .landing-profile-url-row {
   display: flex;
   align-items: center;

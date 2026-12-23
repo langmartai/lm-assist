@@ -3,8 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Lock, ShieldCheck } from 'lucide-react';
 import { ConfirmButton, errText, timeAgo } from '@/components/memory/format';
-import { revConflictMessage, type ToolDetailResponse, type ToolHistoryEntry, type ToolRegistryDocView } from '@/lib/mcp-tools';
-import { ScopeBadge } from './McpToolsPage';
+import {
+  categoryDisplayMeta,
+  revConflictMessage,
+  toolEcosystem,
+  type ToolDetailResponse,
+  type ToolHistoryEntry,
+  type ToolRegistryDocView,
+} from '@/lib/mcp-tools';
+import { EcosystemBadge, ScopeBadge } from './McpToolsPage';
 
 type Tab = 'description' | 'implementation' | 'settings' | 'history';
 
@@ -166,6 +173,9 @@ export function ToolDetail({ name, apiFetch, adminGate, gateStateKnown, onChange
   const isProtected = data.protected === true;
   const defaultDescription = data.defaultDescription ?? '';
   const effectiveDescription = doc?.descriptionOverride ?? defaultDescription;
+  const catMeta = data.category ? categoryDisplayMeta(data.category) : null;
+  const ecosystem = data.category ? toolEcosystem({ name, category: data.category }) : 'shared';
+  const annotationTitle = (data.def?.annotations as { title?: string } | undefined)?.title;
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -182,8 +192,16 @@ export function ToolDetail({ name, apiFetch, adminGate, gateStateKnown, onChange
         }}
       >
         <span style={{ fontFamily: 'var(--font-mono)', fontSize: 13, color: 'var(--color-text-primary)' }}>{name}</span>
+        {annotationTitle && (
+          <span style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>— {annotationTitle}</span>
+        )}
+        {isKnown && <EcosystemBadge ecosystem={ecosystem} />}
         {isKnown && data.scope && <ScopeBadge scope={data.scope} />}
-        {isKnown && <span className="badge badge-outline">{data.category}</span>}
+        {isKnown && data.category && (
+          <span className="badge badge-outline" title={`Category slug: ${data.category}`}>
+            {catMeta?.label ?? data.category}
+          </span>
+        )}
         {!isKnown && <span className="badge badge-default">not advertised by this build</span>}
         {isProtected && (
           <span className="badge badge-blue" title="Protected: cannot be disabled (orientation surface). Description overrides are still allowed.">
@@ -405,7 +423,10 @@ export function ToolDetail({ name, apiFetch, adminGate, gateStateKnown, onChange
 
           {isKnown && (
             <div style={{ ...PANEL, fontSize: 11, color: 'var(--color-text-secondary)' }}>
-              <div>scope: <b>{data.scope}</b> · category: <b>{data.category}</b></div>
+              <div>
+                scope: <b>{data.scope}</b> · category: <b>{catMeta?.label ?? data.category}</b>
+                {data.category && catMeta?.label !== data.category ? ` (${data.category})` : ''}
+              </div>
               <div style={{ marginTop: 4, fontFamily: 'var(--font-mono)' }}>{data.module}</div>
             </div>
           )}

@@ -218,7 +218,14 @@ const MAX_SHARED_DESCRIPTION_BYTES = 320;
 //
 //   288 tools after merging feat/mcp-profile-connectors, catalogue   306,568 B
 //   (23,432 B headroom under 330,000)
-const CATALOG_BUDGET_BYTES = 330_000;
+//
+// RAISED 2026-12-24, 330,000 -> 360,000: prior growth (309 tools / 331,954 B, plus
+// 2 component_* tools in the dirty tree = 333,944 B) + explicit [Claude ...] /
+// [claude.ai] tags, disambiguation notes, and annotations.title on the 128 Claude-only
+// tools (+8,535 B → 342,479 B across 311 tools). Keeps ~17.5 KB headroom under the
+// ceiling while preserving the shared-boilerplate guard above. The `gemini` profile
+// excludes all 128 Claude-only tools and pays zero extra bytes for this labeling.
+const CATALOG_BUDGET_BYTES = 360_000;
 
 function properties(def: { inputSchema?: { properties?: Record<string, unknown> } }): Record<string, unknown> {
   return def.inputSchema?.properties || {};

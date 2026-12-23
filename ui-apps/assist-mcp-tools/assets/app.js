@@ -96,6 +96,21 @@
   var SCOPE_CHIPS = [['', 'all'], ['read', 'read'], ['write', 'write'], ['admin', 'admin']];
   var STATE_CHIPS = [['', 'all'], ['on', 'enabled'], ['off', 'disabled'], ['ovr', 'overridden'], ['gate', 'gated'], ['prot', 'protected']];
   var DTABS = ['description', 'implementation', 'settings', 'history'];
+  var CATEGORY_LABELS = {
+    session: 'Claude Sessions',
+    mission: 'Claude Missions',
+    worker: 'Claude Worker Role',
+    agent: 'Claude Agents',
+    memory: 'Claude Memory & Rules',
+    ccr: 'Claude Code Remote (CCR)',
+    claudeai: 'claude.ai Web',
+    auth: 'Claude Auth',
+    backup: 'Claude Backup',
+    'gemini-web': 'Gemini Web',
+    antigravity: 'Antigravity',
+    colab: 'Google Colab',
+  };
+  function catLabel(c) { return CATEGORY_LABELS[c] || c || '?'; }
 
   // ── the capability ledger, rendered IN the pane ───────────────────────────
   // The source page (web/src/components/mcp-tools/McpToolsPage.tsx + ToolDetail +
@@ -317,7 +332,7 @@
     var cats = state.categories.slice();
     state.tools.forEach(function (t) { if (t.category && cats.indexOf(t.category) === -1) cats.push(t.category); });
     $('cat').innerHTML = '<option value="">all categories</option>' + cats.map(function (c) {
-      return '<option value="' + esc(c) + '"' + (state.filter.cat === c ? ' selected' : '') + '>' + esc(c) + '</option>';
+      return '<option value="' + esc(c) + '"' + (state.filter.cat === c ? ' selected' : '') + '>' + esc(catLabel(c)) + '</option>';
     }).join('');
   }
   function passFilters(t) {
@@ -331,7 +346,7 @@
     if (f.st === 'gate' && !state.gates[t.name]) return false;
     var q = f.q.trim().toLowerCase();
     if (q) {
-      var hay = (t.name + ' ' + (t.category || '') + ' ' + (t.module || '') + ' ' + (t.effectiveDescription || '')).toLowerCase();
+      var hay = (t.name + ' ' + (t.category || '') + ' ' + catLabel(t.category) + ' ' + (t.module || '') + ' ' + (t.effectiveDescription || '')).toLowerCase();
       if (hay.indexOf(q) === -1) return false;
     }
     return true;
@@ -381,7 +396,7 @@
   function paintList() {
     var vis = state.tools.filter(passFilters);
     var html = groupTools(vis).map(function (g) {
-      return '<div class="grp"><div class="grp-h">' + esc(g.category) + ' <span class="grp-n">(' + g.tools.length + ')</span></div>'
+      return '<div class="grp"><div class="grp-h" title="' + esc(g.category) + '">' + esc(catLabel(g.category)) + ' <span class="grp-n">(' + g.tools.length + ')</span></div>'
         + g.tools.map(toolRowHtml).join('') + '</div>';
     }).join('');
     // Orphans only make sense unfiltered-by-category; they carry no scope/category at all.
@@ -737,7 +752,7 @@
       }
       s += '</div>'
         + '<div class="card"><div class="card-b">scope: <b>' + esc(d.scope || '?') + '</b> · category: <b>'
-        + esc(d.category || '?') + '</b></div><div class="card-b mono">' + esc(d.module || '') + '</div></div>';
+        + esc(catLabel(d.category)) + '</b>' + (d.category && CATEGORY_LABELS[d.category] ? ' (' + esc(d.category) + ')' : '') + '</div><div class="card-b mono">' + esc(d.module || '') + '</div></div>';
     }
     return s;
   }
@@ -784,7 +799,7 @@
     var pills = '';
     if (d.knownTool) {
       pills += '<span class="pill sc-' + esc(d.scope) + '">' + esc(d.scope || '?') + '</span>'
-        + '<span class="pill">' + esc(d.category || '?') + '</span>';
+        + '<span class="pill" title="' + esc(d.category || '') + '">' + esc(catLabel(d.category)) + '</span>';
     } else {
       pills += '<span class="pill off">not advertised by this build</span>';
     }

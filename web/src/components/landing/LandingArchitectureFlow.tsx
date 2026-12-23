@@ -115,9 +115,9 @@ export function LandingArchitectureFlow({
   };
 
   const profileRows = [
-    { name: 'gemini', label: 'Primary · Gemini & Antigravity', recommended: true },
-    { name: 'basic', label: 'Compact · Core + Sessions', recommended: false },
-    { name: 'admin', label: 'Full · All Tools & Plugins', recommended: false },
+    { name: 'gemini', label: 'Primary · Gemini & Antigravity (non-Claude)', recommended: true },
+    { name: 'basic', label: 'Compact · Core + Claude Sessions & Memory', recommended: false },
+    { name: 'admin', label: 'Full · Google AI + Claude + Plugins', recommended: false },
   ];
 
   const requiredComponents = snapshot.components.filter((c) => c.required);
@@ -323,6 +323,7 @@ export function LandingArchitectureFlow({
                         )}
                       </div>
                     </div>
+                    <div className="landing-profile-sub">{row.label}</div>
                     <div className="landing-profile-url-row">
                       <code className="landing-profile-url">{url}</code>
                       <button
