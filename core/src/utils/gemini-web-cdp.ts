@@ -2430,3 +2430,136 @@ export async function geminiWebCdpAction(
       return { ok: false, code: 'UNKNOWN_ACTION', message: `Unknown Gemini Web action: ${action}` };
   }
 }
+
+export interface GeminiTaskDomSnapshot {
+  url: string;
+  convId: string | null;
+  lastText: string;
+  taskHeader: string | null;
+  taskDone: boolean;
+  taskSteps: Array<{ text: string; done: boolean; kind: 'step' | 'connector' | 'complete' }>;
+  waitingForUser: string | null;
+  approvalButtons: string[];
+  hasSparkSteps: boolean;
+  isGenerating: boolean;
+}
+
+/**
+ * Read-only DOM inspection of a Gemini Task conversation tab.
+ * Used to enrich opaque `googleusercontent.com/action_card_content/...` stubs returned by
+ * `hNvQHb` with rendered task steps, waiting banners, visible approval buttons, and live generating state.
+ */
+export async function geminiWebCdpInspectTaskDom(opts: {
+  account?: string;
+  profile?: string;
+  purpose?: string;
+  port?: number;
+  convId: string;
+  navigateIfNeeded?: boolean;
+}): Promise<{ ok: true; data: GeminiTaskDomSnapshot } | { ok: false; code: string; message: string }> {
+  let cid: string;
+  let bare: string;
+  try {
+    cid = normalizeConvId(opts.convId);
+    bare = cid.replace(/^c_/, '');
+  } catch (e) {
+    return { ok: false, code: 'INVALID_CONV_ID', message: (e as Error).message };
+  }
+
+  const resolved = resolveGeminiAccountPort({
+    port: opts.port,
+    account: opts.account,
+    profile: opts.profile,
+    purpose: opts.purpose,
+  });
+  if (!resolved.ok) return resolved;
+  const port = resolved.port;
+
+  return withPortLock(port, async () => {
+    let targets;
+    try {
+      targets = await listTargets(port);
+    } catch (e) {
+      return {
+        ok: false,
+        code: 'DEBUG_PORT_UNREACHABLE',
+        message: `CDP port ${port} unreachable: ${(e as Error).message}`,
+      };
+    }
+    const tab = targets.find((t) => t.type === 'page' && /^https?:\/\/([^/]+\.)?gemini\.google\.com(\/|$)/i.test(t.url || ''));
+    if (!tab || !tab.webSocketDebuggerUrl) {
+      return { ok: false, code: 'NO_GEMINI_TAB', message: `No gemini.google.com tab found on CDP port ${port}.` };
+    }
+
+    if (opts.navigateIfNeeded !== false) {
+      const pathCheck = await evalInTab(port, tab.id, { expression: 'location.pathname', timeoutMs: 3000 });
+      const curPath = pathCheck.ok && typeof pathCheck.result === 'string' ? pathCheck.result : '';
+      if (!curPath.toLowerCase().includes(`/app/${bare.toLowerCase()}`)) {
+        const nav = await navigateTab(port, tab.id, { url: `https://gemini.google.com/app/${bare}` });
+        if (!nav.ok) return { ok: false, code: 'NAVIGATE_FAILED', message: nav.error.message };
+        await waitForGeminiReady(port, tab.id, 10_000);
+        await sleep(600);
+      }
+    }
+
+    const ev = await evalInTab(port, tab.id, {
+      expression: `(() => {
+        const resps = Array.from(document.querySelectorAll('model-response'));
+        const last = resps.length ? resps[resps.length - 1] : null;
+        const stop = Boolean(document.querySelector('button[aria-label*="Stop" i], button.stop-button'));
+        const spin = Boolean(last && last.querySelector('mat-progress-spinner, .spinner, .loading-indicator, [aria-busy="true"]'));
+        const mrc = last ? (last.querySelector('model-response-content') || last.querySelector('.markdown-main-panel')) : null;
+        const lastText = mrc ? (mrc.innerText || '').trim().slice(0, 2000) : '';
+        const sts = last ? last.querySelector('spark-thinking-steps') : null;
+        const hasSparkSteps = Boolean(sts);
+        let taskHeader = null;
+        let taskDone = false;
+        const taskSteps = [];
+        if (sts) {
+          const hdr = sts.querySelector('.thinking-header');
+          taskDone = Boolean(hdr && hdr.classList.contains('done'));
+          const hdrTextEl = sts.querySelector('.thinking-header .gds-body-l') || hdr;
+          const htxt = hdrTextEl ? (hdrTextEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+          if (htxt) taskHeader = htxt;
+          const rows = Array.from(sts.querySelectorAll('.step-row'));
+          for (const row of rows) {
+            const stEl = row.querySelector('.step-text') || row;
+            const stText = (stEl.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!stText) continue;
+            const hasFavicon = Boolean(row.querySelector('.step-marker img'));
+            const hasCheck = Boolean(row.querySelector('[fonticon="check_circle"], [data-mat-icon-name="check_circle"]'));
+            const kind = hasCheck ? 'complete' : (hasFavicon ? 'connector' : 'step');
+            const done = row.classList.contains('is-history') || taskDone || hasCheck;
+            taskSteps.push({ text: stText, done, kind });
+          }
+        }
+        const waitEl = last ? last.querySelector('spark-waiting-for-user-banner') : null;
+        const waitingForUser = waitEl ? (waitEl.innerText || '').replace(/\\s+/g, ' ').trim() || null : null;
+        const seenBtns = new Set();
+        const approvalButtons = [];
+        const scope = last || document;
+        for (const b of Array.from(scope.querySelectorAll('button'))) {
+          const label = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+          if (!label || label.length > 40) continue;
+          if (!/^(?:don'?t allow|allow once|always allow|approve|confirm|deny)$/i.test(label)) continue;
+          const rect = b.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          if (!seenBtns.has(label)) {
+            seenBtns.add(label);
+            approvalButtons.push(label);
+          }
+        }
+        const pm = location.pathname.match(/\\/app\\/([a-f0-9]{8,32})/i);
+        const convId = pm ? ('c_' + pm[1].toLowerCase()) : null;
+        const isGenerating = Boolean(stop || spin || (hasSparkSteps && !taskDone && !waitingForUser && approvalButtons.length === 0));
+        return { url: location.href, convId, lastText, taskHeader, taskDone, taskSteps, waitingForUser, approvalButtons, hasSparkSteps, isGenerating };
+      })()`,
+      timeoutMs: 8000,
+    });
+
+    if (!ev.ok || !ev.result || typeof ev.result !== 'object') {
+      return { ok: false, code: 'INSPECT_FAILED', message: ev.ok ? 'empty DOM inspection result' : ev.error.message };
+    }
+    return { ok: true, data: ev.result as GeminiTaskDomSnapshot };
+  });
+}

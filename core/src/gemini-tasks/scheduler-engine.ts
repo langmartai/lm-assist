@@ -28,7 +28,9 @@ import {
   computeTaskReadiness,
   detectDeterministicStuckHints,
   evaluateAutoDependencyState,
+  formatTaskDomEnrichment,
   hydrateSubTasks,
+  isOpaqueActionCardStub,
   parseSummaryResponse,
   type AccountQuotaHint,
   type GeminiTaskDoc,
@@ -598,9 +600,37 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
             turnsRaw = Array.isArray(d?.turns) ? d.turns : [];
           }
           const lastTurn = turnsRaw[0] as { responseId?: string } | undefined;
+          const normalized = normalizeTurnsFromGemini(turnsRaw);
+          if (!isPeer && normalized.length > 0) {
+            const lastAssistantIdx = [...normalized].map((t) => t.role).lastIndexOf('assistant');
+            const lastAssistant = lastAssistantIdx >= 0 ? normalized[lastAssistantIdx] : null;
+            if (!lastAssistant || isOpaqueActionCardStub(lastAssistant.text)) {
+              try {
+                const { geminiWebCdpInspectTaskDom } =
+                  require('../utils/gemini-web-cdp') as typeof import('../utils/gemini-web-cdp');
+                const domRes = await geminiWebCdpInspectTaskDom({
+                  account: a.account || undefined,
+                  convId: a.conversationId,
+                  navigateIfNeeded: true,
+                });
+                if (domRes.ok) {
+                  const enriched = formatTaskDomEnrichment(domRes.data);
+                  if (lastAssistantIdx >= 0) {
+                    const prevText = normalized[lastAssistantIdx].text;
+                    normalized[lastAssistantIdx] = {
+                      ...normalized[lastAssistantIdx],
+                      text: isOpaqueActionCardStub(prevText) ? enriched : `${prevText}\n\n${enriched}`,
+                    };
+                  } else {
+                    normalized.push({ role: 'assistant', text: enriched });
+                  }
+                }
+              } catch { /* best-effort DOM enrichment */ }
+            }
+          }
           return {
             ok: true,
-            turns: normalizeTurnsFromGemini(turnsRaw),
+            turns: normalized,
             totalTurns: turnsRaw.length,
             lastId: lastTurn?.responseId ?? null,
           };

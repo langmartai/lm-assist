@@ -2143,6 +2143,39 @@ export interface DeterministicStuckHints {
   signals: string[];
 }
 
+export function isOpaqueActionCardStub(text: string | null | undefined): boolean {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return true;
+  const stripped = trimmed.replace(/https?:\/\/googleusercontent\.com\/action_card_content\/[^\s]+/gi, '').trim();
+  return stripped.length === 0;
+}
+
+export function formatTaskDomEnrichment(dom: {
+  taskHeader?: string | null;
+  taskDone?: boolean;
+  isGenerating?: boolean;
+  taskSteps?: Array<{ text: string; done?: boolean }>;
+  waitingForUser?: string | null;
+  approvalButtons?: string[];
+  lastText?: string;
+}): string {
+  const parts: string[] = [
+    `[Gemini Task UI state] generating=${Boolean(dom.isGenerating)} done=${Boolean(dom.taskDone)}`,
+  ];
+  if (dom.taskHeader) parts.push(`Header: ${dom.taskHeader}`);
+  if (Array.isArray(dom.taskSteps) && dom.taskSteps.length > 0) {
+    parts.push(`Steps: ${dom.taskSteps.map((s) => `${s.done ? '[done]' : '[open]'} ${s.text}`).join(' | ')}`);
+  }
+  if (dom.waitingForUser) parts.push(`Waiting banner: ${dom.waitingForUser}`);
+  if (Array.isArray(dom.approvalButtons) && dom.approvalButtons.length > 0) {
+    parts.push(`Approval buttons visible: ${dom.approvalButtons.join(', ')}`);
+  }
+  if (dom.lastText && !isOpaqueActionCardStub(dom.lastText)) {
+    parts.push(`Rendered text: ${dom.lastText.slice(0, 1200)}`);
+  }
+  return parts.join('\n');
+}
+
 export function detectDeterministicStuckHints(
   turns: readonly SummaryTranscriptTurn[],
   quota?: AccountQuotaHint | null,
@@ -2158,6 +2191,11 @@ export function detectDeterministicStuckHints(
     .map((t) => t.text || '')
     .join('\n');
 
+  // Actively executing Gemini Task UI -> never flag as stuck.
+  if (/\[Gemini Task UI state\][^\n]*generating=true/i.test(tailText)) {
+    return { hintReason: 'none', hintStrategy: 'none', hintDetail: '', signals: ['task actively generating'] };
+  }
+
   const setHint = (reason: GeminiTaskStuckReason, strategy: GeminiTaskResumeStrategy, detail: string) => {
     signals.push(detail);
     if (hintReason === 'none') {
@@ -2166,6 +2204,18 @@ export function detectDeterministicStuckHints(
       hintDetail = detail;
     }
   };
+
+  if (
+    /Approval buttons visible:/i.test(tailText) ||
+    /Waiting banner:/i.test(tailText) ||
+    /googleusercontent\.com\/action_card_content\//i.test(tailText)
+  ) {
+    setHint(
+      'waiting_approval',
+      'same_conversation_with_tag',
+      'Gemini Task paused on tool approval / action card',
+    );
+  }
 
   if (
     /5[- ]?hour(?:ly)?\s+(?:usage\s+)?limit|reached your (?:5[- ]?hour|current|usage) limit|try again in \d+\s*(?:hour|hr|minute|min)/i.test(tailText) ||

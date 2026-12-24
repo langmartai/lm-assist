@@ -38,9 +38,11 @@ import {
   computeTaskReadiness,
   normalizeDepKind,
   normalizeDependencies,
+  normalizeProgressState,
   normalizeResumeStrategy,
   normalizeRuntime,
   normalizeStringList,
+  normalizeStuckReason,
   normalizeSubTasks,
   normalizeTags,
   normalizeTargetRuntime,
@@ -880,6 +882,17 @@ export async function handleGeminiTaskRawUpdate(
   if (b.filesChanged !== undefined) patch.filesChanged = normalizeStringList(b.filesChanged);
   if (b.blockers !== undefined) patch.blockers = normalizeStringList(b.blockers);
   if (b.nextSteps !== undefined) patch.nextSteps = normalizeStringList(b.nextSteps);
+  if (b.progressState !== undefined) patch.progressState = coerced(b.progressState, normalizeProgressState);
+  if (b.stuckReason !== undefined) patch.stuckReason = coerced(b.stuckReason, normalizeStuckReason);
+  if (b.stuckDetail !== undefined) patch.stuckDetail = String(b.stuckDetail);
+  if (b.resumable !== undefined) patch.resumable = b.resumable === true || b.resumable === 'true';
+  if (b.suggestedResumeStrategy !== undefined) {
+    patch.suggestedResumeStrategy = coerced(b.suggestedResumeStrategy, normalizeResumeStrategy);
+  }
+  if (b.suggestedResumePrompt !== undefined) patch.suggestedResumePrompt = String(b.suggestedResumePrompt);
+  if (b.stuckDetectedAt !== undefined) {
+    patch.stuckDetectedAt = b.stuckDetectedAt === null ? null : Number(b.stuckDetectedAt);
+  }
   if (b.removed !== undefined) patch.removed = b.removed === true || b.removed === 'true';
   if (b.releaseToPending === true || b.releaseToPending === 'true') patch.releaseToPending = true;
 
