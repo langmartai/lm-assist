@@ -1,26 +1,124 @@
 'use client';
-import { useMemo, useState } from 'react';
-import { Plus, RefreshCw, Play, Sparkles, Eye, GitBranch, LayoutList, Radio } from 'lucide-react';
+
+import { useMemo, useState, type CSSProperties } from 'react';
+import {
+  Plus,
+  RefreshCw,
+  Play,
+  Sparkles,
+  Eye,
+  GitBranch,
+  LayoutGrid,
+  List,
+  Radio,
+  Circle,
+  Ban,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  Clock,
+  XCircle,
+  ArrowLeft,
+  ArrowRight,
+  SlidersHorizontal,
+} from 'lucide-react';
+import { useDeviceInfo } from '@/hooks/useDeviceInfo';
 import { useGeminiTaskActions, useGeminiTasksOverview } from '@/hooks/useGeminiTasks';
 import {
-  PRIORITY_COLORS,
   RUNTIME_LABELS,
-  STATUS_COLORS,
   formatRelativeTime,
   type ActiveSessionRow,
   type GeminiTaskListRow,
+  type GeminiTaskPriority,
+  type GeminiTaskStatus,
 } from '@/lib/gemini-tasks-types';
 import { TaskCreateModal } from './TaskCreateModal';
 import { TaskDetailDrawer } from './TaskDetailDrawer';
 
-type ViewMode = 'board' | 'graph' | 'sessions';
+type ViewLayout = 'kanban' | 'list' | 'graph' | 'sessions';
+type GroupBy = 'none' | 'project' | 'account' | 'parallelGroup';
+type StatusFilter = 'all' | GeminiTaskStatus;
+type KanbanColId = 'ready' | 'blocked' | 'active' | 'ended';
+
+const STATUS_META: Record<
+  GeminiTaskStatus,
+  { label: string; color: string; badgeClass: string; Icon: typeof Circle }
+> = {
+  pending: { label: 'Pending', color: 'var(--color-status-yellow)', badgeClass: 'badge-yellow', Icon: Circle },
+  blocked: { label: 'Blocked', color: 'var(--color-status-red)', badgeClass: 'badge-red', Icon: Ban },
+  running: { label: 'Running', color: 'var(--color-status-blue)', badgeClass: 'badge-blue', Icon: Loader2 },
+  waiting_for_user: { label: 'Waiting', color: 'var(--color-status-orange)', badgeClass: 'badge-orange', Icon: Clock },
+  completed: { label: 'Completed', color: 'var(--color-status-green)', badgeClass: 'badge-green', Icon: CheckCircle2 },
+  failed: { label: 'Failed', color: 'var(--color-status-red)', badgeClass: 'badge-red', Icon: AlertCircle },
+  cancelled: { label: 'Cancelled', color: 'var(--color-text-tertiary)', badgeClass: 'badge-default', Icon: XCircle },
+};
+
+const PRIORITY_BADGE: Record<GeminiTaskPriority, string> = {
+  critical: 'badge-red',
+  high: 'badge-orange',
+  med: 'badge-amber',
+  low: 'badge-default',
+};
+
+const KANBAN_COLUMNS: Array<{
+  id: KanbanColId;
+  label: string;
+  color: string;
+  badgeClass: string;
+  Icon: typeof Circle;
+  match: (t: GeminiTaskListRow) => boolean;
+}> = [
+  {
+    id: 'ready',
+    label: 'Ready Pending',
+    color: 'var(--color-status-yellow)',
+    badgeClass: 'badge-yellow',
+    Icon: Circle,
+    match: (t) => t.status === 'pending' && t.ready,
+  },
+  {
+    id: 'blocked',
+    label: 'Blocked',
+    color: 'var(--color-status-red)',
+    badgeClass: 'badge-red',
+    Icon: Ban,
+    match: (t) => t.status === 'blocked' || (t.status === 'pending' && !t.ready),
+  },
+  {
+    id: 'active',
+    label: 'Active',
+    color: 'var(--color-status-blue)',
+    badgeClass: 'badge-blue',
+    Icon: Loader2,
+    match: (t) => t.status === 'running' || t.status === 'waiting_for_user',
+  },
+  {
+    id: 'ended',
+    label: 'Completed / Ended',
+    color: 'var(--color-status-green)',
+    badgeClass: 'badge-green',
+    Icon: CheckCircle2,
+    match: (t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled',
+  },
+];
+
+function cardAccentColor(t: GeminiTaskListRow): string {
+  if (t.status === 'pending' && !t.ready) return 'var(--color-status-red)';
+  return STATUS_META[t.status]?.color ?? 'var(--color-text-tertiary)';
+}
 
 export function GeminiTasksPage() {
   const [includeRemoved, setIncludeRemoved] = useState(false);
-  const [view, setView] = useState<ViewMode>('board');
+  const [view, setView] = useState<ViewLayout>('kanban');
+  const [groupBy, setGroupBy] = useState<GroupBy>('none');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [projectFilter, setProjectFilter] = useState('');
+  const [accountFilter, setAccountFilter] = useState('');
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [mobileCol, setMobileCol] = useState<KanbanColId>('active');
   const [adoptSeed, setAdoptSeed] = useState<{
     title: string;
     prompt: string;
@@ -34,30 +132,108 @@ export function GeminiTasksPage() {
   const [banner, setBanner] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const { viewMode } = useDeviceInfo();
+  const isMobile = viewMode === 'mobile';
+
   const { tasks, graph, capacity, sessions, schedulerJob, loading, error, refresh } =
     useGeminiTasksOverview(includeRemoved);
   const actions = useGeminiTaskActions();
 
   const allItems = useMemo(() => tasks?.items ?? [], [tasks]);
+
+  const projectNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of allItems) {
+      const p = t.project || t.repo;
+      if (p) set.add(p);
+    }
+    return [...set].sort();
+  }, [allItems]);
+
+  const accountNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of capacity?.gemini ?? []) set.add(c.profile);
+    for (const t of allItems) {
+      if (t.assignment?.account) set.add(t.assignment.account);
+      else if (t.preferredAccount) set.add(t.preferredAccount);
+    }
+    return [...set].sort();
+  }, [allItems, capacity]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return allItems;
-    return allItems.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.id.toLowerCase().includes(q) ||
-        t.project.toLowerCase().includes(q) ||
-        t.repo.toLowerCase().includes(q) ||
-        t.tags.some((tag) => tag.includes(q)),
-    );
-  }, [allItems, search]);
+    return allItems.filter((t) => {
+      if (statusFilter !== 'all') {
+        if (statusFilter === 'blocked') {
+          if (!(t.status === 'blocked' || (t.status === 'pending' && !t.ready))) return false;
+        } else if (t.status !== statusFilter) {
+          return false;
+        }
+      }
+      if (projectFilter && (t.project || t.repo) !== projectFilter) return false;
+      if (accountFilter) {
+        const acct = t.assignment?.account || t.preferredAccount || '';
+        if (acct !== accountFilter) return false;
+      }
+      if (q) {
+        const hit =
+          t.title.toLowerCase().includes(q) ||
+          t.id.toLowerCase().includes(q) ||
+          t.project.toLowerCase().includes(q) ||
+          t.repo.toLowerCase().includes(q) ||
+          t.tags.some((tag) => tag.toLowerCase().includes(q));
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [allItems, statusFilter, projectFilter, accountFilter, search]);
 
-  const activeTasks = filtered.filter((t) => t.status === 'running' || t.status === 'waiting_for_user');
-  const readyPending = filtered.filter((t) => t.status === 'pending' && t.ready);
-  const blockedTasks = filtered.filter((t) => t.status === 'blocked' || (t.status === 'pending' && !t.ready));
-  const finishedTasks = filtered.filter((t) =>
-    t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled',
-  );
+  const groups = useMemo(() => {
+    if (groupBy === 'none') {
+      return [{ key: 'all', label: '', sublabel: '', tasks: filtered }];
+    }
+    const map = new Map<string, GeminiTaskListRow[]>();
+    for (const t of filtered) {
+      const k =
+        groupBy === 'project'
+          ? t.project || t.repo || '(no project)'
+          : groupBy === 'account'
+            ? t.assignment?.account || t.preferredAccount || '(unassigned)'
+            : t.parallelGroup || '(ungrouped)';
+      const list = map.get(k);
+      if (list) list.push(t);
+      else map.set(k, [t]);
+    }
+    return [...map.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, list]) => ({
+        key,
+        label: key,
+        sublabel:
+          groupBy === 'project'
+            ? 'project'
+            : groupBy === 'account'
+              ? 'account'
+              : 'parallel group',
+        tasks: list,
+      }));
+  }, [filtered, groupBy]);
+
+  const counts = tasks?.counts ?? {
+    shown: allItems.length,
+    total: allItems.length,
+    removed: 0,
+    pending: 0,
+    ready: allItems.filter((t) => t.status === 'pending' && t.ready).length,
+    blocked: allItems.filter((t) => t.status === 'blocked' || (t.status === 'pending' && !t.ready)).length,
+    running: allItems.filter((t) => t.status === 'running').length,
+    waiting: allItems.filter((t) => t.status === 'waiting_for_user').length,
+    completed: allItems.filter((t) => t.status === 'completed').length,
+    failed: allItems.filter((t) => t.status === 'failed').length,
+  };
+
+  const hasActiveFilters =
+    statusFilter !== 'all' || Boolean(projectFilter) || Boolean(accountFilter) || Boolean(search.trim());
 
   const runSched = async (
     label: string,
@@ -123,313 +299,851 @@ export function GeminiTasksPage() {
     setCreateOpen(true);
   };
 
+  const isDryRun = schedulerJob ? schedulerJob.config?.dryRun !== false : true;
+
   return (
-    <div className="flex h-full flex-col bg-neutral-950 text-neutral-100">
-      {/* Header & Scheduler Strip */}
-      <div className="border-b border-neutral-800 px-4 py-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <div>
-            <h1 className="text-base font-semibold">Gemini &amp; Antigravity Execution Tasks</h1>
-            <p className="text-xs text-neutral-400">
-              Cross-conversation active &amp; pending implementation queue (distinct from Backlog ideas)
-            </p>
+    <div
+      className="tasks-layout"
+      style={{ display: 'flex', height: '100%', background: 'var(--color-bg-root)' }}
+    >
+      {/* Mobile filter toggle (matches Claude Tasks) */}
+      <button
+        type="button"
+        className="tasks-filter-toggle"
+        onClick={() => setFilterOpen((o) => !o)}
+      >
+        <SlidersHorizontal size={14} />
+        <span>Filters</span>
+        {hasActiveFilters && (
+          <span className="badge badge-amber" style={{ fontSize: 9 }}>
+            Active
+          </span>
+        )}
+      </button>
+
+      {/* Left Filter Panel (matches Claude Tasks) */}
+      <aside
+        className={`tasks-filter-panel scrollbar-thin ${filterOpen ? 'open' : ''}`}
+        style={{
+          borderRight: '1px solid var(--color-border-default)',
+          padding: 16,
+          overflow: 'auto',
+          flexShrink: 0,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginBottom: 14,
+          }}
+        >
+          <h3 style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text-primary)', margin: 0 }}>
+            Gemini Tasks
+          </h3>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => {
+              setAdoptSeed(null);
+              setCreateOpen(true);
+            }}
+            style={{ gap: 4 }}
+          >
+            <Plus size={12} /> New
+          </button>
+        </div>
+
+        {/* Monospace Summary Box (matches Claude Tasks) */}
+        <div
+          style={{
+            padding: 10,
+            background: 'var(--color-bg-surface)',
+            border: '1px solid var(--color-border-subtle)',
+            borderRadius: 'var(--radius-md)',
+            marginBottom: 16,
+            fontSize: 11,
+            fontFamily: 'var(--font-mono)',
+            lineHeight: 1.6,
+          }}
+        >
+          <div style={{ color: 'var(--color-text-secondary)', marginBottom: 2 }}>
+            {counts.total} total tasks
           </div>
-          <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
+          <div style={{ color: 'var(--color-status-yellow)' }}>{counts.ready} ready</div>
+          <div style={{ color: 'var(--color-status-red)' }}>{counts.blocked} blocked</div>
+          <div style={{ color: 'var(--color-status-blue)' }}>
+            {counts.running + counts.waiting} active
+          </div>
+          <div style={{ color: 'var(--color-status-green)' }}>{counts.completed} completed</div>
+          {counts.failed > 0 && (
+            <div style={{ color: 'var(--color-status-orange)' }}>{counts.failed} failed</div>
+          )}
+        </div>
+
+        {/* Search */}
+        <div style={{ marginBottom: 14 }}>
+          <input
+            className="input"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter title, id, tag…"
+            style={{ fontSize: 11 }}
+          />
+        </div>
+
+        {/* View toggle */}
+        <div style={{ marginBottom: 16 }}>
+          <h4 style={sectionLabelStyle}>View</h4>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
             <button
-              disabled={busy}
-              onClick={() => void runSched('Preview tick', { mode: 'all', dryRun: true })}
-              className="inline-flex items-center gap-1 rounded border border-neutral-700 px-2.5 py-1.5 hover:bg-neutral-800 disabled:opacity-50"
+              type="button"
+              className={`btn btn-sm ${view === 'kanban' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => setView('kanban')}
+              style={{ justifyContent: 'flex-start', gap: 5 }}
             >
-              <Eye size={13} /> Preview Tick
+              <LayoutGrid size={12} /> Kanban
             </button>
             <button
-              disabled={busy}
-              onClick={() => void runSched('Reconcile states', { mode: 'reconcile', dryRun: false })}
-              className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+              type="button"
+              className={`btn btn-sm ${view === 'list' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => setView('list')}
+              style={{ justifyContent: 'flex-start', gap: 5 }}
             >
-              <GitBranch size={13} /> Reconcile
+              <List size={12} /> List
             </button>
             <button
-              disabled={busy}
-              onClick={() => void runSched('Summarize silent', { mode: 'summarize', dryRun: false })}
-              className="inline-flex items-center gap-1 rounded border border-purple-500/40 bg-purple-500/10 px-2.5 py-1.5 text-purple-300 hover:bg-purple-500/20 disabled:opacity-50"
+              type="button"
+              className={`btn btn-sm ${view === 'graph' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => setView('graph')}
+              style={{ justifyContent: 'flex-start', gap: 5 }}
             >
-              <Sparkles size={13} /> Summarize Silent
+              <GitBranch size={12} /> Graph
             </button>
             <button
-              disabled={busy}
-              onClick={() => void runSched('Dispatch ready', { mode: 'dispatch', dryRun: false })}
-              className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1.5 text-blue-300 hover:bg-blue-500/20 disabled:opacity-50"
+              type="button"
+              className={`btn btn-sm ${view === 'sessions' ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => setView('sessions')}
+              style={{ justifyContent: 'flex-start', gap: 5 }}
             >
-              <Play size={13} /> Dispatch Ready
-            </button>
-            <button
-              onClick={() => {
-                setAdoptSeed(null);
-                setCreateOpen(true);
-              }}
-              className="inline-flex items-center gap-1 rounded bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
-            >
-              <Plus size={13} /> New Task
-            </button>
-            <button
-              onClick={() => void refresh()}
-              disabled={loading}
-              className="rounded border border-neutral-700 p-1.5 text-neutral-300 hover:bg-neutral-800"
-              title="Refresh"
-            >
-              <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+              <Radio size={12} /> Sessions
             </button>
           </div>
         </div>
 
-        {/* Scheduler status & account headroom strip */}
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
-          {schedulerJob && (
-            <>
-              <button
-                onClick={() => void toggleScheduler()}
-                disabled={busy}
-                className={`rounded border px-2 py-1 ${
-                  schedulerJob.enabled
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                    : 'border-neutral-700 bg-neutral-900 text-neutral-400'
-                }`}
-              >
-                Scheduler: {schedulerJob.enabled ? 'ON' : 'OFF'}
-              </button>
-              <button
-                onClick={() => void toggleDryRun()}
-                disabled={busy}
-                className={`rounded border px-2 py-1 ${
-                  schedulerJob.config?.dryRun !== false
-                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                }`}
-                title="Toggle between dry-run preview and armed live dispatch"
-              >
-                {schedulerJob.config?.dryRun !== false ? 'Dry-Run (click to Arm Live)' : 'Armed Live'}
-              </button>
-            </>
-          )}
-          {tasks?.counts && (
-            <div className="flex flex-wrap items-center gap-1.5 rounded border border-neutral-800 bg-neutral-900/70 px-2 py-1 text-[11px] text-neutral-300">
-              <span>Running: <strong>{tasks.counts.running}</strong></span>
-              <span className="text-neutral-600">·</span>
-              <span>Waiting: <strong>{tasks.counts.waiting}</strong></span>
-              <span className="text-neutral-600">·</span>
-              <span>Ready: <strong>{tasks.counts.ready}</strong></span>
-              <span className="text-neutral-600">·</span>
-              <span>Blocked: <strong>{tasks.counts.blocked}</strong></span>
-              <span className="text-neutral-600">·</span>
-              <span>Completed: <strong>{tasks.counts.completed}</strong></span>
-              <span className="text-neutral-600">·</span>
-              <span>Failed: <strong>{tasks.counts.failed}</strong></span>
-              <span className="text-neutral-600">·</span>
-              <span>Total: <strong>{tasks.counts.total}</strong></span>
-            </div>
-          )}
-          {capacity?.gemini.map((c) => (
-            <div
-              key={`${c.node || 'local'}:${c.profile}`}
-              className={`rounded border px-2 py-1 ${
-                c.eligible
-                  ? 'border-blue-500/30 bg-blue-500/10 text-blue-200'
-                  : 'border-neutral-800 bg-neutral-900 text-neutral-400'
-              }`}
-              title={c.reasons.join(', ') || 'Eligible for dispatch'}
-            >
-              <span className="font-medium">{c.profile}</span>
-              <span className="ml-1.5 text-neutral-400">
-                {c.usageKnown ? `${Math.round(c.headroomPct)}% free` : 'quota ?'} · {c.activeTaskCount} active
-              </span>
-            </div>
+        {/* Group by */}
+        <div style={{ marginBottom: 16 }}>
+          <h4 style={sectionLabelStyle}>Group by</h4>
+          {(
+            [
+              { id: 'none', label: 'Flat' },
+              { id: 'project', label: 'Project' },
+              { id: 'account', label: 'Account' },
+              { id: 'parallelGroup', label: 'Parallel Group' },
+            ] as const
+          ).map((g) => (
+            <label key={g.id} style={radioLabelStyle(groupBy === g.id)}>
+              <input
+                type="radio"
+                name="gtGroupBy"
+                checked={groupBy === g.id}
+                onChange={() => setGroupBy(g.id)}
+                style={{ accentColor: 'var(--color-accent)' }}
+              />
+              {g.label}
+            </label>
           ))}
         </div>
 
-        {banner && (
-          <div className="mt-2 rounded border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-xs text-neutral-200">
-            {banner}
-          </div>
-        )}
-        {error && (
-          <div className="mt-2 rounded border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300">
-            {error}
-          </div>
-        )}
-      </div>
+        {/* Status filter */}
+        <div style={{ marginBottom: 16 }}>
+          <h4 style={sectionLabelStyle}>Status</h4>
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'pending', label: 'Pending' },
+              { id: 'blocked', label: 'Blocked' },
+              { id: 'running', label: 'Running' },
+              { id: 'waiting_for_user', label: 'Waiting' },
+              { id: 'completed', label: 'Completed' },
+              { id: 'failed', label: 'Failed' },
+              { id: 'cancelled', label: 'Cancelled' },
+            ] as const
+          ).map((s) => (
+            <label key={s.id} style={radioLabelStyle(statusFilter === s.id)}>
+              <input
+                type="radio"
+                name="gtStatus"
+                checked={statusFilter === s.id}
+                onChange={() => setStatusFilter(s.id)}
+                style={{ accentColor: 'var(--color-accent)' }}
+              />
+              {s.label}
+            </label>
+          ))}
+        </div>
 
-      {/* View Switcher & Filters */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-neutral-800 px-4 py-2 text-xs">
-        <button
-          onClick={() => setView('board')}
-          className={`inline-flex items-center gap-1 rounded px-2.5 py-1 ${view === 'board' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-neutral-200'}`}
+        {/* Project filter */}
+        {projectNames.length > 0 && (
+          <div style={{ marginBottom: 14 }}>
+            <h4 style={sectionLabelStyle}>Project</h4>
+            <select
+              className="input"
+              value={projectFilter}
+              onChange={(e) => setProjectFilter(e.target.value)}
+              style={{ fontSize: 11 }}
+            >
+              <option value="">All projects</option>
+              {projectNames.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {/* Account filter */}
+        {accountNames.length > 0 && (
+          <div style={{ marginBottom: 14 }}>
+            <h4 style={sectionLabelStyle}>Account</h4>
+            <select
+              className="input"
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value)}
+              style={{ fontSize: 11 }}
+            >
+              <option value="">All accounts</option>
+              {accountNames.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            fontSize: 11,
+            color: 'var(--color-text-tertiary)',
+            cursor: 'pointer',
+          }}
         >
-          <LayoutList size={13} /> Board ({allItems.length})
-        </button>
-        <button
-          onClick={() => setView('graph')}
-          className={`inline-flex items-center gap-1 rounded px-2.5 py-1 ${view === 'graph' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-neutral-200'}`}
-        >
-          <GitBranch size={13} /> Dependencies ({graph?.edges.length ?? 0})
-        </button>
-        <button
-          onClick={() => setView('sessions')}
-          className={`inline-flex items-center gap-1 rounded px-2.5 py-1 ${view === 'sessions' ? 'bg-neutral-800 text-white' : 'text-neutral-400 hover:text-neutral-200'}`}
-        >
-          <Radio size={13} /> Observed Sessions ({sessions.length})
-        </button>
-        <input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Filter by title, repo, tag, or id…"
-          className="ml-auto w-60 rounded border border-neutral-700 bg-neutral-900 px-2.5 py-1 text-xs"
-        />
-        <label className="flex cursor-pointer items-center gap-1.5 text-neutral-400">
           <input
             type="checkbox"
             checked={includeRemoved}
             onChange={(e) => setIncludeRemoved(e.target.checked)}
+            style={{ accentColor: 'var(--color-accent)' }}
           />
-          Removed
+          Show removed
         </label>
-      </div>
+      </aside>
 
-      {/* Main Content */}
-      <div className="flex-1 overflow-y-auto p-4">
-        {view === 'board' && (
-          <div className="space-y-6">
-            <TaskSection
-              title={`Active Running (${activeTasks.length})`}
-              tasks={activeTasks}
-              emptyText="No active running tasks."
-              onSelect={setSelectedId}
-            />
-            <TaskSection
-              title={`Ready Pending (${readyPending.length})`}
-              tasks={readyPending}
-              emptyText="No unblocked pending tasks."
-              onSelect={setSelectedId}
-              actionLabel="Dispatch"
-              onAction={(t) => void runSched(`Dispatch ${t.id}`, { mode: 'dispatch', dryRun: false, taskId: t.id })}
-            />
-            <TaskSection
-              title={`Blocked (${blockedTasks.length})`}
-              tasks={blockedTasks}
-              emptyText="No blocked tasks."
-              onSelect={setSelectedId}
-            />
-            {finishedTasks.length > 0 && (
-              <TaskSection
-                title={`Completed / Failed / Cancelled (${finishedTasks.length})`}
-                tasks={finishedTasks}
-                emptyText=""
-                onSelect={setSelectedId}
+      {/* Right Main Area */}
+      <div
+        style={{
+          flex: 1,
+          display: 'flex',
+          flexDirection: 'column',
+          minWidth: 0,
+          overflow: 'hidden',
+        }}
+      >
+        {/* Top Control Bar */}
+        <header
+          style={{
+            padding: '10px 16px',
+            borderBottom: '1px solid var(--color-border-default)',
+            background: 'var(--color-bg-surface)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+            flexShrink: 0,
+          }}
+        >
+          {schedulerJob && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => void toggleScheduler()}
+                style={{
+                  background: schedulerJob.enabled
+                    ? 'rgba(74, 222, 128, 0.14)'
+                    : 'var(--color-bg-elevated)',
+                  color: schedulerJob.enabled
+                    ? 'var(--color-status-green)'
+                    : 'var(--color-text-secondary)',
+                  border: `1px solid ${schedulerJob.enabled ? 'rgba(74, 222, 128, 0.35)' : 'var(--color-border-default)'}`,
+                }}
+              >
+                Scheduler: {schedulerJob.enabled ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => void toggleDryRun()}
+                title="Toggle between dry-run preview and armed live dispatch"
+                style={{
+                  background: isDryRun
+                    ? 'rgba(253, 224, 71, 0.12)'
+                    : 'rgba(74, 222, 128, 0.14)',
+                  color: isDryRun
+                    ? 'var(--color-status-yellow)'
+                    : 'var(--color-status-green)',
+                  border: `1px solid ${isDryRun ? 'rgba(253, 224, 71, 0.35)' : 'rgba(74, 222, 128, 0.35)'}`,
+                }}
+              >
+                {isDryRun ? 'Dry-Run (click to Arm Live)' : 'Armed Live'}
+              </button>
+            </>
+          )}
+
+          {/* Account quota chips */}
+          {capacity?.gemini.map((c) => (
+            <span
+              key={`${c.node || 'local'}:${c.profile}`}
+              className={`badge ${c.eligible ? 'badge-blue' : 'badge-default'}`}
+              title={c.reasons.join(', ') || 'Eligible for dispatch'}
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}
+            >
+              {c.profile} · {c.usageKnown ? `${Math.round(c.headroomPct)}% free` : 'quota ?'} ·{' '}
+              {c.activeTaskCount} active
+            </span>
+          ))}
+
+          {/* Right-aligned toolbar actions */}
+          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={busy}
+              onClick={() => void runSched('Preview tick', { mode: 'all', dryRun: true })}
+              style={{ gap: 4 }}
+            >
+              <Eye size={12} /> Preview
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={busy}
+              onClick={() => void runSched('Reconcile states', { mode: 'reconcile', dryRun: false })}
+              style={{ gap: 4 }}
+            >
+              <GitBranch size={12} /> Reconcile
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={busy}
+              onClick={() => void runSched('Summarize silent', { mode: 'summarize', dryRun: false })}
+              style={{ gap: 4 }}
+            >
+              <Sparkles size={12} /> Summarize
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              disabled={busy}
+              onClick={() => void runSched('Dispatch ready', { mode: 'dispatch', dryRun: false })}
+              style={{ gap: 4 }}
+            >
+              <Play size={12} /> Dispatch
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => {
+                setAdoptSeed(null);
+                setCreateOpen(true);
+              }}
+              style={{ gap: 4 }}
+            >
+              <Plus size={12} /> New Task
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost btn-icon"
+              onClick={() => void refresh()}
+              disabled={loading}
+              title="Refresh"
+            >
+              <RefreshCw
+                size={13}
+                style={loading ? { animation: 'spin 1s linear infinite' } : undefined}
               />
-            )}
+            </button>
+          </div>
+        </header>
+
+        {/* Banner / Error */}
+        {banner && (
+          <div
+            style={{
+              padding: '7px 16px',
+              fontSize: 11,
+              fontFamily: 'var(--font-mono)',
+              color: 'var(--color-text-primary)',
+              background: 'var(--color-bg-elevated)',
+              borderBottom: '1px solid var(--color-border-subtle)',
+            }}
+          >
+            {banner}
+          </div>
+        )}
+        {error && (
+          <div
+            style={{
+              padding: '7px 16px',
+              fontSize: 11,
+              color: 'var(--color-status-red)',
+              background: 'rgba(248, 113, 113, 0.1)',
+              borderBottom: '1px solid rgba(248, 113, 113, 0.3)',
+            }}
+          >
+            {error}
           </div>
         )}
 
-        {view === 'graph' && (
-          <div className="space-y-3">
-            {(!graph || graph.nodes.length === 0) ? (
-              <div className="rounded border border-neutral-800 bg-neutral-900/40 p-6 text-center text-xs text-neutral-400">
-                No tasks in the dependency graph yet.
-              </div>
-            ) : (
-              <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-                {graph.nodes.map((node) => {
-                  const outs = graph.edges.filter((e) => e.from === node.id);
-                  const ins = graph.edges.filter((e) => e.to === node.id);
-                  return (
-                    <button
-                      key={node.id}
-                      onClick={() => setSelectedId(node.id)}
-                      className="rounded-lg border border-neutral-800 bg-neutral-900/60 p-3 text-left transition hover:border-neutral-600"
-                    >
-                      <div className="flex items-center gap-2 text-[11px]">
-                        <span className="font-mono text-neutral-500">{node.id}</span>
-                        <span
-                          className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase"
-                          style={{ backgroundColor: `${STATUS_COLORS[node.status]}22`, color: STATUS_COLORS[node.status] }}
-                        >
-                          {node.status}
+        {/* Scrollable Content Pane */}
+        <div
+          style={{ flex: 1, overflow: 'auto', padding: 16 }}
+          className="scrollbar-thin"
+        >
+          {loading && allItems.length === 0 && (
+            <div className="empty-state" style={{ height: '100%' }}>
+              <Loader2 size={24} style={{ animation: 'spin 1s linear infinite' }} />
+              <span style={{ fontSize: 12 }}>Loading tasks…</span>
+            </div>
+          )}
+
+          {view === 'kanban' && (!loading || allItems.length > 0) && (
+            <>
+              {filtered.length === 0 ? (
+                <div className="empty-state" style={{ padding: '64px 16px' }}>
+                  <Circle size={28} className="empty-state-icon" />
+                  <span style={{ fontSize: 13 }}>
+                    {allItems.length > 0 ? 'No matching tasks' : 'No execution tasks yet'}
+                  </span>
+                  <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                    {allItems.length > 0
+                      ? 'Try adjusting your filters'
+                      : 'Create a task or adopt a live session to track work across Gemini & Antigravity'}
+                  </span>
+                </div>
+              ) : (
+                groups.map((group) => (
+                  <div key={group.key} style={{ marginBottom: 20 }}>
+                    {groupBy !== 'none' && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          marginBottom: 12,
+                          padding: '8px 12px',
+                          background: 'var(--color-bg-surface)',
+                          borderRadius: 'var(--radius-md)',
+                          border: '1px solid var(--color-border-default)',
+                        }}
+                      >
+                        <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text-primary)' }}>
+                          {group.label}
                         </span>
-                        {node.parallelGroup && (
-                          <span className="ml-auto rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                            {node.parallelGroup}
+                        {group.sublabel && (
+                          <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+                            {group.sublabel}
                           </span>
                         )}
+                        <div style={{ flex: 1 }} />
+                        <span
+                          style={{
+                            fontSize: 10,
+                            color: 'var(--color-text-tertiary)',
+                            fontFamily: 'var(--font-mono)',
+                          }}
+                        >
+                          {group.tasks.length} task{group.tasks.length !== 1 ? 's' : ''}
+                        </span>
                       </div>
-                      <div className="mt-1.5 text-sm font-medium text-neutral-100">{node.title}</div>
-                      {outs.length > 0 && (
-                        <div className="mt-2 space-y-0.5 text-[11px] text-neutral-400">
-                          {outs.map((e) => (
-                            <div key={`${e.from}-${e.to}`}>
-                              ↳ {e.kind} <span className="font-mono text-neutral-300">{e.to}</span>{' '}
-                              <span className={e.satisfied ? 'text-emerald-400' : 'text-amber-400'}>
-                                ({e.satisfied ? 'ok' : 'waiting'})
+                    )}
+
+                    <div className="kanban-board">
+                      {KANBAN_COLUMNS.map((col) => {
+                        if (isMobile && col.id !== mobileCol) return null;
+                        const items = group.tasks.filter(col.match);
+                        return (
+                          <div key={col.id} className="kanban-column">
+                            <div className="kanban-column-header">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <col.Icon size={14} style={{ color: col.color }} />
+                                <span style={{ color: 'var(--color-text-primary)' }}>{col.label}</span>
+                              </div>
+                              <span className={`badge ${col.badgeClass}`} style={{ fontSize: 10 }}>
+                                {items.length}
                               </span>
                             </div>
-                          ))}
-                        </div>
-                      )}
-                      {ins.length > 0 && (
-                        <div className="mt-1 text-[10px] text-neutral-500">
-                          Unblocks {ins.length} downstream task(s)
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {view === 'sessions' && (
-          <div className="space-y-2">
-            {sessions.length === 0 ? (
-              <div className="rounded border border-neutral-800 bg-neutral-900/40 p-6 text-center text-xs text-neutral-400">
-                No cached Gemini or local Antigravity sessions found.
-              </div>
-            ) : (
-              sessions.map((s) => (
-                <div
-                  key={`${s.runtime}:${s.id}`}
-                  className="flex flex-wrap items-center gap-3 rounded-lg border border-neutral-800 bg-neutral-900/50 px-3 py-2.5 text-xs"
-                >
-                  <span className="rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-300">
-                    {RUNTIME_LABELS[s.runtime]}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium text-neutral-100">{s.title}</div>
-                    <div className="truncate font-mono text-[10px] text-neutral-500">
-                      {s.id} {s.account ? `· ${s.account}` : ''} {s.project ? `· ${s.project}` : ''}
+                            <div className="kanban-column-body scrollbar-thin">
+                              {items.map((task) => (
+                                <GeminiKanbanCard
+                                  key={task.id}
+                                  task={task}
+                                  busy={busy}
+                                  onSelect={() => setSelectedId(task.id)}
+                                  onDispatch={() =>
+                                    void runSched(`Dispatch ${task.id}`, {
+                                      mode: 'dispatch',
+                                      dryRun: false,
+                                      taskId: task.id,
+                                    })
+                                  }
+                                />
+                              ))}
+                              {items.length === 0 && (
+                                <div
+                                  style={{
+                                    padding: 12,
+                                    fontSize: 11,
+                                    color: 'var(--color-text-tertiary)',
+                                    textAlign: 'center',
+                                  }}
+                                >
+                                  No tasks
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
-                  {s.trackedByTaskId ? (
-                    <button
-                      onClick={() => setSelectedId(s.trackedByTaskId)}
-                      className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20"
-                    >
-                      Tracked: {s.trackedByTaskId} ({s.trackedByTaskStatus})
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => adoptSession(s)}
-                      className="rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] text-blue-300 hover:bg-blue-500/20"
-                    >
-                      Adopt as Task
-                    </button>
-                  )}
+                ))
+              )}
+            </>
+          )}
+
+          {view === 'list' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {filtered.length === 0 ? (
+                <div className="empty-state" style={{ padding: '64px 16px' }}>
+                  <List size={28} className="empty-state-icon" />
+                  <span style={{ fontSize: 13 }}>No tasks found</span>
                 </div>
-              ))
-            )}
-          </div>
-        )}
+              ) : (
+                filtered.map((task) => {
+                  const meta = STATUS_META[task.status];
+                  return (
+                    <div
+                      key={task.id}
+                      onClick={() => setSelectedId(task.id)}
+                      className="card task-list-row"
+                      style={{
+                        padding: '8px 10px',
+                        fontSize: 12,
+                        cursor: 'pointer',
+                        borderLeft: `2px solid ${cardAccentColor(task)}`,
+                        opacity: task.removed ? 0.55 : 1,
+                        alignItems: 'center',
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          color: 'var(--color-text-tertiary)',
+                          fontSize: 11,
+                        }}
+                      >
+                        {task.id}
+                      </span>
+                      <span
+                        style={{
+                          color: 'var(--color-text-primary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {task.title}
+                      </span>
+                      <span
+                        className={`badge ${meta.badgeClass} task-list-status`}
+                        style={{ fontSize: 10, width: 'fit-content' }}
+                      >
+                        {meta.label}
+                      </span>
+                      <span
+                        className="task-list-project"
+                        style={{
+                          fontSize: 10,
+                          color: 'var(--color-text-tertiary)',
+                          fontFamily: 'var(--font-mono)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        <span>
+                          {task.assignment?.account || task.project || task.repo || '—'}
+                          {typeof task.progressPct === 'number' ? ` · ${task.progressPct}%` : ''}
+                        </span>
+                        {task.status === 'pending' && task.ready && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            disabled={busy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void runSched(`Dispatch ${task.id}`, {
+                                mode: 'dispatch',
+                                dryRun: false,
+                                taskId: task.id,
+                              });
+                            }}
+                            style={{ padding: '2px 6px', fontSize: 10 }}
+                          >
+                            Dispatch
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {view === 'graph' && (
+            <>
+              {!graph || graph.nodes.length === 0 ? (
+                <div className="empty-state" style={{ padding: '64px 16px' }}>
+                  <GitBranch size={28} className="empty-state-icon" />
+                  <span style={{ fontSize: 13 }}>No tasks in the dependency graph yet</span>
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+                    gap: 12,
+                  }}
+                >
+                  {graph.nodes.map((node) => {
+                    const meta = STATUS_META[node.status];
+                    const outs = graph.edges.filter((e) => e.from === node.id);
+                    const ins = graph.edges.filter((e) => e.to === node.id);
+                    return (
+                      <div
+                        key={node.id}
+                        className="card"
+                        onClick={() => setSelectedId(node.id)}
+                        style={{
+                          padding: 12,
+                          cursor: 'pointer',
+                          borderLeft: `3px solid ${meta.color}`,
+                          opacity: node.removed ? 0.55 : 1,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                          <span
+                            style={{
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: 10,
+                              color: 'var(--color-text-tertiary)',
+                            }}
+                          >
+                            {node.id}
+                          </span>
+                          <span className={`badge ${meta.badgeClass}`} style={{ fontSize: 9 }}>
+                            {meta.label}
+                          </span>
+                          {node.parallelGroup && (
+                            <span
+                              className="badge badge-cyan"
+                              style={{ fontSize: 9, marginLeft: 'auto' }}
+                            >
+                              {node.parallelGroup}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 500,
+                            color: 'var(--color-text-primary)',
+                            marginBottom: outs.length > 0 || ins.length > 0 ? 8 : 0,
+                          }}
+                        >
+                          {node.title}
+                        </div>
+                        {outs.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                            {outs.map((e) => (
+                              <div
+                                key={`${e.from}-${e.to}`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  fontSize: 11,
+                                  color: 'var(--color-text-secondary)',
+                                }}
+                              >
+                                <ArrowLeft size={10} style={{ color: e.satisfied ? 'var(--color-status-green)' : 'var(--color-status-yellow)' }} />
+                                <span>{e.kind}</span>
+                                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}>{e.to}</span>
+                                <span
+                                  style={{
+                                    marginLeft: 'auto',
+                                    fontSize: 10,
+                                    color: e.satisfied
+                                      ? 'var(--color-status-green)'
+                                      : 'var(--color-status-yellow)',
+                                  }}
+                                >
+                                  {e.satisfied ? 'ok' : 'waiting'}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {ins.length > 0 && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              marginTop: 6,
+                              fontSize: 10,
+                              color: 'var(--color-status-blue)',
+                            }}
+                          >
+                            <ArrowRight size={10} /> Unblocks {ins.length} task{ins.length !== 1 ? 's' : ''}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
+          {view === 'sessions' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {sessions.length === 0 ? (
+                <div className="empty-state" style={{ padding: '64px 16px' }}>
+                  <Radio size={28} className="empty-state-icon" />
+                  <span style={{ fontSize: 13 }}>No cached Gemini or local Antigravity sessions found</span>
+                </div>
+              ) : (
+                sessions.map((s) => (
+                  <div
+                    key={`${s.runtime}:${s.id}`}
+                    className="card"
+                    style={{
+                      padding: '10px 12px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span className="badge badge-default" style={{ fontSize: 10 }}>
+                      {RUNTIME_LABELS[s.runtime]}
+                    </span>
+                    <div style={{ flex: 1, minWidth: 180 }}>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 500,
+                          color: 'var(--color-text-primary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {s.title}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 10,
+                          fontFamily: 'var(--font-mono)',
+                          color: 'var(--color-text-tertiary)',
+                        }}
+                      >
+                        {s.id}
+                        {s.account ? ` · ${s.account}` : ''}
+                        {s.project ? ` · ${s.project}` : ''}
+                      </div>
+                    </div>
+                    {s.trackedByTaskId ? (
+                      <button
+                        type="button"
+                        className="badge badge-green"
+                        onClick={() => setSelectedId(s.trackedByTaskId)}
+                        style={{ cursor: 'pointer', border: 'none' }}
+                      >
+                        Tracked: {s.trackedByTaskId} ({s.trackedByTaskStatus})
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-secondary"
+                        onClick={() => adoptSession(s)}
+                      >
+                        Adopt as Task
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
+      {/* Mobile Kanban FAB bar (matches Claude Tasks) */}
+      {isMobile && view === 'kanban' && (
+        <div className="kanban-fab-bar">
+          {KANBAN_COLUMNS.map((col) => {
+            const count = filtered.filter(col.match).length;
+            return (
+              <button
+                key={col.id}
+                type="button"
+                className={`kanban-fab-btn ${mobileCol === col.id ? 'active' : ''}`}
+                style={{ '--fab-color': col.color } as CSSProperties}
+                onClick={() => setMobileCol(col.id)}
+              >
+                <col.Icon size={12} />
+                <span>{col.id === 'ended' ? 'Done' : col.label.split(' ')[0]}</span>
+                <span className="kanban-fab-count">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Detail Drawer */}
+      {selectedId && (
+        <TaskDetailDrawer
+          taskId={selectedId}
+          allTasks={allItems}
+          onClose={() => setSelectedId(null)}
+          onChanged={() => void refresh()}
+          onSelectTask={setSelectedId}
+        />
+      )}
+
+      {/* Create / Adopt Modal */}
       {createOpen && (
         <TaskCreateModal
           existingTasks={allItems}
@@ -446,112 +1160,202 @@ export function GeminiTasksPage() {
           }}
         />
       )}
-
-      {selectedId && (
-        <TaskDetailDrawer
-          taskId={selectedId}
-          allTasks={allItems}
-          onClose={() => setSelectedId(null)}
-          onChanged={() => void refresh()}
-          onSelectTask={setSelectedId}
-        />
-      )}
     </div>
   );
 }
 
-function TaskSection({
-  title,
-  tasks,
-  emptyText,
+function GeminiKanbanCard({
+  task,
+  busy,
   onSelect,
-  actionLabel,
-  onAction,
+  onDispatch,
 }: {
-  title: string;
-  tasks: GeminiTaskListRow[];
-  emptyText: string;
-  onSelect: (id: string) => void;
-  actionLabel?: string;
-  onAction?: (t: GeminiTaskListRow) => void;
+  task: GeminiTaskListRow;
+  busy: boolean;
+  onSelect: () => void;
+  onDispatch: () => void;
 }) {
+  const isBlocked = task.status === 'blocked' || (task.status === 'pending' && !task.ready);
+  const accent = cardAccentColor(task);
+  const progress = typeof task.progressPct === 'number' ? Math.max(0, Math.min(100, task.progressPct)) : null;
+
   return (
-    <section>
-      <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-neutral-400">{title}</h2>
-      {tasks.length === 0 ? (
-        emptyText ? <div className="rounded border border-dashed border-neutral-800 p-3 text-xs text-neutral-500">{emptyText}</div> : null
-      ) : (
-        <div className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
-          {tasks.map((t) => (
-            <div
-              key={t.id}
-              onClick={() => onSelect(t.id)}
-              className="cursor-pointer rounded-lg border border-neutral-800 bg-neutral-900/60 p-3 transition hover:border-neutral-600"
-            >
-              <div className="flex items-center gap-1.5 text-[10px]">
-                <span className="font-mono text-neutral-500">{t.id}</span>
-                <span
-                  className="rounded px-1.5 py-0.5 font-medium uppercase"
-                  style={{ backgroundColor: `${STATUS_COLORS[t.status]}22`, color: STATUS_COLORS[t.status] }}
-                >
-                  {t.status}
-                </span>
-                <span
-                  className="rounded px-1.5 py-0.5 font-medium uppercase"
-                  style={{ backgroundColor: `${PRIORITY_COLORS[t.priority]}22`, color: PRIORITY_COLORS[t.priority] }}
-                >
-                  {t.priority}
-                </span>
-                {t.lastSummarySource !== 'none' && (
-                  <span className="ml-auto rounded bg-neutral-800 px-1.5 py-0.5 text-neutral-300">
-                    {t.lastSummarySource === 'scheduler-summary' ? 'summary' : t.lastSummarySource}
-                  </span>
-                )}
-              </div>
+    <div
+      className="kanban-card"
+      onClick={onSelect}
+      style={{
+        borderLeftColor: accent,
+        opacity: task.removed ? 0.45 : isBlocked ? 0.85 : 1,
+      }}
+    >
+      {/* Top badges row */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 5,
+          marginBottom: 5,
+          flexWrap: 'wrap',
+        }}
+      >
+        <span
+          style={{
+            fontFamily: 'var(--font-mono)',
+            fontSize: 10,
+            color: 'var(--color-text-tertiary)',
+          }}
+        >
+          {task.id}
+        </span>
+        <span className={`badge ${PRIORITY_BADGE[task.priority]}`} style={{ fontSize: 9, padding: '1px 6px' }}>
+          {task.priority}
+        </span>
+        {(task.project || task.repo) && (
+          <span className="badge badge-default" style={{ fontSize: 9, padding: '1px 6px' }}>
+            {task.project || task.repo}
+          </span>
+        )}
+        {task.parallelGroup && (
+          <span className="badge badge-cyan" style={{ fontSize: 9, padding: '1px 6px' }}>
+            {task.parallelGroup}
+          </span>
+        )}
+      </div>
 
-              <div className="mt-1.5 text-sm font-medium text-neutral-100">{t.title}</div>
+      {/* Title */}
+      <div
+        style={{
+          fontSize: 12,
+          color: 'var(--color-text-primary)',
+          lineHeight: 1.4,
+          fontWeight: 500,
+        }}
+      >
+        {task.title}
+      </div>
 
-              {t.summaryExcerpt && (
-                <div className="mt-1 line-clamp-2 text-xs text-neutral-400">{t.summaryExcerpt}</div>
-              )}
-
-              {typeof t.progressPct === 'number' && (
-                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-neutral-800">
-                  <div className="h-full rounded-full bg-blue-500" style={{ width: `${t.progressPct}%` }} />
-                </div>
-              )}
-
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-neutral-400">
-                {t.assignment && (
-                  <span>
-                    {RUNTIME_LABELS[t.assignment.runtime]}
-                    {t.assignment.account ? ` · ${t.assignment.account}` : ''}
-                  </span>
-                )}
-                {!t.assignment && (t.repo || t.project) && <span>{t.repo || t.project}</span>}
-                {t.blockedByIds.length > 0 && (
-                  <span className="text-amber-400">blocked by {t.blockedByIds.join(', ')}</span>
-                )}
-                {t.dependentsCount > 0 && (
-                  <span className="text-neutral-500">{t.dependentsCount} downstream</span>
-                )}
-                <span className="ml-auto text-neutral-500">{formatRelativeTime(t.updatedAt)}</span>
-                {actionLabel && onAction && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onAction(t);
-                    }}
-                    className="rounded border border-blue-500/40 bg-blue-500/10 px-2 py-0.5 text-[10px] text-blue-300 hover:bg-blue-500/20"
-                  >
-                    {actionLabel}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+      {/* Phase / excerpt */}
+      {(task.phase || task.summaryExcerpt) && (
+        <div
+          style={{
+            marginTop: 4,
+            fontSize: 11,
+            color: 'var(--color-text-secondary)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {task.phase ? `[${task.phase}] ` : ''}
+          {task.summaryExcerpt}
         </div>
       )}
-    </section>
+
+      {/* Progress bar */}
+      {progress !== null && (
+        <div
+          style={{
+            marginTop: 6,
+            height: 3,
+            borderRadius: 99,
+            background: 'var(--color-bg-active)',
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              width: `${progress}%`,
+              height: '100%',
+              background:
+                task.status === 'completed'
+                  ? 'var(--color-status-green)'
+                  : 'var(--color-status-blue)',
+            }}
+          />
+        </div>
+      )}
+
+      {/* Footer: dep arrows, runtime/account, quick dispatch */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          marginTop: 7,
+          fontSize: 10,
+          color: 'var(--color-text-tertiary)',
+          flexWrap: 'wrap',
+        }}
+      >
+        {task.blockedByCount > 0 && (
+          <span
+            style={{
+              color: 'var(--color-status-red)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 2,
+            }}
+            title={`Blocked by: ${task.blockedByIds.join(', ')}`}
+          >
+            <ArrowLeft size={9} /> {task.blockedByCount}
+          </span>
+        )}
+        {task.dependentsCount > 0 && (
+          <span
+            style={{
+              color: 'var(--color-status-blue)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 2,
+            }}
+            title={`Unblocks ${task.dependentsCount} task(s)`}
+          >
+            <ArrowRight size={9} /> {task.dependentsCount}
+          </span>
+        )}
+        {task.assignment && (
+          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}>
+            {RUNTIME_LABELS[task.assignment.runtime]}
+            {task.assignment.account ? ` · ${task.assignment.account}` : ''}
+          </span>
+        )}
+        {!task.assignment && task.lastSummaryAt && (
+          <span>{formatRelativeTime(task.lastSummaryAt)}</span>
+        )}
+        {task.status === 'pending' && task.ready && (
+          <button
+            type="button"
+            className="btn btn-sm btn-secondary"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDispatch();
+            }}
+            style={{ marginLeft: 'auto', padding: '2px 7px', fontSize: 10 }}
+          >
+            Dispatch
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
+
+const sectionLabelStyle: CSSProperties = {
+  fontSize: 11,
+  fontWeight: 600,
+  color: 'var(--color-text-tertiary)',
+  marginBottom: 8,
+  textTransform: 'uppercase',
+  letterSpacing: '0.04em',
+};
+
+const radioLabelStyle = (active: boolean): CSSProperties => ({
+  display: 'flex',
+  alignItems: 'center',
+  gap: 6,
+  fontSize: 12,
+  padding: '3px 0',
+  cursor: 'pointer',
+  color: active ? 'var(--color-text-primary)' : 'var(--color-text-tertiary)',
+});

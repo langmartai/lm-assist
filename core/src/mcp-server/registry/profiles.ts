@@ -53,6 +53,20 @@ export interface ProfileDefinition {
   description: string;
   /** Selectors this profile advertises. Empty means "everything" (see `admin`). */
   selectors: Selector[] | 'all';
+  /** Optional custom MCP `instructions` body (replaces default instructions body). */
+  instructions?: string;
+  /** Optional inline markdown content returned by `bootstrap()` for this profile. */
+  bootstrap?: string;
+  /** Optional path to a markdown file returned by `bootstrap()` (relative paths resolve against `<dataDir>`). */
+  bootstrapFile?: string;
+  /** Optional custom tool description for `bootstrap` in `tools/list`. */
+  bootstrapDescription?: string;
+  /** Optional custom tool description for `guide` in `tools/list`. */
+  guideDescription?: string;
+  /** Optional custom `guide(topic=...)` map: topic -> inline markdown or `file:<path>`. */
+  guides?: Record<string, string>;
+  /** Optional directory of `<topic>.md` files for `guide(topic=...)` (relative paths resolve against `<dataDir>`). */
+  guidesDir?: string;
 }
 
 /**
@@ -176,6 +190,138 @@ export function resolveProfileTools(profile: ProfileDefinition, available: strin
   return out;
 }
 
+/**
+ * Optional node-local custom profiles loaded from `<dataDir>/mcp-profiles.json`
+ * (or `mcp-profiles-dev.json` in dev). Lets an operator define private/custom
+ * connector surfaces (e.g. plugin-only profiles) without modifying shipped code.
+ * Built-in profiles and aliases always win and cannot be overridden.
+ */
+function customProfilesFile(): string {
+  return path.join(getDataDir(), `mcp-profiles${isDevRepo() ? '-dev' : ''}.json`);
+}
+
+let cachedCustom: { at: number; value: Record<string, ProfileDefinition> } | null = null;
+
+function loadCustomProfiles(): Record<string, ProfileDefinition> {
+  const now = Date.now();
+  if (cachedCustom && now - cachedCustom.at < TTL_MS) return cachedCustom.value;
+  const out: Record<string, ProfileDefinition> = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(customProfilesFile(), 'utf-8')) as {
+      profiles?: Record<string, Record<string, unknown>>;
+    };
+    const entries = raw && typeof raw === 'object' && raw.profiles && typeof raw.profiles === 'object'
+      ? Object.entries(raw.profiles)
+      : [];
+    const optStr = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+    for (const [name, def] of entries) {
+      if (!isValidPinSyntax(name)) continue;
+      if (Object.hasOwn(PROFILE_DEFINITIONS, name) || Object.hasOwn(PROFILE_ALIASES, name)) continue;
+      if (!def || typeof def !== 'object') continue;
+      const sels = def.selectors;
+      if (sels !== 'all' && (!Array.isArray(sels) || !sels.every((s) => typeof s === 'string' && s.trim().length > 0))) {
+        continue;
+      }
+      let guides: Record<string, string> | undefined;
+      if (def.guides && typeof def.guides === 'object' && !Array.isArray(def.guides)) {
+        const g: Record<string, string> = {};
+        for (const [k, v] of Object.entries(def.guides as Record<string, unknown>)) {
+          const key = k.trim().toLowerCase();
+          if (key && typeof v === 'string' && v.trim().length > 0) g[key] = v.trim();
+        }
+        if (Object.keys(g).length > 0) guides = g;
+      }
+      out[name] = {
+        description: optStr(def.description) ?? `Custom local MCP profile "${name}".`,
+        selectors: sels === 'all' ? 'all' : sels.map((s) => s.trim()),
+        ...(optStr(def.instructions) ? { instructions: optStr(def.instructions) } : {}),
+        ...(optStr(def.bootstrap) ? { bootstrap: optStr(def.bootstrap) } : {}),
+        ...(optStr(def.bootstrapFile) ? { bootstrapFile: optStr(def.bootstrapFile) } : {}),
+        ...(optStr(def.bootstrapDescription) ? { bootstrapDescription: optStr(def.bootstrapDescription) } : {}),
+        ...(optStr(def.guideDescription) ? { guideDescription: optStr(def.guideDescription) } : {}),
+        ...(guides ? { guides } : {}),
+        ...(optStr(def.guidesDir) ? { guidesDir: optStr(def.guidesDir) } : {}),
+      };
+    }
+  } catch {
+    // absent or unreadable ⇒ built-in profiles only. Never throw on the tools/list path.
+  }
+  cachedCustom = { at: now, value: out };
+  return out;
+}
+
+function resolveProfileFilePath(filePath: string): string {
+  return path.isAbsolute(filePath) ? filePath : path.join(getDataDir(), filePath);
+}
+
+/** True when `profileName` defines custom bootstrap content (inline or file-backed). */
+export function hasCustomBootstrap(profileName: string): boolean {
+  const p = getProfile(profileName);
+  return Boolean(p && (p.bootstrap || p.bootstrapFile));
+}
+
+/** Resolve custom bootstrap markdown for `profileName`, or null when using default playbooks. */
+export function resolveProfileBootstrapContent(profileName: string): string | null {
+  const p = getProfile(profileName);
+  if (!p) return null;
+  if (p.bootstrap) return p.bootstrap;
+  if (p.bootstrapFile) {
+    try {
+      const content = fs.readFileSync(resolveProfileFilePath(p.bootstrapFile), 'utf-8').trim();
+      if (content) return content;
+    } catch {
+      // Fall back cleanly if the file is missing/unreadable.
+    }
+  }
+  return null;
+}
+
+/** Resolve custom `guide(topic=...)` entries for `profileName` (from `guidesDir` + `guides`). */
+export function resolveProfileGuides(profileName: string): Record<string, string> | null {
+  const p = getProfile(profileName);
+  if (!p || (!p.guides && !p.guidesDir)) return null;
+  const out: Record<string, string> = {};
+  if (p.guidesDir) {
+    try {
+      const dir = resolveProfileFilePath(p.guidesDir);
+      for (const entry of fs.readdirSync(dir)) {
+        if (!entry.toLowerCase().endsWith('.md')) continue;
+        const topic = entry.slice(0, -3).trim().toLowerCase();
+        if (!topic) continue;
+        try {
+          const text = fs.readFileSync(path.join(dir, entry), 'utf-8').trim();
+          if (text) out[topic] = text;
+        } catch { /* ignore unreadable guide file */ }
+      }
+    } catch { /* ignore missing guidesDir */ }
+  }
+  if (p.guides) {
+    for (const [k, rawVal] of Object.entries(p.guides)) {
+      const topic = k.trim().toLowerCase();
+      if (!topic) continue;
+      if (rawVal.startsWith('file:')) {
+        const rel = rawVal.slice(5).trim();
+        if (!rel) continue;
+        try {
+          const text = fs.readFileSync(resolveProfileFilePath(rel), 'utf-8').trim();
+          if (text) out[topic] = text;
+        } catch { /* ignore unreadable guide file */ }
+      } else if (rawVal.trim()) {
+        out[topic] = rawVal.trim();
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** Built-in + any valid node-local custom profiles from `mcp-profiles.json`. */
+export function getAllProfileDefinitions(): Record<string, ProfileDefinition> {
+  const custom = loadCustomProfiles();
+  if (Object.keys(custom).length === 0) return PROFILE_DEFINITIONS;
+  return { ...PROFILE_DEFINITIONS, ...custom };
+}
+
 /** The canonical name for `name` — itself, or what its alias points at — or undefined
  *  when it names no profile. Own-key lookups on BOTH maps: a bare
  *  `PROFILE_DEFINITIONS[name]` accepted "constructor" / "__proto__" / "toString"
@@ -185,13 +331,16 @@ export function resolveProfileTools(profile: ProfileDefinition, available: strin
 export function canonicalProfileName(name: string): string | undefined {
   if (typeof name !== 'string') return undefined;
   const target = Object.hasOwn(PROFILE_ALIASES, name) ? PROFILE_ALIASES[name] : name;
-  return Object.hasOwn(PROFILE_DEFINITIONS, target) ? target : undefined;
+  const all = getAllProfileDefinitions();
+  return Object.hasOwn(all, target) ? target : undefined;
 }
 
 /** The definition for a profile name or alias; undefined for anything else. */
 export function getProfile(name: string): ProfileDefinition | undefined {
   const canonical = canonicalProfileName(name);
-  return canonical ? PROFILE_DEFINITIONS[canonical] : undefined;
+  if (!canonical) return undefined;
+  const all = getAllProfileDefinitions();
+  return Object.hasOwn(all, canonical) ? all[canonical] : undefined;
 }
 
 /** Filter advertised defs down to the profile. Unknown profile ⇒ unfiltered (fail open:
@@ -200,9 +349,25 @@ export function applyProfileToToolDefs<T extends { name: string }>(defs: T[], pr
   const profile = getProfile(profileName);
   // Fail OPEN on anything malformed: this runs inside tools/list, and a throw here
   // blanks the tool surface for every client of the node.
-  if (!profile || profile.selectors === 'all' || !Array.isArray(profile.selectors)) return defs;
-  const keep = resolveProfileTools(profile, defs.map((d) => d.name));
-  return defs.filter((d) => keep.has(d.name));
+  if (!profile) return defs;
+  const filtered = profile.selectors === 'all' || !Array.isArray(profile.selectors)
+    ? defs
+    : (() => {
+        const keep = resolveProfileTools(profile, defs.map((d) => d.name));
+        return defs.filter((d) => keep.has(d.name));
+      })();
+  if (!profile.bootstrapDescription && !profile.guideDescription) return filtered;
+  return filtered.map((d) => {
+    const desc = (d as { description?: unknown }).description;
+    if (typeof desc !== 'string') return d;
+    if (d.name === 'bootstrap' && profile.bootstrapDescription) {
+      return { ...d, description: profile.bootstrapDescription };
+    }
+    if (d.name === 'guide' && profile.guideDescription) {
+      return { ...d, description: profile.guideDescription };
+    }
+    return d;
+  });
 }
 
 /** Selectors that name nothing on this node — a typo, or a plugin that is not installed. */
@@ -267,7 +432,7 @@ export function setActiveProfile(name: string, setBy?: string): ProfileState {
   const canonical = canonicalProfileName(name);
   if (!canonical) {
     throw new Error(
-      `unknown profile "${name}". Known profiles: ${Object.keys(PROFILE_DEFINITIONS).join(', ')}.`
+      `unknown profile "${name}". Known profiles: ${Object.keys(getAllProfileDefinitions()).join(', ')}.`
     );
   }
   // An alias is stored as the name it points at, so the file never holds a retired name.
@@ -285,6 +450,7 @@ export function setActiveProfile(name: string, setBy?: string): ProfileState {
 /** Drop the memoised read — for tests and for an immediate post-write re-read. */
 export function _resetProfileCacheForTests(): void {
   cached = null;
+  cachedCustom = null;
 }
 
 // ── pins (request-scoped) ──────────────────────────────────────────────────────

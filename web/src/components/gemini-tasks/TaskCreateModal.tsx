@@ -1,8 +1,13 @@
 'use client';
-import { useState } from 'react';
+
+import { useState, type CSSProperties } from 'react';
 import { X } from 'lucide-react';
 import { useGeminiTaskActions } from '@/hooks/useGeminiTasks';
-import type { GeminiTaskListRow, GeminiTaskPriority, GeminiTaskTargetRuntime } from '@/lib/gemini-tasks-types';
+import type {
+  GeminiTaskListRow,
+  GeminiTaskPriority,
+  GeminiTaskTargetRuntime,
+} from '@/lib/gemini-tasks-types';
 
 interface Props {
   existingTasks: GeminiTaskListRow[];
@@ -87,60 +92,104 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-neutral-700 bg-neutral-950 p-5 text-neutral-100 shadow-2xl">
-        <div className="mb-4 flex items-center justify-between border-b border-neutral-800 pb-3">
-          <h2 className="text-sm font-semibold">
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 100,
+        background: 'rgba(0, 0, 0, 0.6)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+      }}
+      onClick={onClose}
+    >
+      <div
+        className="card scrollbar-thin"
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: '100%',
+          maxWidth: 640,
+          maxHeight: '90vh',
+          overflowY: 'auto',
+          padding: 20,
+          background: 'var(--color-bg-surface)',
+          boxShadow: '0 12px 48px rgba(0, 0, 0, 0.6)',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingBottom: 12,
+            marginBottom: 14,
+            borderBottom: '1px solid var(--color-border-default)',
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: 'var(--color-text-primary)' }}>
             {initialValues?.claim ? 'Adopt Live Session as Active Task' : 'New Execution Task'}
           </h2>
-          <button onClick={onClose} className="rounded p-1 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100">
-            <X size={16} />
+          <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onClose} aria-label="Close">
+            <X size={15} />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 12 }}>
           {error && (
-            <div className="rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-red-300">{error}</div>
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: 'var(--radius-md)',
+                background: 'rgba(248, 113, 113, 0.12)',
+                border: '1px solid rgba(248, 113, 113, 0.3)',
+                color: 'var(--color-status-red)',
+              }}
+            >
+              {error}
+            </div>
           )}
 
           <div>
-            <label className="mb-1 block text-neutral-400">Title *</label>
+            <label style={labelStyle}>Title *</label>
             <input
+              className="input"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g. Implement OAuth token refresh retry"
-              className="w-full rounded border border-neutral-700 bg-neutral-900 px-3 py-2 text-neutral-100"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-neutral-400">Implementation Prompt *</label>
+            <label style={labelStyle}>Implementation Prompt *</label>
             <textarea
+              className="input"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               rows={5}
               placeholder="Exact prompt to send to the next available Gemini Task or Antigravity session..."
-              className="w-full rounded border border-neutral-700 bg-neutral-900 px-3 py-2 font-mono text-xs text-neutral-100"
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 11, resize: 'vertical' }}
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-neutral-400">Short Context / Notes (optional)</label>
+            <label style={labelStyle}>Short Context / Notes (optional)</label>
             <input
+              className="input"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Optional context separate from the prompt"
-              className="w-full rounded border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-neutral-100"
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 10 }}>
             <div>
-              <label className="mb-1 block text-neutral-400">Priority</label>
+              <label style={labelStyle}>Priority</label>
               <select
+                className="input"
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as GeminiTaskPriority)}
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               >
                 <option value="critical">critical</option>
                 <option value="high">high</option>
@@ -149,11 +198,11 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-neutral-400">Target Runtime</label>
+              <label style={labelStyle}>Target Runtime</label>
               <select
+                className="input"
                 value={targetRuntime}
                 onChange={(e) => setTargetRuntime(e.target.value as GeminiTaskTargetRuntime)}
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               >
                 <option value="any">any</option>
                 <option value="gemini-task">gemini-task</option>
@@ -163,131 +212,162 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-neutral-400">Gemini Mode</label>
+              <label style={labelStyle}>Gemini Mode</label>
               <select
+                className="input"
                 value={geminiMode}
                 onChange={(e) => setGeminiMode(e.target.value as 'task' | 'chat')}
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               >
                 <option value="task">task</option>
                 <option value="chat">chat</option>
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-neutral-400">@Connector</label>
+              <label style={labelStyle}>@Connector</label>
               <input
+                className="input"
                 value={connectorMention}
                 onChange={(e) => setConnectorMention(e.target.value)}
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
             <div>
-              <label className="mb-1 block text-neutral-400">Preferred Account</label>
+              <label style={labelStyle}>Preferred Account</label>
               <input
+                className="input"
                 value={preferredAccount}
                 onChange={(e) => setPreferredAccount(e.target.value)}
                 placeholder="auto (highest quota)"
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               />
             </div>
             <div>
-              <label className="mb-1 block text-neutral-400">Repo / Owner</label>
+              <label style={labelStyle}>Repo / Owner</label>
               <input
+                className="input"
                 value={repo}
                 onChange={(e) => setRepo(e.target.value)}
                 placeholder="org/repo"
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               />
             </div>
             <div>
-              <label className="mb-1 block text-neutral-400">Branch</label>
+              <label style={labelStyle}>Branch</label>
               <input
+                className="input"
                 value={branch}
                 onChange={(e) => setBranch(e.target.value)}
                 placeholder="main"
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               />
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
             <div>
-              <label className="mb-1 block text-neutral-400">Project</label>
+              <label style={labelStyle}>Project</label>
               <input
+                className="input"
                 value={project}
                 onChange={(e) => setProject(e.target.value)}
                 placeholder="lm-assist"
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               />
             </div>
             <div>
-              <label className="mb-1 block text-neutral-400">Parallel Group</label>
+              <label style={labelStyle}>Parallel Group</label>
               <input
+                className="input"
                 value={parallelGroup}
                 onChange={(e) => setParallelGroup(e.target.value)}
                 placeholder="e.g. phase-2"
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               />
             </div>
             <div>
-              <label className="mb-1 block text-neutral-400">Exclusive Key</label>
+              <label style={labelStyle}>Exclusive Key</label>
               <input
+                className="input"
                 value={exclusiveKey}
                 onChange={(e) => setExclusiveKey(e.target.value)}
                 placeholder="e.g. deploy-prod"
-                className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-neutral-400">Origin Backlog ID (optional)</label>
+            <label style={labelStyle}>Origin Backlog ID (optional)</label>
             <input
+              className="input"
               value={backlogId}
               onChange={(e) => setBacklogId(e.target.value)}
               placeholder="bl_..."
-              className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-1.5"
+              style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}
             />
           </div>
 
           {existingTasks.length > 0 && (
             <div>
-              <label className="mb-1 block text-neutral-400">Depends On (blocking upstream tasks)</label>
-              <div className="max-h-32 space-y-1 overflow-y-auto rounded border border-neutral-800 bg-neutral-900/50 p-2">
+              <label style={labelStyle}>Depends On (blocking upstream tasks)</label>
+              <div
+                className="scrollbar-thin"
+                style={{
+                  maxHeight: 130,
+                  overflowY: 'auto',
+                  padding: 8,
+                  borderRadius: 'var(--radius-md)',
+                  background: 'var(--color-bg-root)',
+                  border: '1px solid var(--color-border-default)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
                 {existingTasks
                   .filter((t) => !t.removed)
                   .map((t) => (
-                    <label key={t.id} className="flex cursor-pointer items-center gap-2 text-[11px]">
+                    <label
+                      key={t.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 11,
+                        cursor: 'pointer',
+                        color: 'var(--color-text-primary)',
+                      }}
+                    >
                       <input
                         type="checkbox"
                         checked={dependsOn.includes(t.id)}
                         onChange={() => toggleDep(t.id)}
+                        style={{ accentColor: 'var(--color-accent)' }}
                       />
-                      <span className="font-mono text-neutral-500">{t.id}</span>
-                      <span className="truncate text-neutral-200">{t.title}</span>
-                      <span className="ml-auto text-neutral-500">{t.status}</span>
+                      <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-text-tertiary)' }}>
+                        {t.id}
+                      </span>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {t.title}
+                      </span>
+                      <span style={{ marginLeft: 'auto', color: 'var(--color-text-tertiary)', fontSize: 10 }}>
+                        {t.status}
+                      </span>
                     </label>
                   ))}
               </div>
             </div>
           )}
 
-          <div className="flex justify-end gap-2 border-t border-neutral-800 pt-3">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded border border-neutral-700 px-3 py-1.5 text-neutral-300 hover:bg-neutral-800"
-            >
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: 8,
+              paddingTop: 12,
+              borderTop: '1px solid var(--color-border-default)',
+            }}
+          >
+            <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
               Cancel
             </button>
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded bg-blue-600 px-4 py-1.5 font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-            >
+            <button type="submit" className="btn btn-sm btn-primary" disabled={saving}>
               {saving ? 'Saving…' : initialValues?.claim ? 'Adopt Task' : 'Create Task'}
             </button>
           </div>
@@ -296,3 +376,10 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
     </div>
   );
 }
+
+const labelStyle: CSSProperties = {
+  display: 'block',
+  marginBottom: 4,
+  fontSize: 11,
+  color: 'var(--color-text-secondary)',
+};

@@ -3,6 +3,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { GeminiTasksPage } from '../GeminiTasksPage';
 
+vi.mock('@/hooks/useDeviceInfo', () => ({
+  useDeviceInfo: () => ({ viewMode: 'desktop' }),
+}));
+
 vi.mock('@/hooks/useGeminiTasks', () => ({
   useGeminiTasksOverview: () => ({
     tasks: {
@@ -91,15 +95,18 @@ vi.mock('@/hooks/useGeminiTasks', () => ({
 }));
 
 describe('GeminiTasksPage render', () => {
-  it('renders header, scheduler strip, account headroom chip, and active task card', () => {
+  it('renders Claude-style tasks-layout, filter panel, kanban-board, controls, account chip, and active card', () => {
     const html = renderToStaticMarkup(createElement(GeminiTasksPage));
-    expect(html).toContain('Gemini &amp; Antigravity Execution Tasks');
+    expect(html).toContain('tasks-layout');
+    expect(html).toContain('tasks-filter-panel');
+    expect(html).toContain('kanban-board');
+    expect(html).toContain('Ready Pending');
+    expect(html).toContain('Blocked');
+    expect(html).toContain('Active');
+    expect(html).toContain('Completed / Ended');
     expect(html).toContain('Scheduler: OFF');
-    expect(html).toContain('Reconcile');
     expect(html).toContain('Dry-Run (click to Arm Live)');
-    expect(html).toContain('Running:');
-    expect(html).toContain('Blocked:');
-    expect(html).toContain('Completed:');
+    expect(html).toContain('Reconcile');
     expect(html).toContain('alice');
     expect(html).toContain('72% free');
     expect(html).toContain('Active Gemini task');
