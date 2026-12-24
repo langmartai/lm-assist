@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
+import Link from 'next/link';
 import {
   Sparkles,
   RefreshCw,
@@ -13,9 +14,11 @@ import {
   ExternalLink,
   Terminal,
   MessageSquare,
+  ListChecks,
   X,
 } from 'lucide-react';
-import { detectAppMode, workerFetch } from '@/lib/api-client';
+import { detectAppMode, detectProxyInfo, workerFetch } from '@/lib/api-client';
+import { buildNavHref } from '@/lib/nav-catalog';
 
 interface GeminiLoginStatus {
   ok: boolean;
@@ -487,6 +490,19 @@ export default function GeminiPage() {
             }}
           />
         </label>
+        {(() => {
+          const basePath = typeof window !== 'undefined' ? detectProxyInfo().basePath : '';
+          const tasksHref = buildNavHref('/gemini-tasks', basePath);
+          return basePath ? (
+            <a href={tasksHref} className="btn btn-ghost btn-sm" style={{ textDecoration: 'none' }}>
+              <ListChecks size={14} /> Gemini Tasks
+            </a>
+          ) : (
+            <Link href={tasksHref} className="btn btn-ghost btn-sm" style={{ textDecoration: 'none' }}>
+              <ListChecks size={14} /> Gemini Tasks
+            </Link>
+          );
+        })()}
         <button className="btn btn-ghost btn-sm" onClick={loadAll} disabled={loading || busy}>
           <RefreshCw size={14} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} /> Refresh
         </button>

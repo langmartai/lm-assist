@@ -10,6 +10,7 @@ import {
   Cpu,
   Globe,
   Layers,
+  ListChecks,
   PlugZap,
   Shield,
   Terminal,
@@ -199,6 +200,32 @@ export function LandingArchitectureFlow({
                 <div className="landing-flow-item-meta">Chat &amp; Tasks · /mcp/gemini</div>
               </div>
               <StatusPill label="Hub URL" tone="blue" />
+            </FlowLink>
+
+            <FlowLink href="/gemini-tasks" basePath={basePath} className="landing-flow-item">
+              <div className="landing-flow-item-icon" style={{ color: 'var(--color-status-blue)', background: 'rgba(96, 165, 250, 0.12)' }}>
+                <ListChecks size={14} />
+              </div>
+              <div className="landing-flow-item-text">
+                <div className="landing-flow-item-title">Gemini Tasks</div>
+                <div className="landing-flow-item-meta">
+                  {snapshot.geminiTasks
+                    ? `${snapshot.geminiTasks.running + snapshot.geminiTasks.waiting} active · ${snapshot.geminiTasks.ready} ready · ${snapshot.geminiTasks.blocked} blocked`
+                    : 'Execution queue & DAG · gemini_task_*'}
+                </div>
+              </div>
+              <StatusPill
+                label={
+                  snapshot.geminiTasks && snapshot.geminiTasks.running + snapshot.geminiTasks.waiting > 0
+                    ? 'Running'
+                    : 'Task Queue'
+                }
+                tone={
+                  snapshot.geminiTasks && snapshot.geminiTasks.running + snapshot.geminiTasks.waiting > 0
+                    ? 'green'
+                    : 'blue'
+                }
+              />
             </FlowLink>
 
             <FlowLink href="/antigravity" basePath={basePath} className="landing-flow-item">

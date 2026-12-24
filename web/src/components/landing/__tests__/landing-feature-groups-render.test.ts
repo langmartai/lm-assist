@@ -27,6 +27,7 @@ const SNAPSHOT_FIXTURE: LandingSnapshot = {
   claudeCodeMcp: null,
   geminiAccounts: { total: 2, enabled: 2, defaultProfile: 'main' },
   gmailAccounts: { total: 2, enabled: 0, defaultProfile: 'gmail' },
+  geminiTasks: { total: 5, running: 1, waiting: 0, ready: 2, blocked: 1, completed: 1, failed: 0 },
 };
 
 describe('LandingFeatureGroups SSR rendering', () => {
@@ -45,8 +46,14 @@ describe('LandingFeatureGroups SSR rendering', () => {
     expect(html).toContain('Google AI');
     expect(html).toContain('2 shared Chrome CDP accounts (9225+)');
     expect(html).toContain('Gemini');
+    expect(html).toContain('Gemini Tasks');
+    expect(html).toContain('1 active · 2 ready');
     expect(html).toContain('Antigravity');
     expect(html).toContain('Colab');
+    const tasksCardIdx = html.indexOf('href="/gemini-tasks"');
+    expect(tasksCardIdx).toBeGreaterThan(-1);
+    const tasksCardSlice = html.slice(tasksCardIdx, tasksCardIdx + 900);
+    expect(tasksCardSlice).not.toContain('GPU/TPU + SSH');
     expect(html).toContain('Core &amp; Kernel');
     expect(html).toContain('2/3 online');
     expect(html).toContain('Claude Ecosystem');

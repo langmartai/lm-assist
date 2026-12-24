@@ -91,6 +91,24 @@ export function GeminiTasksPage() {
     }
   };
 
+  const toggleDryRun = async () => {
+    if (!schedulerJob) return;
+    const nextDryRun = !(schedulerJob.config?.dryRun !== false);
+    setBusy(true);
+    setBanner(null);
+    try {
+      await actions.updateSchedulerJob({
+        config: { ...(schedulerJob.config || {}), dryRun: nextDryRun },
+      });
+      setBanner(`Scheduler mode set to ${nextDryRun ? 'dry-run' : 'armed (live)'}`);
+      await refresh();
+    } catch (e) {
+      setBanner(`Failed updating scheduler mode: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const adoptSession = (s: ActiveSessionRow) => {
     setAdoptSeed({
       title: s.title,
@@ -123,6 +141,13 @@ export function GeminiTasksPage() {
               className="inline-flex items-center gap-1 rounded border border-neutral-700 px-2.5 py-1.5 hover:bg-neutral-800 disabled:opacity-50"
             >
               <Eye size={13} /> Preview Tick
+            </button>
+            <button
+              disabled={busy}
+              onClick={() => void runSched('Reconcile states', { mode: 'reconcile', dryRun: false })}
+              className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+            >
+              <GitBranch size={13} /> Reconcile
             </button>
             <button
               disabled={busy}
@@ -161,18 +186,48 @@ export function GeminiTasksPage() {
         {/* Scheduler status & account headroom strip */}
         <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
           {schedulerJob && (
-            <button
-              onClick={() => void toggleScheduler()}
-              disabled={busy}
-              className={`rounded border px-2 py-1 ${
-                schedulerJob.enabled
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                  : 'border-neutral-700 bg-neutral-900 text-neutral-400'
-              }`}
-            >
-              Scheduler: {schedulerJob.enabled ? 'ON' : 'OFF'}
-              {schedulerJob.config?.dryRun !== false ? ' (dry-run)' : ' (armed)'}
-            </button>
+            <>
+              <button
+                onClick={() => void toggleScheduler()}
+                disabled={busy}
+                className={`rounded border px-2 py-1 ${
+                  schedulerJob.enabled
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-neutral-700 bg-neutral-900 text-neutral-400'
+                }`}
+              >
+                Scheduler: {schedulerJob.enabled ? 'ON' : 'OFF'}
+              </button>
+              <button
+                onClick={() => void toggleDryRun()}
+                disabled={busy}
+                className={`rounded border px-2 py-1 ${
+                  schedulerJob.config?.dryRun !== false
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                }`}
+                title="Toggle between dry-run preview and armed live dispatch"
+              >
+                {schedulerJob.config?.dryRun !== false ? 'Dry-Run (click to Arm Live)' : 'Armed Live'}
+              </button>
+            </>
+          )}
+          {tasks?.counts && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded border border-neutral-800 bg-neutral-900/70 px-2 py-1 text-[11px] text-neutral-300">
+              <span>Running: <strong>{tasks.counts.running}</strong></span>
+              <span className="text-neutral-600">·</span>
+              <span>Waiting: <strong>{tasks.counts.waiting}</strong></span>
+              <span className="text-neutral-600">·</span>
+              <span>Ready: <strong>{tasks.counts.ready}</strong></span>
+              <span className="text-neutral-600">·</span>
+              <span>Blocked: <strong>{tasks.counts.blocked}</strong></span>
+              <span className="text-neutral-600">·</span>
+              <span>Completed: <strong>{tasks.counts.completed}</strong></span>
+              <span className="text-neutral-600">·</span>
+              <span>Failed: <strong>{tasks.counts.failed}</strong></span>
+              <span className="text-neutral-600">·</span>
+              <span>Total: <strong>{tasks.counts.total}</strong></span>
+            </div>
           )}
           {capacity?.gemini.map((c) => (
             <div

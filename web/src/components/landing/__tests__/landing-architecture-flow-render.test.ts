@@ -31,6 +31,7 @@ const SNAPSHOT_FIXTURE: LandingSnapshot = {
   claudeCodeMcp: { installed: false },
   geminiAccounts: { total: 3, enabled: 3, defaultProfile: 'main' },
   gmailAccounts: { total: 2, enabled: 0, defaultProfile: 'gmail' },
+  geminiTasks: { total: 4, running: 1, waiting: 0, ready: 1, blocked: 1, completed: 1, failed: 0 },
 };
 
 describe('LandingArchitectureFlow SSR rendering', () => {
@@ -49,6 +50,8 @@ describe('LandingArchitectureFlow SSR rendering', () => {
 
     expect(html).toContain('How MCP Connects to Hub, Core Kernel &amp; Optional Components');
     expect(html).toContain('Hub Connected');
+    expect(html).toContain('href="/gemini-tasks"');
+    expect(html).toContain('1 active · 1 ready · 1 blocked');
     expect(html).toContain('https://mcp.langmart.ai/mcp/gemini');
     expect(html).toContain('112 tools');
     expect(html).toContain('42 tools');

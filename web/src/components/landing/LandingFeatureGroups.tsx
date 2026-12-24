@@ -154,19 +154,28 @@ export function LandingFeatureGroups({
                     const Icon = NAV_ICON_MAP[item.iconId];
                     const state = compStateOf(item.componentId);
                     const isGemini = item.href === '/gemini';
+                    const isGeminiTasks = item.href === '/gemini-tasks';
                     const isAgy = item.href === '/antigravity';
+                    const gt = snapshot.geminiTasks;
+                    const gtActive = gt ? gt.running + gt.waiting : 0;
+                    const gtHasQueue = gt ? gtActive + gt.ready + gt.blocked > 0 : false;
                     const mcpBadge = isGemini
                       ? snapshot.geminiCliMcp?.installed
                         ? 'CLI/App MCP Active'
                         : 'CLI/App MCP'
-                      : isAgy
-                        ? snapshot.antigravityMcp?.installed
-                          ? 'IDE/agy MCP Active'
-                          : 'IDE/agy MCP'
-                        : 'GPU/TPU + SSH';
+                      : isGeminiTasks
+                        ? gtHasQueue && gt
+                          ? `${gtActive} active · ${gt.ready} ready`
+                          : 'Task Queue & DAG'
+                        : isAgy
+                          ? snapshot.antigravityMcp?.installed
+                            ? 'IDE/agy MCP Active'
+                            : 'IDE/agy MCP'
+                          : 'GPU/TPU + SSH';
                     const mcpTone =
                       (isGemini && snapshot.geminiCliMcp?.installed) ||
-                      (isAgy && snapshot.antigravityMcp?.installed)
+                      (isAgy && snapshot.antigravityMcp?.installed) ||
+                      (isGeminiTasks && gtActive > 0)
                         ? 'green'
                         : 'blue';
 

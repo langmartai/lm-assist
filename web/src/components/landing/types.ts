@@ -55,6 +55,16 @@ export interface LandingAccountSummary {
   defaultProfile?: string | null;
 }
 
+export interface LandingGeminiTasksSummary {
+  total: number;
+  running: number;
+  waiting: number;
+  ready: number;
+  blocked: number;
+  completed: number;
+  failed: number;
+}
+
 export interface LandingSnapshot {
   health: LandingHealthInfo | null;
   components: LandingComponentView[];
@@ -67,4 +77,5 @@ export interface LandingSnapshot {
   claudeCodeMcp: LandingIdeMcpStatus | null;
   geminiAccounts: LandingAccountSummary | null;
   gmailAccounts: LandingAccountSummary | null;
+  geminiTasks?: LandingGeminiTasksSummary | null;
 }

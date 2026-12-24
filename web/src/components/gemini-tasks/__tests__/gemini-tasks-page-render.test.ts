@@ -95,6 +95,11 @@ describe('GeminiTasksPage render', () => {
     const html = renderToStaticMarkup(createElement(GeminiTasksPage));
     expect(html).toContain('Gemini &amp; Antigravity Execution Tasks');
     expect(html).toContain('Scheduler: OFF');
+    expect(html).toContain('Reconcile');
+    expect(html).toContain('Dry-Run (click to Arm Live)');
+    expect(html).toContain('Running:');
+    expect(html).toContain('Blocked:');
+    expect(html).toContain('Completed:');
     expect(html).toContain('alice');
     expect(html).toContain('72% free');
     expect(html).toContain('Active Gemini task');

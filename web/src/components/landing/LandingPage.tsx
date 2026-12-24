@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Cpu,
   Globe,
+  ListChecks,
   PlugZap,
   RefreshCw,
   Server,
@@ -46,6 +47,7 @@ const EMPTY_SNAPSHOT: LandingSnapshot = {
   claudeCodeMcp: null,
   geminiAccounts: null,
   gmailAccounts: null,
+  geminiTasks: null,
 };
 
 function formatUptime(seconds?: number): string {
@@ -92,6 +94,7 @@ export function LandingPage() {
         geminiMcpRes,
         geminiAccRes,
         gmailAccRes,
+        geminiTasksRes,
       ] = await Promise.allSettled([
         apiFetch<unknown>('/health'),
         apiFetch<unknown>('/components'),
@@ -101,6 +104,7 @@ export function LandingPage() {
         apiFetch<unknown>('/claude-code/ide-mcp/gemini-cli'),
         apiFetch<unknown>('/gemini-web/browser/accounts?probe=0&localOnly=1'),
         apiFetch<unknown>('/gmail/accounts?probe=0'),
+        apiFetch<unknown>('/gemini-tasks'),
       ]);
 
       const next: LandingSnapshot = { ...EMPTY_SNAPSHOT };
@@ -172,6 +176,31 @@ export function LandingPage() {
             total: data.accounts.length,
             enabled: data.accounts.filter((a) => Boolean(a.enabled)).length,
             defaultProfile: data.defaultProfile ?? null,
+          };
+        }
+      }
+
+      if (geminiTasksRes.status === 'fulfilled') {
+        const data = unwrap<{
+          counts?: {
+            total?: number;
+            running?: number;
+            waiting?: number;
+            ready?: number;
+            blocked?: number;
+            completed?: number;
+            failed?: number;
+          };
+        }>(geminiTasksRes.value);
+        if (data?.counts && typeof data.counts === 'object') {
+          next.geminiTasks = {
+            total: Number(data.counts.total ?? 0),
+            running: Number(data.counts.running ?? 0),
+            waiting: Number(data.counts.waiting ?? 0),
+            ready: Number(data.counts.ready ?? 0),
+            blocked: Number(data.counts.blocked ?? 0),
+            completed: Number(data.counts.completed ?? 0),
+            failed: Number(data.counts.failed ?? 0),
           };
         }
       }
@@ -268,6 +297,9 @@ export function LandingPage() {
             <QuickLink href="/gemini" className="btn btn-sm btn-primary">
               Open Gemini <ArrowRight size={13} />
             </QuickLink>
+            <QuickLink href="/gemini-tasks" className="btn btn-sm btn-ghost">
+              <ListChecks size={13} /> Gemini Tasks
+            </QuickLink>
             <QuickLink href="/components" className="btn btn-sm btn-ghost">
               <Cpu size={13} /> Components
             </QuickLink>
@@ -352,6 +384,27 @@ export function LandingPage() {
                   : 'Profile info unavailable'}
             </div>
           </div>
+
+          <QuickLink href="/gemini-tasks" className="landing-kpi-card" style={{ textDecoration: 'none' }}>
+            <div className="landing-kpi-label">Gemini Tasks</div>
+            <div className="landing-kpi-value">
+              <ListChecks size={14} style={{ color: 'var(--color-status-blue)' }} />
+              <span>
+                {snapshot.geminiTasks
+                  ? snapshot.geminiTasks.total === 0
+                    ? '0 tasks'
+                    : `${snapshot.geminiTasks.running + snapshot.geminiTasks.waiting} active · ${snapshot.geminiTasks.ready} ready`
+                  : loading
+                    ? 'Checking…'
+                    : '—'}
+              </span>
+            </div>
+            <div className="landing-kpi-meta">
+              {snapshot.geminiTasks && snapshot.geminiTasks.total > 0
+                ? `${snapshot.geminiTasks.blocked} blocked · ${snapshot.geminiTasks.completed} done`
+                : 'Cross-Gemini task queue'}
+            </div>
+          </QuickLink>
         </div>
 
         {/* Architecture Flow Diagram */}
