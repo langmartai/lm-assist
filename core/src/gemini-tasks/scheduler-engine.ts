@@ -614,6 +614,10 @@ export async function runMonitorAndSummarizePass(
     const parsed = parseSummaryResponse(sumRes.text);
     const nextStatus =
       cfg.allowStatusTransition && parsed.inferredStatus ? parsed.inferredStatus : undefined;
+    const validSubtaskUpdates =
+      Array.isArray(task.subtasks) && task.subtasks.length > 0 && parsed.subtaskUpdates.length > 0
+        ? parsed.subtaskUpdates.filter((u) => task.subtasks.some((st) => st.id === u.id))
+        : [];
 
     await deps.rawUpdate!(
       task.name,
@@ -625,6 +629,7 @@ export async function runMonitorAndSummarizePass(
         ...(parsed.handoff ? { handoff: parsed.handoff } : {}),
         ...(parsed.blockers.length > 0 ? { blockers: parsed.blockers } : {}),
         ...(parsed.nextSteps.length > 0 ? { nextSteps: parsed.nextSteps } : {}),
+        ...(validSubtaskUpdates.length > 0 ? { subtaskUpdates: validSubtaskUpdates, forceSubtasks: true } : {}),
         assignmentPatch: {
           lastObservedDigest: digest,
           lastObservedTurnCount: readRes.totalTurns ?? readRes.turns.length,

@@ -38,18 +38,22 @@ export function useGeminiTasksOverview(includeRemoved = false) {
   const [sessions, setSessions] = useState<ActiveSessionRow[]>([]);
   const [schedulerJob, setSchedulerJob] = useState<SchedulerJobView | null>(null);
   const [loading, setLoading] = useState(false);
+  const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (opts?: { refreshUsage?: boolean }) => {
+    const isUsageRefresh = Boolean(opts?.refreshUsage);
     setLoading(true);
+    if (isUsageRefresh) setRefreshingUsage(true);
     setError(null);
     const machineId = proxy.machineId || undefined;
     const qs = includeRemoved ? '?includeRemoved=true' : '';
+    const capPath = isUsageRefresh ? '/gemini-tasks/capacity?refresh=1' : '/gemini-tasks/capacity';
     try {
       const [listRes, graphRes, capRes, sessRes, schedRes] = await Promise.allSettled([
         apiClient.fetchPath<TasksListData>(`/gemini-tasks${qs}`, { machineId }),
         apiClient.fetchPath<{ nodes: GeminiTaskGraphNode[]; edges: GeminiTaskGraphEdge[] }>(`/gemini-tasks/graph${qs}`, { machineId }),
-        apiClient.fetchPath<CapacityData>('/gemini-tasks/capacity', { machineId }),
+        apiClient.fetchPath<CapacityData>(capPath, { machineId }),
         apiClient.fetchPath<{ sessions: ActiveSessionRow[] }>('/gemini-tasks/active-sessions', { machineId }),
         apiClient.fetchPath<{ job: SchedulerJobView }>('/gemini-tasks/scheduler/status', { machineId }),
       ]);
@@ -61,6 +65,7 @@ export function useGeminiTasksOverview(includeRemoved = false) {
       if (schedRes.status === 'fulfilled' && schedRes.value?.job) setSchedulerJob(schedRes.value.job);
     } finally {
       setLoading(false);
+      if (isUsageRefresh) setRefreshingUsage(false);
     }
   }, [apiClient, proxy.machineId, includeRemoved]);
 
@@ -68,7 +73,7 @@ export function useGeminiTasksOverview(includeRemoved = false) {
     void refresh();
   }, [refresh]);
 
-  return { tasks, graph, capacity, sessions, schedulerJob, loading, error, refresh };
+  return { tasks, graph, capacity, sessions, schedulerJob, loading, refreshingUsage, error, refresh };
 }
 
 export function useGeminiTaskDetail(id: string | null, refreshKey = 0) {

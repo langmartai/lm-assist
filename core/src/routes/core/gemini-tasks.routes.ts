@@ -40,6 +40,7 @@ import {
   normalizeDependencies,
   normalizeRuntime,
   normalizeStringList,
+  normalizeSubTasks,
   normalizeTags,
   normalizeTargetRuntime,
   normalizeTaskPriority,
@@ -152,12 +153,36 @@ function parseMode(raw: unknown): GeminiTaskMode | undefined {
 }
 
 function statusForError(code: string): number | undefined {
-  if (code === 'OWNER_MISMATCH') return 403;
-  if (code === 'NOT_FOUND' || code === 'DEPENDENCY_NOT_FOUND') return 404;
-  if (code === 'ALREADY_ASSIGNED' || code === 'EXCLUSIVE_CONFLICT' || code === 'CYCLE_DETECTED' || code === 'ID_COLLISION') {
+  if (code === 'OWNER_MISMATCH' || code === 'REQUIRED_SUBTASK_PROTECTED') return 403;
+  if (code === 'NOT_FOUND' || code === 'DEPENDENCY_NOT_FOUND' || code === 'SUBTASK_DEPENDENCY_NOT_FOUND') return 404;
+  if (
+    code === 'ALREADY_ASSIGNED' ||
+    code === 'EXCLUSIVE_CONFLICT' ||
+    code === 'CYCLE_DETECTED' ||
+    code === 'ID_COLLISION' ||
+    code === 'SUBTASKS_INCOMPLETE' ||
+    code === 'SUBTASK_DEPENDENCIES_UNMET' ||
+    code === 'SUBTASK_CYCLE_DETECTED' ||
+    code === 'SUBTASK_SELF_DEPENDENCY'
+  ) {
     return 409;
   }
   return undefined;
+}
+
+function parseJsonArrayArg(raw: unknown): unknown {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (s.startsWith('[')) {
+      try {
+        return JSON.parse(s);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return raw;
 }
 
 // ── Reads (local replica; NEVER create dataset) ────────────────────────────
@@ -514,10 +539,14 @@ export async function handleGeminiTaskCreate(
   const depNorm = normalizeDependencies(b.dependsOn ?? b.dependencies);
   if (!depNorm.ok) return fail('INVALID_INPUT', depNorm.message);
 
+  const subNorm = normalizeSubTasks(b.subtasks, { defaultOrigin: 'author' });
+  if (!subNorm.ok) return fail(subNorm.code, subNorm.message, statusForError(subNorm.code), subNorm.data);
+
   const fields: Partial<GeminiTaskState> & { title: string; prompt: string } = {
     title: b.title.trim(),
     prompt: promptText,
     dependencies: depNorm.deps,
+    subtasks: subNorm.subtasks,
   };
   if (b.description !== undefined) fields.description = String(b.description);
   if (b.status !== undefined) fields.status = coerced(b.status, normalizeTaskStatus);
@@ -708,6 +737,10 @@ export async function handleGeminiTaskReport(
   if (b.filesChanged !== undefined) report.filesChanged = normalizeStringList(b.filesChanged);
   if (b.blockers !== undefined) report.blockers = normalizeStringList(b.blockers);
   if (b.nextSteps !== undefined) report.nextSteps = normalizeStringList(b.nextSteps);
+  if (b.subtasks !== undefined) report.subtasks = parseJsonArrayArg(b.subtasks);
+  if (b.subtaskUpdates !== undefined) {
+    report.subtaskUpdates = parseJsonArrayArg(b.subtaskUpdates) as TaskSelfReport['subtaskUpdates'];
+  }
   if (b.conversationId !== undefined) report.conversationId = b.conversationId ? String(b.conversationId).trim() : null;
   if (b.sessionId !== undefined) report.sessionId = b.sessionId ? String(b.sessionId).trim() : null;
   if (b.account !== undefined) report.account = b.account ? String(b.account).trim() : null;
@@ -777,6 +810,15 @@ export async function handleGeminiTaskRawUpdate(
     const depNorm = normalizeDependencies(b.dependsOn ?? b.dependencies);
     if (!depNorm.ok) return fail('INVALID_INPUT', depNorm.message);
     patch.dependencies = depNorm.deps;
+  }
+  if (b.subtasks !== undefined) {
+    patch.subtasks = parseJsonArrayArg(b.subtasks);
+  }
+  if (b.subtaskUpdates !== undefined) {
+    patch.subtaskUpdates = parseJsonArrayArg(b.subtaskUpdates) as RawTaskUpdateInput['subtaskUpdates'];
+  }
+  if (b.forceSubtasks === true || b.forceSubtasks === 'true') {
+    patch.forceSubtasks = true;
   }
 
   if (b.reassign && typeof b.reassign === 'object') {

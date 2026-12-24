@@ -27,6 +27,7 @@ import { useGeminiTaskActions, useGeminiTasksOverview } from '@/hooks/useGeminiT
 import {
   RUNTIME_LABELS,
   formatRelativeTime,
+  type AccountCandidateView,
   type ActiveSessionRow,
   type GeminiTaskListRow,
   type GeminiTaskPriority,
@@ -118,6 +119,7 @@ export function GeminiTasksPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [showAgQuota, setShowAgQuota] = useState(false);
   const [mobileCol, setMobileCol] = useState<KanbanColId>('active');
   const [adoptSeed, setAdoptSeed] = useState<{
     title: string;
@@ -135,7 +137,7 @@ export function GeminiTasksPage() {
   const { viewMode } = useDeviceInfo();
   const isMobile = viewMode === 'mobile';
 
-  const { tasks, graph, capacity, sessions, schedulerJob, loading, error, refresh } =
+  const { tasks, graph, capacity, sessions, schedulerJob, loading, refreshingUsage, error, refresh } =
     useGeminiTasksOverview(includeRemoved);
   const actions = useGeminiTaskActions();
 
@@ -231,6 +233,8 @@ export function GeminiTasksPage() {
     completed: allItems.filter((t) => t.status === 'completed').length,
     failed: allItems.filter((t) => t.status === 'failed').length,
   };
+
+  const visibleTotal = includeRemoved ? counts.total : Math.max(0, counts.total - counts.removed);
 
   const hasActiveFilters =
     statusFilter !== 'all' || Boolean(projectFilter) || Boolean(accountFilter) || Boolean(search.trim());
@@ -369,7 +373,7 @@ export function GeminiTasksPage() {
           }}
         >
           <div style={{ color: 'var(--color-text-secondary)', marginBottom: 2 }}>
-            {counts.total} total tasks
+            {visibleTotal} total tasks
           </div>
           <div style={{ color: 'var(--color-status-yellow)' }}>{counts.ready} ready</div>
           <div style={{ color: 'var(--color-status-red)' }}>{counts.blocked} blocked</div>
@@ -607,19 +611,6 @@ export function GeminiTasksPage() {
             </>
           )}
 
-          {/* Account quota chips */}
-          {capacity?.gemini.map((c) => (
-            <span
-              key={`${c.node || 'local'}:${c.profile}`}
-              className={`badge ${c.eligible ? 'badge-blue' : 'badge-default'}`}
-              title={c.reasons.join(', ') || 'Eligible for dispatch'}
-              style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}
-            >
-              {c.profile} · {c.usageKnown ? `${Math.round(c.headroomPct)}% free` : 'quota ?'} ·{' '}
-              {c.activeTaskCount} active
-            </span>
-          ))}
-
           {/* Right-aligned toolbar actions */}
           <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <button
@@ -683,6 +674,85 @@ export function GeminiTasksPage() {
             </button>
           </div>
         </header>
+
+        {/* Dedicated Account Quotas Strip (5h & Weekly remaining limits) */}
+        {((capacity?.gemini.length ?? 0) > 0 || (capacity?.antigravityWeb.length ?? 0) > 0) && (
+          <div
+            style={{
+              padding: '7px 16px',
+              borderBottom: '1px solid var(--color-border-subtle)',
+              background: 'var(--color-bg-root)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: 10,
+                  letterSpacing: '0.06em',
+                  textTransform: 'uppercase',
+                  color: 'var(--color-text-tertiary)',
+                  marginRight: 2,
+                }}
+              >
+                Quota
+              </span>
+              {capacity?.gemini.map((c) => (
+                <AccountQuotaChip key={`${c.node || 'local'}:${c.profile}`} candidate={c} />
+              ))}
+              <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+                {(capacity?.antigravityWeb.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${showAgQuota ? 'btn-secondary' : 'btn-ghost'}`}
+                    onClick={() => setShowAgQuota((v) => !v)}
+                    style={{ fontSize: 10, padding: '2px 7px', fontFamily: 'var(--font-mono)' }}
+                    title="Toggle Antigravity Web 5h & weekly account quotas"
+                  >
+                    AG ({capacity?.antigravityWeb.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={loading || refreshingUsage}
+                  onClick={() => void refresh({ refreshUsage: true })}
+                  style={{ fontSize: 10, padding: '2px 7px', gap: 4 }}
+                  title="Live-refresh 5h and weekly usage from connected accounts"
+                >
+                  <RefreshCw
+                    size={11}
+                    style={refreshingUsage ? { animation: 'spin 1s linear infinite' } : undefined}
+                  />
+                  Refresh Usage
+                </button>
+              </div>
+            </div>
+            {showAgQuota && (capacity?.antigravityWeb.length ?? 0) > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: 10,
+                    letterSpacing: '0.06em',
+                    textTransform: 'uppercase',
+                    color: 'var(--color-text-tertiary)',
+                    marginRight: 2,
+                  }}
+                >
+                  AG Web
+                </span>
+                {capacity?.antigravityWeb.map((c) => (
+                  <AccountQuotaChip key={`ag:${c.node || 'local'}:${c.profile}`} candidate={c} />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Banner / Error */}
         {banner && (
@@ -972,6 +1042,18 @@ export function GeminiTasksPage() {
                               {node.parallelGroup}
                             </span>
                           )}
+                          {(node.subtasksTotal ?? 0) > 0 && (
+                            <span
+                              className={`badge ${(node.requiredSubtasksRemaining ?? 0) === 0 ? 'badge-green' : 'badge-amber'}`}
+                              style={{
+                                fontSize: 9,
+                                fontFamily: 'var(--font-mono)',
+                                ...(node.parallelGroup ? {} : { marginLeft: 'auto' }),
+                              }}
+                            >
+                              {node.subtasksCompleted ?? 0}/{node.subtasksTotal} steps
+                            </span>
+                          )}
                         </div>
                         <div
                           style={{
@@ -1251,6 +1333,45 @@ function GeminiKanbanCard({
         </div>
       )}
 
+      {/* Sub-tasks & key item highlight */}
+      {(task.subtasksCount ?? 0) > 0 && (
+        <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+            <span
+              className={`badge ${(task.requiredSubtasksRemaining ?? 0) === 0 ? 'badge-green' : 'badge-amber'}`}
+              style={{ fontSize: 9, padding: '1px 6px', fontFamily: 'var(--font-mono)' }}
+            >
+              Steps {task.subtasksCompleted ?? 0}/{task.subtasksCount}
+            </span>
+            {(task.requiredSubtasksRemaining ?? 0) > 0 && (
+              <span style={{ fontSize: 10, color: 'var(--color-status-orange)' }}>
+                {task.requiredSubtasksRemaining} req left
+              </span>
+            )}
+          </div>
+          {task.keySubtasks && task.keySubtasks.length > 0 && (
+            <div
+              style={{
+                padding: '3px 7px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'rgba(251, 191, 36, 0.08)',
+                border: '1px solid rgba(251, 191, 36, 0.25)',
+                fontSize: 10,
+                color: 'var(--color-text-primary)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={task.keySubtasks.map((k) => `${k.id}: ${k.title}`).join('\n')}
+            >
+              <span style={{ color: 'var(--color-status-yellow)', fontWeight: 600 }}>★ Key:</span>{' '}
+              {task.keySubtasks[0].title}
+              {task.keySubtasks.length > 1 ? ` +${task.keySubtasks.length - 1}` : ''}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Progress bar */}
       {progress !== null && (
         <div
@@ -1359,3 +1480,80 @@ const radioLabelStyle = (active: boolean): CSSProperties => ({
   cursor: 'pointer',
   color: active ? 'var(--color-text-primary)' : 'var(--color-text-tertiary)',
 });
+
+function lowQuotaStyle(left: number | null): CSSProperties | undefined {
+  if (left === null) return { color: 'var(--color-text-tertiary)' };
+  if (left <= 15) return { color: 'var(--color-status-red)', fontWeight: 600 };
+  if (left <= 35) return { color: 'var(--color-status-orange)', fontWeight: 600 };
+  if (left <= 60) return { color: 'var(--color-status-yellow)', fontWeight: 600 };
+  return undefined;
+}
+
+function AccountQuotaChip({ candidate: c }: { candidate: AccountCandidateView }) {
+  const fiveHLeft =
+    c.usage.fiveHourlyUsedPct !== null
+      ? Math.max(0, Math.round(100 - c.usage.fiveHourlyUsedPct))
+      : null;
+  const weeklyLeft =
+    c.usage.weeklyUsedPct !== null
+      ? Math.max(0, Math.round(100 - c.usage.weeklyUsedPct))
+      : null;
+  const dailyLeft =
+    c.usage.dailyUsedPct !== null
+      ? Math.max(0, Math.round(100 - c.usage.dailyUsedPct))
+      : null;
+
+  const tooltipLines = [
+    c.eligible
+      ? 'Eligible for dispatch'
+      : `Unavailable: ${c.reasons.join(', ') || 'ineligible'}`,
+    `5h: ${fiveHLeft !== null ? `${fiveHLeft}% left (${c.usage.fiveHourlyUsedPct}% used)` : 'unknown'}${
+      typeof c.usage.fiveHourlyRemainingCredits === 'number'
+        ? ` · ${c.usage.fiveHourlyRemainingCredits} credits`
+        : ''
+    }${c.usage.fiveHourlyRefreshAt ? ` · resets ${c.usage.fiveHourlyRefreshAt}` : ''}`,
+    `Weekly: ${weeklyLeft !== null ? `${weeklyLeft}% left (${c.usage.weeklyUsedPct}% used)` : 'unknown'}${
+      typeof c.usage.weeklyRemainingCredits === 'number'
+        ? ` · ${c.usage.weeklyRemainingCredits} credits`
+        : ''
+    }${c.usage.weeklyRefreshAt ? ` · resets ${c.usage.weeklyRefreshAt}` : ''}`,
+    ...(dailyLeft !== null
+      ? [`Daily: ${dailyLeft}% left (${c.usage.dailyUsedPct}% used)${c.usage.dailyRefreshAt ? ` · resets ${c.usage.dailyRefreshAt}` : ''}`]
+      : []),
+    `Active tasks: ${c.activeTaskCount} · Updated ${formatRelativeTime(c.usage.lastUpdated)}`,
+  ];
+
+  return (
+    <span
+      className={`badge ${c.eligible ? 'badge-blue' : 'badge-default'}`}
+      title={tooltipLines.join('\n')}
+      style={{
+        fontFamily: 'var(--font-mono)',
+        fontSize: 10,
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 5,
+      }}
+    >
+      <span>{c.profile}</span>
+      <span>·</span>
+      {c.usageKnown ? (
+        <>
+          <span style={lowQuotaStyle(fiveHLeft)}>5h {fiveHLeft ?? '—'}%</span>
+          <span>·</span>
+          <span style={lowQuotaStyle(weeklyLeft)}>wk {weeklyLeft ?? '—'}%</span>
+          {dailyLeft !== null && dailyLeft < 100 && (
+            <>
+              <span>·</span>
+              <span style={lowQuotaStyle(dailyLeft)}>24h {dailyLeft}%</span>
+            </>
+          )}
+        </>
+      ) : (
+        <span>quota ?</span>
+      )}
+      <span>·</span>
+      <span>{c.activeTaskCount} active</span>
+    </span>
+  );
+}

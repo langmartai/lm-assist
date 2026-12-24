@@ -21,6 +21,57 @@ export type GeminiTaskTargetRuntime = 'any' | GeminiTaskRuntime;
 
 export type GeminiTaskDepKind = 'depends-on' | 'soft-depends-on' | 'relates-to';
 
+export type GeminiSubTaskStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'blocked'
+  | 'completed'
+  | 'skipped'
+  | 'failed';
+
+export type GeminiSubTaskOrigin = 'author' | 'ai-decomposed';
+
+export interface HydratedSubTask {
+  id: string;
+  title: string;
+  acceptance?: string;
+  status: GeminiSubTaskStatus;
+  dependsOn: string[];
+  required: boolean;
+  key?: boolean;
+  origin?: GeminiSubTaskOrigin;
+  evidence?: string;
+  updatedAt?: number;
+  unmetDeps: string[];
+  ready: boolean;
+  effectiveBlocked: boolean;
+}
+
+export interface SubTaskSummary {
+  total: number;
+  completed: number;
+  inProgress: number;
+  pendingReady: number;
+  blocked: number;
+  failed: number;
+  skipped: number;
+  requiredTotal: number;
+  requiredRemaining: number;
+  keyTotal: number;
+  keyRemaining: number;
+  percentComplete: number | null;
+  incompleteRequired: Array<{ id: string; title: string; status: GeminiSubTaskStatus; key: boolean }>;
+  nextReadyIds: string[];
+}
+
+export interface KeySubTaskPreview {
+  id: string;
+  title: string;
+  status: GeminiSubTaskStatus;
+  required: boolean;
+  ready: boolean;
+}
+
 export interface PublicGeminiTaskAssignment {
   runtime: GeminiTaskRuntime;
   account?: string | null;
@@ -66,6 +117,11 @@ export interface GeminiTaskListRow {
   exclusiveConflict: { taskId: string; title: string; status: GeminiTaskStatus } | null;
   dependenciesCount: number;
   dependentsCount: number;
+  subtaskSummary?: SubTaskSummary;
+  subtasksCount?: number;
+  subtasksCompleted?: number;
+  requiredSubtasksRemaining?: number;
+  keySubtasks?: KeySubTaskPreview[];
   lastSelfReportAt: number | null;
   lastSummaryAt: number | null;
   lastSummarySource: 'none' | 'self-report' | 'scheduler-summary' | 'operator';
@@ -159,6 +215,8 @@ export interface GeminiTaskFull {
   dependents: DependentEntry[];
   blockedBy: Array<{ taskId: string; title: string; status: GeminiTaskStatus | 'missing'; requiredStatus: string }>;
   exclusiveConflict: { taskId: string; title: string; status: GeminiTaskStatus } | null;
+  subtasks?: HydratedSubTask[];
+  subtaskSummary?: SubTaskSummary;
   createdAt: number;
   updatedAt: number;
   removed: boolean;
@@ -191,6 +249,10 @@ export interface GeminiTaskGraphNode {
   progressPct: number | null;
   blockedByCount: number;
   dependentsCount: number;
+  subtasksTotal?: number;
+  subtasksCompleted?: number;
+  requiredSubtasksRemaining?: number;
+  keySubtasksCount?: number;
   updatedAt: number;
   removed: boolean;
 }
@@ -224,8 +286,13 @@ export interface AccountCandidateView {
   usage: {
     subscriptionTier: string | null;
     fiveHourlyUsedPct: number | null;
+    fiveHourlyRemainingCredits?: number | null;
+    fiveHourlyRefreshAt?: string | null;
     weeklyUsedPct: number | null;
+    weeklyRemainingCredits?: number | null;
+    weeklyRefreshAt?: string | null;
     dailyUsedPct: number | null;
+    dailyRefreshAt?: string | null;
     lastUpdated: string | null;
   };
 }

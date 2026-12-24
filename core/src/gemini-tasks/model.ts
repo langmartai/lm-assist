@@ -25,6 +25,10 @@ export const MAX_UPDATES = 100;
 export const MAX_UPDATE_NOTE_CHARS = 4000;
 export const MAX_LIST_ITEMS = 100;
 export const MAX_LIST_ITEM_CHARS = 500;
+export const MAX_SUBTASKS = 40;
+export const MAX_SUBTASK_TITLE_CHARS = 240;
+export const MAX_SUBTASK_ACCEPTANCE_CHARS = 2000;
+export const MAX_SUBTASK_EVIDENCE_CHARS = 1000;
 export const MAX_REQUEST_ID_CHARS = 128;
 export const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
 export const DUPLICATE_SIMILARITY = 0.5;
@@ -78,6 +82,63 @@ export type GeminiTaskUpdateSource = (typeof GEMINI_TASK_UPDATE_SOURCES)[number]
 
 export const GEMINI_TASK_MODES = ['task', 'chat'] as const;
 export type GeminiTaskMode = (typeof GEMINI_TASK_MODES)[number];
+
+export const GEMINI_SUBTASK_STATUSES = [
+  'pending',
+  'in_progress',
+  'blocked',
+  'completed',
+  'skipped',
+  'failed',
+] as const;
+export type GeminiSubTaskStatus = (typeof GEMINI_SUBTASK_STATUSES)[number];
+
+export const GEMINI_SUBTASK_ORIGINS = ['author', 'ai-decomposed'] as const;
+export type GeminiSubTaskOrigin = (typeof GEMINI_SUBTASK_ORIGINS)[number];
+
+export interface GeminiSubTask {
+  id: string;
+  title: string;
+  acceptance?: string;
+  status: GeminiSubTaskStatus;
+  dependsOn: string[];
+  required: boolean;
+  key?: boolean;
+  origin?: GeminiSubTaskOrigin;
+  evidence?: string;
+  updatedAt?: number;
+}
+
+export interface HydratedSubTask extends GeminiSubTask {
+  unmetDeps: string[];
+  ready: boolean;
+  effectiveBlocked: boolean;
+}
+
+export interface SubTaskSummary {
+  total: number;
+  completed: number;
+  inProgress: number;
+  pendingReady: number;
+  blocked: number;
+  failed: number;
+  skipped: number;
+  requiredTotal: number;
+  requiredRemaining: number;
+  keyTotal: number;
+  keyRemaining: number;
+  percentComplete: number | null;
+  incompleteRequired: Array<{ id: string; title: string; status: GeminiSubTaskStatus; key: boolean }>;
+  nextReadyIds: string[];
+}
+
+export interface KeySubTaskPreview {
+  id: string;
+  title: string;
+  status: GeminiSubTaskStatus;
+  required: boolean;
+  ready: boolean;
+}
 
 export interface GeminiTaskDep {
   taskId: string;
@@ -142,6 +203,7 @@ export type GeminiTaskState = {
   parallelGroup: string;
   exclusiveKey: string;
   dependencies: GeminiTaskDep[];
+  subtasks: GeminiSubTask[];
   assignment: GeminiTaskAssignment | null;
   phase: string;
   progressPct: number | null;
@@ -345,6 +407,41 @@ export const normalizeRuntime = (v: unknown): GeminiTaskRuntime | null =>
   coerceEnum(v, GEMINI_TASK_RUNTIMES, RUNTIME_ALIASES);
 export const normalizeTargetRuntime = (v: unknown): GeminiTaskTargetRuntime | null =>
   coerceEnum(v, GEMINI_TASK_TARGET_RUNTIMES, TARGET_RUNTIME_ALIASES);
+const SUBTASK_STATUS_ALIASES: Record<string, GeminiSubTaskStatus> = {
+  queued: 'pending',
+  open: 'pending',
+  todo: 'pending',
+  ready: 'pending',
+  'not-started': 'pending',
+  active: 'in_progress',
+  running: 'in_progress',
+  wip: 'in_progress',
+  doing: 'in_progress',
+  working: 'in_progress',
+  started: 'in_progress',
+  'in-progress': 'in_progress',
+  inprogress: 'in_progress',
+  stuck: 'blocked',
+  hold: 'blocked',
+  'on-hold': 'blocked',
+  done: 'completed',
+  complete: 'completed',
+  finished: 'completed',
+  shipped: 'completed',
+  merged: 'completed',
+  verified: 'completed',
+  skip: 'skipped',
+  na: 'skipped',
+  'n-a': 'skipped',
+  omitted: 'skipped',
+  error: 'failed',
+  errored: 'failed',
+  broken: 'failed',
+};
+
+export const normalizeSubTaskStatus = (v: unknown): GeminiSubTaskStatus | null =>
+  coerceEnum(v, GEMINI_SUBTASK_STATUSES, SUBTASK_STATUS_ALIASES);
+
 export const normalizeDepKind = (v: unknown): GeminiTaskDepKind | null =>
   coerceEnum(v, GEMINI_TASK_DEP_KINDS, DEP_KIND_ALIASES);
 
@@ -643,6 +740,544 @@ export function validateRequestId(v: unknown): Validation {
 export function validateRequestIdField(v: unknown): Validation {
   if (v === '') return { ok: true };
   return validateRequestId(v);
+}
+
+// ── Sub-Task Validation, Dependency DAG & Hydration ────────────────────────
+
+const SUBTASK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function validateSubTaskId(id: string): Validation {
+  if (typeof id !== 'string' || !SUBTASK_ID_RE.test(id)) {
+    return fail(
+      'INVALID_INPUT',
+      `invalid subtask id "${id}" (want 1-32 chars [a-z0-9_-], starting with [a-z0-9])`,
+    );
+  }
+  return { ok: true };
+}
+
+export function detectSubTaskCycle(subtasks: readonly Pick<GeminiSubTask, 'id' | 'dependsOn'>[]): string[] | null {
+  const adj = new Map<string, string[]>();
+  for (const st of subtasks) {
+    adj.set(st.id, Array.isArray(st.dependsOn) ? st.dependsOn : []);
+  }
+  const visited = new Set<string>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+
+  const dfs = (id: string): string[] | null => {
+    stack.push(id);
+    onStack.add(id);
+    for (const dep of adj.get(id) ?? []) {
+      if (dep === id) return [id, id];
+      if (onStack.has(dep)) {
+        const idx = stack.indexOf(dep);
+        return [...stack.slice(idx), dep];
+      }
+      if (visited.has(dep) || !adj.has(dep)) continue;
+      const hit = dfs(dep);
+      if (hit) return hit;
+    }
+    stack.pop();
+    onStack.delete(id);
+    visited.add(id);
+    return null;
+  };
+
+  for (const st of subtasks) {
+    if (!visited.has(st.id)) {
+      const hit = dfs(st.id);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function validateSubTasksWithData(
+  v: unknown,
+): Validation | { ok: false; code: string; message: string; data?: unknown } {
+  if (!Array.isArray(v)) return fail('INVALID_INPUT', 'subtasks must be an array');
+  if (v.length > MAX_SUBTASKS) return fail('INVALID_INPUT', `subtasks exceeds max ${MAX_SUBTASKS}`);
+  const ids = new Set<string>();
+  for (const item of v) {
+    if (!item || typeof item !== 'object') return fail('INVALID_INPUT', 'each subtask must be an object');
+    const st = item as Partial<GeminiSubTask>;
+    const vid = validateSubTaskId(String(st.id ?? ''));
+    if (!vid.ok) return vid;
+    if (ids.has(st.id!)) {
+      return fail('INVALID_INPUT', `duplicate subtask id "${st.id}"`);
+    }
+    ids.add(st.id!);
+    if (typeof st.title !== 'string' || !st.title.trim()) {
+      return fail('INVALID_INPUT', `subtask "${st.id}" title must be a non-empty string`);
+    }
+    if (st.title.length > MAX_SUBTASK_TITLE_CHARS) {
+      return fail('INVALID_INPUT', `subtask "${st.id}" title exceeds ${MAX_SUBTASK_TITLE_CHARS} chars`);
+    }
+    if (!(GEMINI_SUBTASK_STATUSES as readonly string[]).includes(String(st.status ?? ''))) {
+      return fail(
+        'INVALID_INPUT',
+        `subtask "${st.id}" status ${JSON.stringify(st.status)} must be one of: ${GEMINI_SUBTASK_STATUSES.join(', ')}`,
+      );
+    }
+    if (st.acceptance !== undefined && (typeof st.acceptance !== 'string' || st.acceptance.length > MAX_SUBTASK_ACCEPTANCE_CHARS)) {
+      return fail('INVALID_INPUT', `subtask "${st.id}" acceptance must be a string ≤${MAX_SUBTASK_ACCEPTANCE_CHARS} chars`);
+    }
+    if (st.evidence !== undefined && (typeof st.evidence !== 'string' || st.evidence.length > MAX_SUBTASK_EVIDENCE_CHARS)) {
+      return fail('INVALID_INPUT', `subtask "${st.id}" evidence must be a string ≤${MAX_SUBTASK_EVIDENCE_CHARS} chars`);
+    }
+    if (typeof st.required !== 'boolean') {
+      return fail('INVALID_INPUT', `subtask "${st.id}" required must be a boolean`);
+    }
+    if (st.key !== undefined && typeof st.key !== 'boolean') {
+      return fail('INVALID_INPUT', `subtask "${st.id}" key must be a boolean`);
+    }
+    if (st.origin !== undefined && !(GEMINI_SUBTASK_ORIGINS as readonly string[]).includes(st.origin)) {
+      return fail('INVALID_INPUT', `subtask "${st.id}" origin must be one of: ${GEMINI_SUBTASK_ORIGINS.join(', ')}`);
+    }
+    if (!Array.isArray(st.dependsOn)) {
+      return fail('INVALID_INPUT', `subtask "${st.id}" dependsOn must be an array`);
+    }
+  }
+  for (const item of v as GeminiSubTask[]) {
+    for (const dep of item.dependsOn) {
+      if (dep === item.id) {
+        return {
+          ok: false,
+          code: 'SUBTASK_SELF_DEPENDENCY',
+          message: `subtask "${item.id}" cannot depend on itself`,
+        };
+      }
+      if (!ids.has(dep)) {
+        return {
+          ok: false,
+          code: 'SUBTASK_DEPENDENCY_NOT_FOUND',
+          message: `subtask "${item.id}" depends on unknown subtask "${dep}"`,
+        };
+      }
+    }
+  }
+  const cycle = detectSubTaskCycle(v as GeminiSubTask[]);
+  if (cycle) {
+    return {
+      ok: false,
+      code: 'SUBTASK_CYCLE_DETECTED',
+      message: `subtask dependency cycle detected: ${cycle.join(' -> ')}`,
+      data: { cycle },
+    };
+  }
+  return { ok: true };
+}
+
+export function validateSubTasks(v: unknown): Validation {
+  const r = validateSubTasksWithData(v);
+  if (r.ok) return r;
+  return { ok: false, code: r.code, message: r.message };
+}
+
+export function nextSubTaskId(used: ReadonlySet<string>): string {
+  let n = 1;
+  while (used.has(`st_${n}`)) n++;
+  return `st_${n}`;
+}
+
+export function normalizeSubTasks(
+  raw: unknown,
+  opts: { defaultOrigin?: GeminiSubTaskOrigin; now?: number } = {},
+): { ok: true; subtasks: GeminiSubTask[] } | { ok: false; code: string; message: string; data?: unknown } {
+  if (raw === undefined || raw === null) return { ok: true, subtasks: [] };
+  let items: unknown[] = [];
+  if (Array.isArray(raw)) items = raw;
+  else if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return { ok: true, subtasks: [] };
+    if (s.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(s);
+        if (!Array.isArray(parsed)) {
+          return { ok: false, code: 'INVALID_INPUT', message: 'subtasks must be an array' };
+        }
+        items = parsed;
+      } catch {
+        return { ok: false, code: 'INVALID_INPUT', message: 'subtasks JSON string is invalid' };
+      }
+    } else {
+      items = s.split('\n').map((line) => line.trim()).filter(Boolean);
+    }
+  } else {
+    return { ok: false, code: 'INVALID_INPUT', message: 'subtasks must be an array of titles or objects' };
+  }
+
+  if (items.length > MAX_SUBTASKS) {
+    return { ok: false, code: 'INVALID_INPUT', message: `subtasks exceeds max ${MAX_SUBTASKS}` };
+  }
+
+  const defaultOrigin: GeminiSubTaskOrigin = opts.defaultOrigin ?? 'author';
+  const now = opts.now ?? Date.now();
+  const used = new Set<string>();
+  const out: GeminiSubTask[] = [];
+
+  for (const item of items) {
+    if (typeof item === 'string') {
+      const title = item.trim().slice(0, MAX_SUBTASK_TITLE_CHARS);
+      if (!title) continue;
+      const id = nextSubTaskId(used);
+      used.add(id);
+      out.push({
+        id,
+        title,
+        status: 'pending',
+        dependsOn: [],
+        required: true,
+        key: false,
+        origin: defaultOrigin,
+        updatedAt: now,
+      });
+      continue;
+    }
+    if (!item || typeof item !== 'object') {
+      return { ok: false, code: 'INVALID_INPUT', message: 'each subtask must be a string title or object' };
+    }
+    const obj = item as Record<string, unknown>;
+    const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().toLowerCase() : '';
+    const id = rawId || nextSubTaskId(used);
+    const vid = validateSubTaskId(id);
+    if (!vid.ok) return vid;
+    if (used.has(id)) {
+      return { ok: false, code: 'INVALID_INPUT', message: `duplicate subtask id "${id}"` };
+    }
+    used.add(id);
+
+    const title = String(obj.title ?? '').trim().slice(0, MAX_SUBTASK_TITLE_CHARS);
+    if (!title) {
+      return { ok: false, code: 'INVALID_INPUT', message: `subtask "${id}" requires a non-empty title` };
+    }
+
+    let status: GeminiSubTaskStatus = 'pending';
+    if (obj.status !== undefined && obj.status !== null && obj.status !== '') {
+      const ns = normalizeSubTaskStatus(obj.status);
+      if (!ns) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: `subtask "${id}" status ${JSON.stringify(obj.status)} must be one of: ${GEMINI_SUBTASK_STATUSES.join(', ')}`,
+        };
+      }
+      status = ns;
+    }
+
+    let dependsOn: string[] = [];
+    if (obj.dependsOn !== undefined && obj.dependsOn !== null) {
+      const depArr = Array.isArray(obj.dependsOn)
+        ? obj.dependsOn
+        : typeof obj.dependsOn === 'string' && obj.dependsOn.trim()
+          ? obj.dependsOn.split(',')
+          : [];
+      const seenDep = new Set<string>();
+      for (const d of depArr) {
+        const clean = String(d ?? '').trim().toLowerCase();
+        if (!clean || seenDep.has(clean)) continue;
+        seenDep.add(clean);
+        dependsOn.push(clean);
+      }
+    }
+
+    const origin: GeminiSubTaskOrigin =
+      obj.origin === 'author' || obj.origin === 'ai-decomposed' ? obj.origin : defaultOrigin;
+    const required = obj.required === undefined ? true : Boolean(obj.required);
+    const key = obj.key === undefined ? false : Boolean(obj.key);
+    const acceptance =
+      typeof obj.acceptance === 'string' && obj.acceptance.trim()
+        ? obj.acceptance.trim().slice(0, MAX_SUBTASK_ACCEPTANCE_CHARS)
+        : undefined;
+    const evidence =
+      typeof obj.evidence === 'string' && obj.evidence.trim()
+        ? obj.evidence.trim().slice(0, MAX_SUBTASK_EVIDENCE_CHARS)
+        : undefined;
+    const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : now;
+
+    out.push({
+      id,
+      title,
+      ...(acceptance !== undefined ? { acceptance } : {}),
+      status,
+      dependsOn,
+      required,
+      key,
+      origin,
+      ...(evidence !== undefined ? { evidence } : {}),
+      updatedAt,
+    });
+  }
+
+  const check = validateSubTasksWithData(out);
+  if (!check.ok) return check;
+  return { ok: true, subtasks: out };
+}
+
+export function isSubTaskDepSatisfied(depStatus: GeminiSubTaskStatus | undefined): boolean {
+  return depStatus === 'completed' || depStatus === 'skipped';
+}
+
+export function checkSubTaskCompletionDependencies(
+  subtasks: readonly GeminiSubTask[],
+  completedIds?: ReadonlySet<string>,
+): { ok: true } | { ok: false; code: 'SUBTASK_DEPENDENCIES_UNMET'; message: string; data: { subtaskId: string; unmetDeps: string[] } } {
+  const byId = new Map<string, GeminiSubTask>();
+  for (const st of subtasks) byId.set(st.id, st);
+  for (const st of subtasks) {
+    if (st.status !== 'completed') continue;
+    if (completedIds && !completedIds.has(st.id)) continue;
+    const unmet = st.dependsOn.filter((depId) => !isSubTaskDepSatisfied(byId.get(depId)?.status));
+    if (unmet.length > 0) {
+      return {
+        ok: false,
+        code: 'SUBTASK_DEPENDENCIES_UNMET',
+        message: `subtask "${st.id}" (${st.title}) cannot be marked completed while upstream subtask dependencies are unmet: ${unmet.join(', ')}`,
+        data: { subtaskId: st.id, unmetDeps: unmet },
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export function mergeSubTaskUpdates(
+  existing: readonly GeminiSubTask[],
+  updates: ReadonlyArray<Partial<GeminiSubTask> & { id?: string }>,
+  opts: {
+    defaultOrigin: GeminiSubTaskOrigin;
+    allowModifyAuthorRequired: boolean;
+    enforceCompletionDeps?: boolean;
+    now: number;
+  },
+): { ok: true; subtasks: GeminiSubTask[] } | { ok: false; code: string; message: string; data?: unknown } {
+  const next: GeminiSubTask[] = existing.map((s) => ({ ...s, dependsOn: [...s.dependsOn] }));
+  const idxById = new Map<string, number>();
+  const used = new Set<string>();
+  next.forEach((s, i) => {
+    idxById.set(s.id, i);
+    used.add(s.id);
+  });
+  const newlyCompleted = new Set<string>();
+
+  for (const raw of updates) {
+    if (!raw || typeof raw !== 'object') {
+      return { ok: false, code: 'INVALID_INPUT', message: 'each subtaskUpdate must be an object' };
+    }
+    const rawId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().toLowerCase() : '';
+    const existingIdx = rawId ? idxById.get(rawId) : undefined;
+
+    let nextStatus: GeminiSubTaskStatus | undefined;
+    if (raw.status !== undefined) {
+      const ns = normalizeSubTaskStatus(raw.status);
+      if (!ns) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: `subtask status ${JSON.stringify(raw.status)} must be one of: ${GEMINI_SUBTASK_STATUSES.join(', ')}`,
+        };
+      }
+      nextStatus = ns;
+    }
+
+    let nextDependsOn: string[] | undefined;
+    if (raw.dependsOn !== undefined) {
+      const depSource = raw.dependsOn as unknown;
+      const depArr = Array.isArray(depSource)
+        ? depSource
+        : typeof depSource === 'string' && depSource.trim()
+          ? depSource.split(',')
+          : [];
+      const seenDep = new Set<string>();
+      nextDependsOn = [];
+      for (const d of depArr) {
+        const clean = String(d ?? '').trim().toLowerCase();
+        if (!clean || seenDep.has(clean)) continue;
+        seenDep.add(clean);
+        nextDependsOn.push(clean);
+      }
+    }
+
+    if (existingIdx !== undefined) {
+      const prev = next[existingIdx];
+      const isProtectedAuthorReq = prev.origin !== 'ai-decomposed' && prev.required !== false;
+      if (!opts.allowModifyAuthorRequired && isProtectedAuthorReq && raw.required === false) {
+        return {
+          ok: false,
+          code: 'REQUIRED_SUBTASK_PROTECTED',
+          message: `cannot mark author-required subtask "${prev.id}" (${prev.title}) as optional`,
+        };
+      }
+      const updated: GeminiSubTask = {
+        ...prev,
+        ...(typeof raw.title === 'string' && raw.title.trim()
+          ? { title: raw.title.trim().slice(0, MAX_SUBTASK_TITLE_CHARS) }
+          : {}),
+        ...(raw.acceptance !== undefined
+          ? raw.acceptance && String(raw.acceptance).trim()
+            ? { acceptance: String(raw.acceptance).trim().slice(0, MAX_SUBTASK_ACCEPTANCE_CHARS) }
+            : {}
+          : {}),
+        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+        ...(nextDependsOn !== undefined ? { dependsOn: nextDependsOn } : {}),
+        ...(raw.required !== undefined ? { required: Boolean(raw.required) } : {}),
+        ...(raw.key !== undefined ? { key: Boolean(raw.key) } : {}),
+        ...(raw.evidence !== undefined
+          ? raw.evidence && String(raw.evidence).trim()
+            ? { evidence: String(raw.evidence).trim().slice(0, MAX_SUBTASK_EVIDENCE_CHARS) }
+            : {}
+          : {}),
+        updatedAt: opts.now,
+      };
+      if (raw.acceptance === '') delete updated.acceptance;
+      if (raw.evidence === '') delete updated.evidence;
+      next[existingIdx] = updated;
+      if (prev.status !== 'completed' && updated.status === 'completed') {
+        newlyCompleted.add(updated.id);
+      }
+    } else {
+      const id = rawId || nextSubTaskId(used);
+      const vid = validateSubTaskId(id);
+      if (!vid.ok) return vid;
+      const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, MAX_SUBTASK_TITLE_CHARS) : '';
+      if (!title) {
+        return {
+          ok: false,
+          code: 'INVALID_INPUT',
+          message: `subtask "${id}" does not exist and title is required to create it`,
+        };
+      }
+      if (next.length >= MAX_SUBTASKS) {
+        return { ok: false, code: 'INVALID_INPUT', message: `subtasks exceeds max ${MAX_SUBTASKS}` };
+      }
+      const created: GeminiSubTask = {
+        id,
+        title,
+        ...(typeof raw.acceptance === 'string' && raw.acceptance.trim()
+          ? { acceptance: raw.acceptance.trim().slice(0, MAX_SUBTASK_ACCEPTANCE_CHARS) }
+          : {}),
+        status: nextStatus ?? 'pending',
+        dependsOn: nextDependsOn ?? [],
+        required: raw.required === undefined ? true : Boolean(raw.required),
+        key: raw.key === undefined ? false : Boolean(raw.key),
+        origin: raw.origin === 'author' || raw.origin === 'ai-decomposed' ? raw.origin : opts.defaultOrigin,
+        ...(typeof raw.evidence === 'string' && raw.evidence.trim()
+          ? { evidence: raw.evidence.trim().slice(0, MAX_SUBTASK_EVIDENCE_CHARS) }
+          : {}),
+        updatedAt: opts.now,
+      };
+      idxById.set(id, next.length);
+      used.add(id);
+      next.push(created);
+      if (created.status === 'completed') newlyCompleted.add(created.id);
+    }
+  }
+
+  const check = validateSubTasksWithData(next);
+  if (!check.ok) return check;
+  if (opts.enforceCompletionDeps !== false && newlyCompleted.size > 0) {
+    const depCheck = checkSubTaskCompletionDependencies(next, newlyCompleted);
+    if (!depCheck.ok) return depCheck;
+  }
+  return { ok: true, subtasks: next };
+}
+
+export function hydrateSubTasks(rawSubtasks: readonly GeminiSubTask[] | undefined | null): {
+  subtasks: HydratedSubTask[];
+  summary: SubTaskSummary;
+} {
+  const list = Array.isArray(rawSubtasks) ? rawSubtasks : [];
+  const byId = new Map<string, GeminiSubTask>();
+  for (const st of list) byId.set(st.id, st);
+
+  let completed = 0;
+  let inProgress = 0;
+  let pendingReady = 0;
+  let blocked = 0;
+  let failed = 0;
+  let skipped = 0;
+  let requiredTotal = 0;
+  let keyTotal = 0;
+  let keyRemaining = 0;
+  const incompleteRequired: SubTaskSummary['incompleteRequired'] = [];
+  const nextReadyIds: string[] = [];
+
+  const hydrated: HydratedSubTask[] = list.map((st) => {
+    const deps: string[] = Array.isArray(st.dependsOn) ? st.dependsOn : [];
+    const unmetDeps = deps.filter((depId: string) => !isSubTaskDepSatisfied(byId.get(depId)?.status));
+    const ready = st.status === 'pending' && unmetDeps.length === 0;
+    const effectiveBlocked = st.status === 'blocked' || (st.status === 'pending' && unmetDeps.length > 0);
+    const isRequired = st.required !== false;
+    const isKey = Boolean(st.key);
+
+    if (st.status === 'completed') completed++;
+    else if (st.status === 'skipped') skipped++;
+    else if (st.status === 'failed') failed++;
+    else if (st.status === 'in_progress') inProgress++;
+    else if (effectiveBlocked) blocked++;
+    else if (ready) {
+      pendingReady++;
+      nextReadyIds.push(st.id);
+    }
+
+    if (isRequired) {
+      requiredTotal++;
+      if (!isSubTaskDepSatisfied(st.status)) {
+        incompleteRequired.push({ id: st.id, title: st.title, status: st.status, key: isKey });
+      }
+    }
+    if (isKey) {
+      keyTotal++;
+      if (!isSubTaskDepSatisfied(st.status)) keyRemaining++;
+    }
+
+    return {
+      ...st,
+      dependsOn: deps,
+      required: isRequired,
+      key: isKey,
+      unmetDeps,
+      ready,
+      effectiveBlocked,
+    };
+  });
+
+  const total = list.length;
+  const percentComplete = total === 0 ? null : Math.round(((completed + skipped) / total) * 100);
+  return {
+    subtasks: hydrated,
+    summary: {
+      total,
+      completed,
+      inProgress,
+      pendingReady,
+      blocked,
+      failed,
+      skipped,
+      requiredTotal,
+      requiredRemaining: incompleteRequired.length,
+      keyTotal,
+      keyRemaining,
+      percentComplete,
+      incompleteRequired,
+      nextReadyIds,
+    },
+  };
+}
+
+export function pickKeySubTaskPreviews(hydrated: readonly HydratedSubTask[], limit = 3): KeySubTaskPreview[] {
+  const unfinishedKey = hydrated.filter((s) => s.key && !isSubTaskDepSatisfied(s.status));
+  const pool =
+    unfinishedKey.length > 0
+      ? unfinishedKey
+      : hydrated.filter((s) => s.required && !isSubTaskDepSatisfied(s.status) && (s.status === 'in_progress' || s.ready));
+  return pool.slice(0, limit).map((s) => ({
+    id: s.id,
+    title: s.title,
+    status: s.status,
+    required: s.required,
+    ready: s.ready,
+  }));
 }
 
 export function appendCapped<T>(arr: readonly T[], entry: T, cap: number): T[] {
@@ -1086,6 +1721,8 @@ export function sanitizeHistory(history: readonly GeminiTaskChange[]): Array<{
 
 export function toListRow(doc: GeminiTaskDoc, allDocs: readonly GeminiTaskDoc[]) {
   const readiness = computeTaskReadiness(doc, allDocs);
+  const { subtasks: hSubs, summary: subtaskSummary } = hydrateSubTasks(doc.subtasks);
+  const keySubtasks = pickKeySubTaskPreviews(hSubs, 3);
   const summaryExcerpt = doc.summary.length > 300 ? `${doc.summary.slice(0, 299)}…` : doc.summary;
   return {
     id: doc.name,
@@ -1116,6 +1753,11 @@ export function toListRow(doc: GeminiTaskDoc, allDocs: readonly GeminiTaskDoc[])
     exclusiveConflict: readiness.exclusiveConflict,
     dependenciesCount: doc.dependencies.length,
     dependentsCount: readiness.dependents.length,
+    subtaskSummary,
+    subtasksCount: subtaskSummary.total,
+    subtasksCompleted: subtaskSummary.completed,
+    requiredSubtasksRemaining: subtaskSummary.requiredRemaining,
+    keySubtasks,
     lastSelfReportAt: doc.lastSelfReportAt,
     lastSummaryAt: doc.lastSummaryAt,
     lastSummarySource: doc.lastSummarySource,
@@ -1131,6 +1773,7 @@ export function toApiTask(
   opts: { includeHistory?: boolean; updatesLimit?: number } = {},
 ) {
   const readiness = computeTaskReadiness(doc, allDocs);
+  const { subtasks, summary: subtaskSummary } = hydrateSubTasks(doc.subtasks);
   const updatesLimit =
     typeof opts.updatesLimit === 'number' && opts.updatesLimit > 0 ? opts.updatesLimit : doc.updates.length;
   const updates = doc.updates.slice(-updatesLimit);
@@ -1177,6 +1820,8 @@ export function toApiTask(
     blockedBy: readiness.blockedBy,
     exclusiveConflict: readiness.exclusiveConflict,
     readiness,
+    subtasks,
+    subtaskSummary,
     createdBy: doc.createdBy,
     lastUpdatedBy: doc.lastUpdatedBy,
     createdAt: doc.createdAt,
@@ -1194,6 +1839,7 @@ export function buildGeminiTaskGraph(
   const includedIds = new Set(active.map((d) => d.name));
   const nodes = active.map((d) => {
     const r = computeTaskReadiness(d, docs);
+    const { summary: st } = hydrateSubTasks(d.subtasks);
     return {
       id: d.name,
       title: d.title,
@@ -1208,6 +1854,10 @@ export function buildGeminiTaskGraph(
       progressPct: d.progressPct,
       blockedByCount: r.blockedBy.length,
       dependentsCount: r.dependents.length,
+      subtasksTotal: st.total,
+      subtasksCompleted: st.completed,
+      requiredSubtasksRemaining: st.requiredRemaining,
+      keySubtasksCount: st.keyTotal,
       updatedAt: d.updatedAt,
       removed: d.removed,
     };
@@ -1274,6 +1924,31 @@ export function buildGeminiTaskLaunchPrompt(
 
   lines.push('', task.prompt.trim());
 
+  const { subtasks: hSubs, summary: stSummary } = hydrateSubTasks(task.subtasks);
+  if (hSubs.length > 0) {
+    lines.push(
+      '',
+      `Sub-task checklist & dependencies (${stSummary.completed}/${stSummary.total} completed, ${stSummary.requiredRemaining} required remaining):`,
+    );
+    for (const st of hSubs) {
+      const tags = [
+        st.key ? '[KEY]' : '',
+        st.required ? '[required]' : '[optional]',
+        st.dependsOn.length > 0 ? `after: ${st.dependsOn.join(', ')}` : '',
+      ].filter(Boolean).join(' ');
+      lines.push(`- \`${st.id}\` (${st.status}) ${tags}: **${st.title}**`);
+      if (st.acceptance) lines.push(`  - Acceptance: ${st.acceptance}`);
+    }
+    lines.push(
+      'Update each sub-task in dependency order using `gemini_task_report({ id, ownerToken, subtaskUpdates: [{ id, status, evidence }] })`. All required sub-tasks must be `completed` (or `skipped`) before marking this task `completed`.',
+    );
+  } else {
+    lines.push(
+      '',
+      'Before coding, if this task has multiple deliverables or any unclear steps, break it down into concrete sub-tasks with dependencies via `gemini_task_report({ id, ownerToken, subtasks: [{ id: "st_1", title, acceptance, dependsOn: [], required: true, key: true|false }] })`, and check each off with `evidence` as you finish so nothing is missed.',
+    );
+  }
+
   if (readiness.dependencies.length > 0) {
     lines.push('', 'Context from related/upstream tasks (you can re-check latest updates anytime with `gemini_task_get`):');
     for (const dep of readiness.dependencies) {
@@ -1310,6 +1985,17 @@ export interface SummaryTranscriptTurn {
 }
 
 export function buildSummaryPrompt(task: GeminiTaskDoc, turns: readonly SummaryTranscriptTurn[]): string {
+  const { subtasks: hSubs } = hydrateSubTasks(task.subtasks);
+  const subtaskBlock =
+    hSubs.length > 0
+      ? [
+          '',
+          `Existing sub-tasks (include optional "subtaskUpdates" only when clearly supported by the transcript):`,
+          ...hSubs.map(
+            (s) => `- ${s.id} [${s.status}]${s.key ? ' [KEY]' : ''}${s.dependsOn.length ? ` (after ${s.dependsOn.join(',')})` : ''}: ${s.title}`,
+          ),
+        ]
+      : [];
   const header = [
     `Please summarize the current progress of the engineering task below based on the recent conversation notes, and reply with ONLY valid JSON matching this schema (no tool calls needed):`,
     `{`,
@@ -1319,13 +2005,15 @@ export function buildSummaryPrompt(task: GeminiTaskDoc, turns: readonly SummaryT
     `  "summary": "concise 2-4 sentence summary of what has actually been done",`,
     `  "handoff": "concrete outputs, file paths, APIs, commits, or decisions downstream tasks need (empty string if none)",`,
     `  "blockers": ["array of active blockers or empty"],`,
-    `  "nextSteps": ["array of remaining steps or empty"]`,
+    `  "nextSteps": ["array of remaining steps or empty"],`,
+    `  "subtaskUpdates": [{"id": "st_1", "status": "in_progress|blocked|completed|failed|skipped", "evidence": "short note"}]`,
     `}`,
     '',
     `Task ID: ${task.name}`,
     `Task Title: ${task.title}`,
     `Current Recorded Status: ${task.status}`,
     task.phase ? `Current Phase: ${task.phase}` : '',
+    ...subtaskBlock,
     '',
     `--- TRANSCRIPT EXCERPT (most recent turns) ---`,
   ]
@@ -1362,6 +2050,7 @@ export interface ParsedSummaryResponse {
   handoff: string;
   blockers: string[];
   nextSteps: string[];
+  subtaskUpdates: Array<{ id: string; status: GeminiSubTaskStatus; evidence?: string }>;
   parsedJson: boolean;
 }
 
@@ -1377,6 +2066,7 @@ export function parseSummaryResponse(rawText: string): ParsedSummaryResponse {
     handoff: '',
     blockers: [],
     nextSteps: [],
+    subtaskUpdates: [],
     parsedJson: false,
   });
   if (!trimmed) return emptyFallback();
@@ -1417,6 +2107,21 @@ export function parseSummaryResponse(rawText: string): ParsedSummaryResponse {
   const handoff = typeof parsed.handoff === 'string' ? parsed.handoff.trim().slice(0, MAX_HANDOFF_BYTES) : '';
   const blockers = Array.isArray(parsed.blockers) ? normalizeStringList(parsed.blockers) : [];
   const nextSteps = Array.isArray(parsed.nextSteps) ? normalizeStringList(parsed.nextSteps) : [];
+  const subtaskUpdates: ParsedSummaryResponse['subtaskUpdates'] = [];
+  if (Array.isArray(parsed.subtaskUpdates)) {
+    for (const item of parsed.subtaskUpdates) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' ? rec.id.trim().toLowerCase() : '';
+      const ns = normalizeSubTaskStatus(rec.status);
+      if (!id || !validateSubTaskId(id).ok || !ns) continue;
+      const evidence =
+        typeof rec.evidence === 'string' && rec.evidence.trim()
+          ? rec.evidence.trim().slice(0, MAX_SUBTASK_EVIDENCE_CHARS)
+          : undefined;
+      subtaskUpdates.push({ id, status: ns, ...(evidence ? { evidence } : {}) });
+    }
+  }
 
   return {
     inferredStatus,
@@ -1426,6 +2131,7 @@ export function parseSummaryResponse(rawText: string): ParsedSummaryResponse {
     handoff,
     blockers,
     nextSteps,
+    subtaskUpdates,
     parsedJson: true,
   };
 }

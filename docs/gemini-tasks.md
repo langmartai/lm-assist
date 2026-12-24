@@ -7,7 +7,15 @@ A fleet-synced, cross-conversation implementation task queue and scheduler for *
 | Surface | Dataset / ID | Purpose |
 |---|---|---|
 | **Backlog** (`backlog_*`, `/backlog`) | `backlog` (`bl_…`) | Ideas, design proposals, bugs, and future features not yet turned into implementation prompts |
-| **Gemini Tasks** (`gemini_task_*`, `/gemini-tasks`) | `gemini-tasks` (`gt_…`) | Concrete implementation work: exact prompt, target repo/node/runtime, dependencies, live progress, handoff context, and active/pending execution scheduling |
+| **Gemini Tasks** (`gemini_task_*`, `/gemini-tasks`) | `gemini-tasks` (`gt_…`) | Concrete implementation work: exact prompt, target repo/node/runtime, cross-task dependencies, **enforced sub-tasks with intra-task dependencies**, live progress, handoff context, and active/pending execution scheduling |
+
+## Visual Tour
+
+Illustrated walkthrough: [`examples/gemini-tasks/`](../examples/gemini-tasks/README.md).
+
+| Board & 5h/Weekly Quotas | Dependency DAG | Task Detail & Sub-Tasks |
+|---|---|---|
+| ![Gemini Tasks Kanban board](./screenshots/gemini-tasks-board-masked.png) | ![Gemini Tasks dependency graph](./screenshots/gemini-tasks-graph-masked.png) | ![Gemini Tasks detail drawer](./screenshots/gemini-tasks-detail-masked.png) |
 
 ## Core Guarantees
 
@@ -33,6 +41,17 @@ A fleet-synced, cross-conversation implementation task queue and scheduler for *
 
 4. **Silent-task summarization on behalf of non-reporting conversations:**
    - When an active task's self-report is older than `staleReportMinutes` (default `10`), the scheduler reads the live conversation/session transcript, skips when the SHA-256 turn digest has not changed, and otherwise sends a bounded excerpt to a **Summary Gemini Task** (no MCP connector required) to produce structured JSON `{ inferredStatus, progressPct, phase, summary, handoff, blockers, nextSteps }`.
+
+## Individual Sub-Tasks, Key Items & AI Self-Decomposition
+
+Each task may carry up to `40` individual `subtasks[]` items with intra-task `dependsOn` references, `required` enforcement (default `true`), `key` UI/prompt highlights, `acceptance` criteria, `evidence`, and `origin` (`"author"` or `"ai-decomposed"`):
+
+- **Validation & DAG integrity:** self-dependencies (`SUBTASK_SELF_DEPENDENCY`), missing target IDs (`SUBTASK_DEPENDENCY_NOT_FOUND`), and cycles (`SUBTASK_CYCLE_DETECTED`) are rejected on create, self-report, and raw update.
+- **Intra-task ordering:** marking a sub-task `completed` while any of its `dependsOn` prerequisites are unfinished returns `409 SUBTASK_DEPENDENCIES_UNMET`.
+- **Completion enforcement:** calling `gemini_task_report({ status: "completed" })` while any `required: true` sub-task is still incomplete returns `409 SUBTASKS_INCOMPLETE` listing every remaining item (`id`, `[KEY]`, `status`, `title`).
+- **Author-required protection:** tasks reporting via `ownerToken` cannot drop or downgrade `origin: "author"` required sub-tasks (`403 REQUIRED_SUBTASK_PROTECTED`).
+- **AI self-decomposition:** when a task starts with no sub-tasks (or ambiguous multi-step scope), the launch prompt directs the AI to decompose it via `gemini_task_report({ id, ownerToken, subtasks: [...] })` (tagged `origin: "ai-decomposed"`). Incremental updates via `subtaskUpdates` automatically recalculate parent `progressPct`.
+- **Silent-task summary sync:** `buildSummaryPrompt` includes existing sub-tasks and `parseSummaryResponse` extracts optional `subtaskUpdates` supported by the transcript.
 
 ## REST API (`/gemini-tasks/*`, relayed through Hub & `scheduler-mission` worker)
 
@@ -63,8 +82,7 @@ Reads never create the `gemini-tasks` dataset (prevents fleet split-brain); writ
 
 ## Web UI (`/gemini-tasks`)
 
-Accessible under **Google AI → Gemini Tasks**:
-- **Scheduler & Quota Strip:** toggle/arm `gemini-task-scheduler`, inspect per-account quota headroom, preview tick (dry-run), summarize silent tasks, dispatch ready tasks.
-- **Board / Queue:** Active Running, Ready Pending, Blocked, and Completed / Failed / Cancelled sections with filters.
-- **Dependencies:** DAG cards showing upstream status, parallel groups, and downstream unblocks.
-- **Observed Sessions:** Shows cached Gemini conversations and local Antigravity sessions, marking tracked vs. untracked with one-click **Adopt as Task**.
+Accessible under **Google AI → Gemini Tasks** (Claude-Tasks-aligned warm-dark layout):
+- **Scheduler & Rolling 5h/Weekly Quota Strip:** toggle/arm `gemini-task-scheduler` (`Dry-Run` / `Armed Live`), inspect separate **`5h XX% · wk YY%`** remaining quotas per Gemini account (hover for credits & reset timestamps), toggle **Antigravity Web** (`AG`) quotas, trigger live **`Refresh Usage`** (`?refresh=1`), preview tick, reconcile states, summarize silent tasks, or dispatch ready tasks.
+- **Kanban / List / Graph / Sessions Views:** 4-column side-by-side Kanban (`Ready Pending`, `Blocked`, `Active`, `Completed / Ended`) with sub-task step counts (`Steps X/Y`) and highlighted `★ Key:` deliverables, filter rail (project/account/status/group-by), DAG dependency cards, and **Observed Sessions** with one-click **Adopt as Task**.
+- **Slide-Over Detail Drawer:** interactive **Sub-Tasks** checklist (`KEY`, `REQ`, `AI`, intra-task `← st_...` dependency pills, acceptance/evidence, inline add/toggle/remove), implementation prompt, active assignment, handoff notes, upstream/downstream dependency links, raw operator override, and update timeline.

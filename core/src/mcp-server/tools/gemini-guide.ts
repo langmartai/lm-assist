@@ -227,8 +227,12 @@ Separate from \`backlog\` (ideas/design/bugs). Each \`gt_…\` record represents
 5. **Task lifecycle states & dependency transitions**
    - Every task moves cleanly across 7 states: \`pending\` (ready to pick up), \`blocked\` (waiting on unmet \`depends-on\` or an active \`exclusiveKey\` lock), \`running\`, \`waiting_for_user\`, \`completed\`, \`failed\`, and \`cancelled\`.
    - Dependent tasks automatically stay \`blocked\` until upstream requirements are satisfied (or \`blocked-by-failed-dependency\` if an upstream task failed/cancelled), and automatically unblock back to \`pending\` once dependencies clear.
-6. **Break down larger work**
-   - Create follow-up independent or sequential tasks with \`gemini_task_create({ title, prompt, dependsOn?, parallelGroup?, exclusiveKey?, repo?, branch?, requestId? })\`.
+6. **Sub-tasks, key deliverables & self-decomposition**
+   - Tasks can carry individual \`subtasks[]\` with intra-task \`dependsOn\` IDs, \`required: true\` (enforced completion gate — marking parent \`completed\` fails with \`SUBTASKS_INCOMPLETE\` if any required sub-task is still unfinished), and \`key: true\` (highlighted in the UI and prompts as critical deliverables).
+   - Author-required sub-tasks cannot be removed or downgraded to optional (\`REQUIRED_SUBTASK_PROTECTED\`), and sub-tasks cannot be completed before their \`dependsOn\` prerequisites (\`SUBTASK_DEPENDENCIES_UNMET\`).
+   - If a task has no sub-tasks yet or has unclear multi-step scope, **self-decompose** it right after claiming via \`gemini_task_report({ id, ownerToken, subtasks: [{ id: "st_1", title, acceptance, dependsOn: [], required: true, key: true }] })\`. Check items off incrementally with \`subtaskUpdates: [{ id, status: "completed", evidence }]\` — progress percent updates automatically.
+7. **Break down larger work across tasks**
+   - Create follow-up independent or sequential tasks with \`gemini_task_create({ title, prompt, subtasks?, dependsOn?, parallelGroup?, exclusiveKey?, repo?, branch?, requestId? })\`.
    - \`dependsOn\`: array of \`gt_…\` IDs or \`{ taskId, kind: "depends-on"|"soft-depends-on"|"relates-to", requiredStatus?: "completed"|"any-report", note? }\`.`,
 
   workflows: `# Guide: concrete end-to-end examples (verified parameters)

@@ -17,6 +17,7 @@ import {
   MAX_UPDATE_NOTE_CHARS,
   MAX_UPDATES,
   appendCapped,
+  checkSubTaskCompletionDependencies,
   compareTasksByPriority,
   computeTaskReadiness,
   countOf,
@@ -26,8 +27,11 @@ import {
   findPossibleDuplicates,
   genGeminiTaskId,
   hashOwnerToken,
+  hydrateSubTasks,
   jsonEq,
+  mergeSubTaskUpdates,
   mintOwnerToken,
+  normalizeSubTasks,
   normalizeTitleKey,
   presenceOf,
   refuseSelfDependencies,
@@ -46,6 +50,7 @@ import {
   validateShortString,
   validateStatus,
   validateStringList,
+  validateSubTasks,
   validateSummary,
   validateSummarySource,
   validateTags,
@@ -53,6 +58,7 @@ import {
   validateTitle,
   validateUpdates,
   verifyOwnerToken,
+  type GeminiSubTask,
   type GeminiTaskAssignment,
   type GeminiTaskDep,
   type GeminiTaskDoc,
@@ -105,6 +111,7 @@ const geminiTasksStore = createOverlayDocStore<GeminiTaskState>({
     { key: 'parallelGroup', defaultValue: '', validate: validateShortString('parallelGroup', 120) },
     { key: 'exclusiveKey', defaultValue: '', validate: validateShortString('exclusiveKey', 120) },
     { key: 'dependencies', defaultValue: [], validate: validateDependencies, equals: jsonEq, summarize: countOf },
+    { key: 'subtasks', defaultValue: [], validate: validateSubTasks, equals: jsonEq, summarize: countOf },
     { key: 'assignment', defaultValue: null, validate: validateAssignment, equals: jsonEq, summarize: presenceOf },
     { key: 'phase', defaultValue: '', validate: validateShortString('phase', 200) },
     { key: 'progressPct', defaultValue: null, validate: validateProgressPct },
@@ -288,6 +295,7 @@ export async function createGeminiTask(
         const initial: Partial<GeminiTaskState> = {
           ...fields,
           dependencies: deps,
+          subtasks: fields.subtasks ?? [],
           status: fields.status ?? 'pending',
           connectorMention: fields.connectorMention ?? DEFAULT_CONNECTOR_MENTION,
           ...(requestId ? { requestId } : {}),
@@ -321,6 +329,7 @@ export async function createGeminiTask(
             parallelGroup: fields.parallelGroup ?? '',
             exclusiveKey: fields.exclusiveKey ?? '',
             dependencies: deps,
+            subtasks: fields.subtasks ?? [],
             assignment: null,
             phase: fields.phase ?? '',
             progressPct: fields.progressPct ?? null,
@@ -533,6 +542,8 @@ export interface TaskSelfReport {
   filesChanged?: string[];
   blockers?: string[];
   nextSteps?: string[];
+  subtasks?: unknown;
+  subtaskUpdates?: Array<Partial<GeminiSubTask> & { id?: string }>;
   conversationId?: string | null;
   sessionId?: string | null;
   account?: string | null;
@@ -577,6 +588,82 @@ export async function reportGeminiTask(
       if (report.filesChanged !== undefined) patch.filesChanged = report.filesChanged;
       if (report.blockers !== undefined) patch.blockers = report.blockers;
       if (report.nextSteps !== undefined) patch.nextSteps = report.nextSteps;
+
+      const prevSubtasks: GeminiSubTask[] = Array.isArray(prev.subtasks) ? prev.subtasks : [];
+      let nextSubtasks: GeminiSubTask[] = prevSubtasks;
+
+      if (report.subtasks !== undefined) {
+        const norm = normalizeSubTasks(report.subtasks, { defaultOrigin: 'ai-decomposed', now });
+        if (!norm.ok) throwCoded(norm.code, norm.message, norm.data);
+        const byNewId = new Map(norm.subtasks.map((s) => [s.id, s]));
+        const byPrevId = new Map(prevSubtasks.map((s) => [s.id, s]));
+        // Preserve author origin on existing author items and forbid dropping or weakening them.
+        const merged = norm.subtasks.map((s) => {
+          const old = byPrevId.get(s.id);
+          if (old && old.origin !== 'ai-decomposed') {
+            return { ...s, origin: old.origin ?? ('author' as const) };
+          }
+          return s;
+        });
+        for (const old of prevSubtasks) {
+          if (old.origin !== 'ai-decomposed' && old.required !== false) {
+            const kept = byNewId.get(old.id);
+            if (!kept) {
+              throwCoded(
+                'REQUIRED_SUBTASK_PROTECTED',
+                `cannot remove author-required subtask "${old.id}" (${old.title})`,
+              );
+            }
+            if (kept.required === false) {
+              throwCoded(
+                'REQUIRED_SUBTASK_PROTECTED',
+                `cannot mark author-required subtask "${old.id}" (${old.title}) as optional`,
+              );
+            }
+          }
+        }
+        const newlyCompleted = new Set(
+          merged
+            .filter((s) => s.status === 'completed' && byPrevId.get(s.id)?.status !== 'completed')
+            .map((s) => s.id),
+        );
+        if (newlyCompleted.size > 0) {
+          const depCheck = checkSubTaskCompletionDependencies(merged, newlyCompleted);
+          if (!depCheck.ok) throwCoded(depCheck.code, depCheck.message, depCheck.data);
+        }
+        nextSubtasks = merged;
+        patch.subtasks = nextSubtasks;
+      }
+
+      if (report.subtaskUpdates !== undefined) {
+        if (!Array.isArray(report.subtaskUpdates)) {
+          throwCoded('INVALID_INPUT', 'subtaskUpdates must be an array');
+        }
+        const res = mergeSubTaskUpdates(nextSubtasks, report.subtaskUpdates, {
+          defaultOrigin: 'ai-decomposed',
+          allowModifyAuthorRequired: false,
+          enforceCompletionDeps: true,
+          now,
+        });
+        if (!res.ok) throwCoded(res.code, res.message, res.data);
+        nextSubtasks = res.subtasks;
+        patch.subtasks = nextSubtasks;
+      }
+
+      const { summary: stSummary } = hydrateSubTasks(nextSubtasks);
+      if (report.status === 'completed' && stSummary.incompleteRequired.length > 0) {
+        const list = stSummary.incompleteRequired
+          .map((s) => `${s.id}${s.key ? ' [KEY]' : ''} (${s.status}): ${s.title}`)
+          .join('; ');
+        throwCoded(
+          'SUBTASKS_INCOMPLETE',
+          `cannot mark task completed with ${stSummary.incompleteRequired.length} incomplete required subtask(s): ${list}`,
+          { incompleteRequired: stSummary.incompleteRequired },
+        );
+      }
+      if (nextSubtasks.length > 0 && report.progressPct === undefined && (report.subtasks !== undefined || report.subtaskUpdates !== undefined)) {
+        patch.progressPct = stSummary.percentComplete;
+      }
 
       const assignPatch: Partial<GeminiTaskAssignment> = {};
       if (report.conversationId !== undefined) assignPatch.conversationId = report.conversationId;
@@ -649,6 +736,9 @@ export interface RawTaskUpdateInput {
   parallelGroup?: string;
   exclusiveKey?: string;
   dependencies?: GeminiTaskDep[];
+  subtasks?: unknown;
+  subtaskUpdates?: Array<Partial<GeminiSubTask> & { id?: string }>;
+  forceSubtasks?: boolean;
   phase?: string;
   progressPct?: number | null;
   summary?: string;
@@ -714,6 +804,32 @@ export async function rawUpdateGeminiTask(
       for (const k of directKeys) {
         if (input[k] !== undefined) {
           (patch as Record<string, unknown>)[k] = input[k];
+        }
+      }
+
+      if (input.subtasks !== undefined) {
+        const norm = normalizeSubTasks(input.subtasks, { defaultOrigin: 'author', now });
+        if (!norm.ok) throwCoded(norm.code, norm.message, norm.data);
+        patch.subtasks = norm.subtasks;
+        if (input.progressPct === undefined && norm.subtasks.length > 0) {
+          patch.progressPct = hydrateSubTasks(norm.subtasks).summary.percentComplete;
+        }
+      }
+      if (input.subtaskUpdates !== undefined) {
+        if (!Array.isArray(input.subtaskUpdates)) {
+          throwCoded('INVALID_INPUT', 'subtaskUpdates must be an array');
+        }
+        const base = (patch.subtasks ?? (Array.isArray(prev.subtasks) ? prev.subtasks : [])) as GeminiSubTask[];
+        const res = mergeSubTaskUpdates(base, input.subtaskUpdates, {
+          defaultOrigin: 'author',
+          allowModifyAuthorRequired: true,
+          enforceCompletionDeps: !input.forceSubtasks,
+          now,
+        });
+        if (!res.ok) throwCoded(res.code, res.message, res.data);
+        patch.subtasks = res.subtasks;
+        if (input.progressPct === undefined && res.subtasks.length > 0) {
+          patch.progressPct = hydrateSubTasks(res.subtasks).summary.percentComplete;
         }
       }
 

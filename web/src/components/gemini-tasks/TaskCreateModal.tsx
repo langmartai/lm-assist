@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, type CSSProperties } from 'react';
-import { X } from 'lucide-react';
+import { X, Plus } from 'lucide-react';
 import { useGeminiTaskActions } from '@/hooks/useGeminiTasks';
 import type {
   GeminiTaskListRow,
@@ -42,6 +42,11 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
   const [parallelGroup, setParallelGroup] = useState('');
   const [exclusiveKey, setExclusiveKey] = useState('');
   const [dependsOn, setDependsOn] = useState<string[]>([]);
+  const [subtasks, setSubtasks] = useState<Array<{ id: string; title: string; dependsOn: string; required: boolean; key: boolean }>>([]);
+  const [stTitle, setStTitle] = useState('');
+  const [stDep, setStDep] = useState('');
+  const [stRequired, setStRequired] = useState(true);
+  const [stKey, setStKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -74,6 +79,17 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
         parallelGroup: parallelGroup.trim(),
         exclusiveKey: exclusiveKey.trim(),
         dependsOn,
+        ...(subtasks.length > 0
+          ? {
+              subtasks: subtasks.map((s) => ({
+                id: s.id,
+                title: s.title,
+                dependsOn: s.dependsOn ? [s.dependsOn] : [],
+                required: s.required,
+                key: s.key,
+              })),
+            }
+          : {}),
       };
       if (initialValues?.claim) {
         payload.claim = true;
@@ -96,7 +112,7 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
       style={{
         position: 'fixed',
         inset: 0,
-        zIndex: 100,
+        zIndex: 1000,
         background: 'rgba(0, 0, 0, 0.6)',
         display: 'flex',
         alignItems: 'center',
@@ -301,6 +317,119 @@ export function TaskCreateModal({ existingTasks, initialValues, onClose, onCreat
               placeholder="bl_..."
               style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}
             />
+          </div>
+
+          <div>
+            <label style={labelStyle}>
+              Sub-Tasks (optional — leave empty to let the AI self-decompose)
+            </label>
+            <div
+              style={{
+                padding: 8,
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--color-bg-root)',
+                border: '1px solid var(--color-border-default)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              {subtasks.map((s) => (
+                <div
+                  key={s.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: 11,
+                    padding: '4px 6px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--color-bg-surface)',
+                  }}
+                >
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'var(--color-text-tertiary)' }}>
+                    {s.id}
+                  </span>
+                  {s.key && <span className="badge badge-yellow" style={{ fontSize: 9, padding: '0 4px' }}>KEY</span>}
+                  {s.required && <span className="badge badge-default" style={{ fontSize: 9, padding: '0 4px' }}>REQ</span>}
+                  {s.dependsOn && (
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 9, color: 'var(--color-status-orange)' }}>
+                      ← {s.dependsOn}
+                    </span>
+                  )}
+                  <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {s.title}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost btn-icon"
+                    style={{ width: 20, height: 20 }}
+                    onClick={() =>
+                      setSubtasks((prev) =>
+                        prev
+                          .filter((x) => x.id !== s.id)
+                          .map((x) => (x.dependsOn === s.id ? { ...x, dependsOn: '' } : x)),
+                      )
+                    }
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ))}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <input
+                  className="input"
+                  value={stTitle}
+                  onChange={(e) => setStTitle(e.target.value)}
+                  placeholder="Step title…"
+                  style={{ flex: 1, minWidth: 160, fontSize: 11 }}
+                />
+                {subtasks.length > 0 && (
+                  <select
+                    className="input"
+                    value={stDep}
+                    onChange={(e) => setStDep(e.target.value)}
+                    style={{ width: 96, fontSize: 10 }}
+                  >
+                    <option value="">No dep</option>
+                    {subtasks.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        after {s.id}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={stRequired} onChange={(e) => setStRequired(e.target.checked)} style={{ accentColor: 'var(--color-accent)' }} />
+                  Req
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10, color: 'var(--color-status-yellow)', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={stKey} onChange={(e) => setStKey(e.target.checked)} style={{ accentColor: 'var(--color-accent)' }} />
+                  Key
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  disabled={!stTitle.trim()}
+                  style={{ gap: 3, fontSize: 10 }}
+                  onClick={() => {
+                    const used = new Set(subtasks.map((x) => x.id));
+                    let n = 1;
+                    while (used.has(`st_${n}`)) n++;
+                    setSubtasks((prev) => [
+                      ...prev,
+                      { id: `st_${n}`, title: stTitle.trim(), dependsOn: stDep, required: stRequired, key: stKey },
+                    ]);
+                    setStTitle('');
+                    setStDep('');
+                    setStRequired(true);
+                    setStKey(false);
+                  }}
+                >
+                  <Plus size={11} /> Add
+                </button>
+              </div>
+            </div>
           </div>
 
           {existingTasks.length > 0 && (

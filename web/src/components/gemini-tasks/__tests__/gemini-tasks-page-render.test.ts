@@ -40,6 +40,12 @@ vi.mock('@/hooks/useGeminiTasks', () => ({
           exclusiveConflict: null,
           dependenciesCount: 0,
           dependentsCount: 1,
+          subtasksCount: 3,
+          subtasksCompleted: 1,
+          requiredSubtasksRemaining: 2,
+          keySubtasks: [
+            { id: 'st_2', title: 'Verify OAuth retry unit tests', status: 'in_progress', required: true, ready: true },
+          ],
           lastSelfReportAt: Date.now(),
           lastSummaryAt: Date.now(),
           lastSummarySource: 'self-report',
@@ -79,6 +85,7 @@ vi.mock('@/hooks/useGeminiTasks', () => ({
     sessions: [],
     schedulerJob: { id: 'gemini-task-scheduler', enabled: false, intervalMinutes: 3, config: { dryRun: true }, lastRunAt: null, lastResult: null, lastStatus: null },
     loading: false,
+    refreshingUsage: false,
     error: null,
     refresh: async () => {},
   }),
@@ -108,7 +115,12 @@ describe('GeminiTasksPage render', () => {
     expect(html).toContain('Dry-Run (click to Arm Live)');
     expect(html).toContain('Reconcile');
     expect(html).toContain('alice');
-    expect(html).toContain('72% free');
+    expect(html).toContain('5h 72%');
+    expect(html).toContain('wk 88%');
+    expect(html).toContain('Refresh Usage');
+    expect(html).toContain('1 total tasks');
+    expect(html).toContain('1/3');
+    expect(html).toContain('Verify OAuth retry unit tests');
     expect(html).toContain('Active Gemini task');
   });
 });

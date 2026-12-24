@@ -44,6 +44,7 @@ function makeDoc(id: string, overrides: Partial<GeminiTaskDoc> = {}): GeminiTask
     parallelGroup: 'phase-1',
     exclusiveKey: '',
     dependencies: [],
+    subtasks: [],
     assignment: null,
     phase: '',
     progressPct: null,

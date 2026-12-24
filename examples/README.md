@@ -21,6 +21,7 @@ desktop, data, transfers, plugins).
 | Example | What it shows |
 |---------|---------------|
 | [gemini-mcp-connector-install](./gemini-mcp-connector-install/) | **Gemini Web setup** — step-by-step guide to adding `https://mcp.langmart.ai/mcp/gemini`, allowing tools, and running `@Lm Assist bootstrap` |
+| [gemini-tasks](./gemini-tasks/) | **Cross-Gemini & Antigravity execution queue** — 4-column Kanban, rolling 5h & weekly quota strip, dependency DAG, enforced sub-tasks with AI self-decomposition, and `@Lm Assist` dispatch |
 | [mcp-connector-install](./mcp-connector-install/) | Put lm-assist's 280+ MCP tools inside Claude Code and claude.ai |
 | [claudeai-browser-auth](./claudeai-browser-auth/) | Give a node a claude.ai browser session — and what lm-assist then automates for the connector |
 | [claudeai-conversation-search](./claudeai-conversation-search/) | Full-text search across ALL your claude.ai conversations |

@@ -134,8 +134,9 @@ export const GEMINI_TASK_TOOL_DEFS = [
     name: 'gemini_task_get',
     description:
       'Read ONE task record (gt_...) from the shared auto-tracked task system: full prompt, current assignment ' +
-      '(no ownerToken), hydrated upstream dependencies (status, summary, handoff, commits, artifacts), ' +
-      'downstream dependents, readiness, and recent updates. Use anytime to check peer progress. Read-only.',
+      '(no ownerToken), hydrated sub-tasks with intra-task dependencies and key deliverables, upstream dependencies ' +
+      '(status, summary, handoff, commits, artifacts), downstream dependents, readiness, and recent updates. ' +
+      'Use anytime to check peer progress. Read-only.',
     annotations: { readOnlyHint: true },
     inputSchema: obj({
       id: { ...S, description: 'Task ID (gt_...).' },
@@ -147,7 +148,8 @@ export const GEMINI_TASK_TOOL_DEFS = [
     name: 'gemini_task_create',
     description:
       'Create an implementation task (gt_...) in the shared auto-tracked task system (separate from backlog). ' +
-      'Supports parallelGroup, exclusiveKey, and dependsOn for parallel or sequential work. ' +
+      'Supports subtasks (individual checklist items with intra-task dependsOn, required completion enforcement, and key highlights), ' +
+      'parallelGroup, exclusiveKey, and dependsOn for parallel or sequential work. ' +
       'Set claim=true when starting work right away to receive your one-time ownerToken. Idempotent via requestId.',
     inputSchema: obj(
       {
@@ -167,6 +169,13 @@ export const GEMINI_TASK_TOOL_DEFS = [
         connectorMention: S,
         backlogId: S,
         dependsOn: { type: 'array' as const, items: {}, description: 'Task IDs (gt_...) or {taskId, kind: depends-on|soft-depends-on|relates-to, requiredStatus?: completed|any-report, note?} objects.' },
+        subtasks: {
+          type: 'array' as const,
+          items: {},
+          description:
+            'Optional checklist of individual sub-tasks: string titles or {id?, title, acceptance?, dependsOn?: string[], required?: boolean, key?: boolean}. ' +
+            'Required sub-tasks must be completed in dependency order before the parent task can be marked completed.',
+        },
         parallelGroup: { ...S, description: 'Group label for independent tasks that can run in parallel.' },
         exclusiveKey: { ...S, description: 'Shared resource key preventing concurrent runs on the same branch/target.' },
         tags: { type: 'array' as const, items: S },
@@ -205,7 +214,9 @@ export const GEMINI_TASK_TOOL_DEFS = [
     name: 'gemini_task_report',
     description:
       'Actively update YOUR OWN task record in the shared auto-tracked task system (requires the matching ownerToken from gemini_task_claim or your task prompt). ' +
-      'Call at start, milestones, blockers/waiting, and completion so downstream tasks can read your summary, handoff, commits, and files. Refuses writes to other tasks (OWNER_MISMATCH).',
+      'Call at start, milestones, blockers/waiting, and completion so downstream tasks can read your summary, handoff, commits, and files. ' +
+      'If a task has no subtasks yet or unclear scope, self-decompose via subtasks=[...]. Tick sub-tasks off in dependency order via subtaskUpdates=[...] — ' +
+      'marking status="completed" is enforced and returns SUBTASKS_INCOMPLETE if any required sub-task remains unfinished. Refuses writes to other tasks (OWNER_MISMATCH).',
     inputSchema: obj(
       {
         id: { ...S, description: 'Your own task ID (gt_...).' },
@@ -221,6 +232,19 @@ export const GEMINI_TASK_TOOL_DEFS = [
         filesChanged: { type: 'array' as const, items: S },
         blockers: { type: 'array' as const, items: S },
         nextSteps: { type: 'array' as const, items: S },
+        subtasks: {
+          type: 'array' as const,
+          items: {},
+          description:
+            'Self-decompose or update sub-tasks list (author-required items cannot be removed or downgraded). ' +
+            'Entries: string titles or {id?, title, acceptance?, status?, dependsOn?: string[], required?: boolean, key?: boolean, evidence?}.',
+        },
+        subtaskUpdates: {
+          type: 'array' as const,
+          items: {},
+          description:
+            'Incremental sub-task updates or additions: [{id, status?: pending|in_progress|blocked|completed|skipped|failed, evidence?, title?, acceptance?, dependsOn?, required?, key?}].',
+        },
         conversationId: S,
         sessionId: S,
         account: S,
@@ -305,6 +329,8 @@ export const GEMINI_TASK_HANDLERS: Record<string, (args: Record<string, unknown>
       if (tags !== undefined) body.tags = tags;
       const deps = coerceArr(a.dependsOn);
       if (deps !== undefined) body.dependsOn = deps;
+      const subtasks = coerceArr(a.subtasks);
+      if (subtasks !== undefined) body.subtasks = subtasks;
       return pretty(await workerPost('/gemini-tasks', hinted(body)));
     } catch (e) {
       return err((e as Error).message);
@@ -341,6 +367,10 @@ export const GEMINI_TASK_HANDLERS: Record<string, (args: Record<string, unknown>
         const arr = coerceArr(a[k]);
         if (arr !== undefined) body[k] = arr;
       }
+      const subtasks = coerceArr(a.subtasks);
+      if (subtasks !== undefined) body.subtasks = subtasks;
+      const subtaskUpdates = coerceArr(a.subtaskUpdates);
+      if (subtaskUpdates !== undefined) body.subtaskUpdates = subtaskUpdates;
       return pretty(await workerPost(`/gemini-tasks/${encodeURIComponent(id)}/report`, hinted(body)));
     } catch (e) {
       return err((e as Error).message);
