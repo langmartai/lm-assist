@@ -29,6 +29,8 @@ export const MAX_SUBTASKS = 40;
 export const MAX_SUBTASK_TITLE_CHARS = 240;
 export const MAX_SUBTASK_ACCEPTANCE_CHARS = 2000;
 export const MAX_SUBTASK_EVIDENCE_CHARS = 1000;
+export const MAX_STUCK_DETAIL_CHARS = 1000;
+export const MAX_RESUME_PROMPT_CHARS = 2000;
 export const MAX_REQUEST_ID_CHARS = 128;
 export const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
 export const DUPLICATE_SIMILARITY = 0.5;
@@ -75,10 +77,45 @@ export const GEMINI_TASK_UPDATE_SOURCES = [
   'self-report',
   'scheduler-summary',
   'scheduler-dispatch',
+  'scheduler-resume',
   'claim',
   'operator',
 ] as const;
 export type GeminiTaskUpdateSource = (typeof GEMINI_TASK_UPDATE_SOURCES)[number];
+
+export const GEMINI_TASK_PROGRESS_STATES = [
+  'unknown',
+  'progressing',
+  'completed',
+  'stuck',
+  'needs_user',
+  'failed',
+] as const;
+export type GeminiTaskProgressState = (typeof GEMINI_TASK_PROGRESS_STATES)[number];
+
+export const GEMINI_TASK_STUCK_REASONS = [
+  'none',
+  'connector_disconnected',
+  'missing_connector_tag',
+  'rate_limit_5h',
+  'rate_limit_weekly',
+  'transient_error',
+  'paused_mid_work',
+  'waiting_approval',
+  'needs_user_input',
+  'unknown',
+] as const;
+export type GeminiTaskStuckReason = (typeof GEMINI_TASK_STUCK_REASONS)[number];
+
+export const GEMINI_TASK_RESUME_STRATEGIES = [
+  'none',
+  'same_conversation',
+  'same_conversation_with_tag',
+  'wait_for_quota_reset',
+  'failover_new_account',
+  'needs_human',
+] as const;
+export type GeminiTaskResumeStrategy = (typeof GEMINI_TASK_RESUME_STRATEGIES)[number];
 
 export const GEMINI_TASK_MODES = ['task', 'chat'] as const;
 export type GeminiTaskMode = (typeof GEMINI_TASK_MODES)[number];
@@ -164,6 +201,13 @@ export interface GeminiTaskAssignment {
   lastObservedDigest?: string | null;
   lastObservedTurnCount?: number | null;
   lastObservedAt?: number | null;
+  lastDigestChangedAt?: number | null;
+  lastIdleCheckAt?: number | null;
+  resumeCount?: number;
+  lastResumeAt?: number | null;
+  lastResumeReason?: GeminiTaskStuckReason | null;
+  lastResumeStrategy?: GeminiTaskResumeStrategy | null;
+  resumeAfterAt?: number | null;
 }
 
 /** Public view of assignment with `claimDigest` permanently stripped. */
@@ -217,6 +261,13 @@ export type GeminiTaskState = {
   lastSelfReportAt: number | null;
   lastSummaryAt: number | null;
   lastSummarySource: GeminiTaskSummarySource;
+  progressState?: GeminiTaskProgressState;
+  stuckReason?: GeminiTaskStuckReason;
+  stuckDetail?: string;
+  resumable?: boolean;
+  suggestedResumeStrategy?: GeminiTaskResumeStrategy;
+  suggestedResumePrompt?: string;
+  stuckDetectedAt?: number | null;
   updates: GeminiTaskUpdate[];
   removed: boolean;
   requestId?: string;
@@ -442,6 +493,84 @@ const SUBTASK_STATUS_ALIASES: Record<string, GeminiSubTaskStatus> = {
 export const normalizeSubTaskStatus = (v: unknown): GeminiSubTaskStatus | null =>
   coerceEnum(v, GEMINI_SUBTASK_STATUSES, SUBTASK_STATUS_ALIASES);
 
+const PROGRESS_STATE_ALIASES: Record<string, GeminiTaskProgressState> = {
+  working: 'progressing',
+  active: 'progressing',
+  'in-progress': 'progressing',
+  running: 'progressing',
+  progress: 'progressing',
+  done: 'completed',
+  complete: 'completed',
+  finished: 'completed',
+  stalled: 'stuck',
+  blocked: 'stuck',
+  halted: 'stuck',
+  stopped: 'stuck',
+  error: 'failed',
+  errored: 'failed',
+  'needs-input': 'needs_user',
+  'waiting-for-user': 'needs_user',
+  'waiting-user': 'needs_user',
+  human: 'needs_user',
+};
+
+const STUCK_REASON_ALIASES: Record<string, GeminiTaskStuckReason> = {
+  'connector-down': 'connector_disconnected',
+  'mcp-disconnected': 'connector_disconnected',
+  'lm-assist-disconnected': 'connector_disconnected',
+  disconnected: 'connector_disconnected',
+  'server-restart': 'connector_disconnected',
+  'no-connector-tag': 'missing_connector_tag',
+  'missing-tag': 'missing_connector_tag',
+  'missing-mention': 'missing_connector_tag',
+  '5h-limit': 'rate_limit_5h',
+  'five-hour-limit': 'rate_limit_5h',
+  'quota-5h': 'rate_limit_5h',
+  'rate-limit': 'rate_limit_5h',
+  'weekly-limit': 'rate_limit_weekly',
+  'quota-weekly': 'rate_limit_weekly',
+  timeout: 'transient_error',
+  'network-error': 'transient_error',
+  'temporary-error': 'transient_error',
+  paused: 'paused_mid_work',
+  incomplete: 'paused_mid_work',
+  'stopped-early': 'paused_mid_work',
+  approval: 'waiting_approval',
+  'needs-approval': 'waiting_approval',
+  'user-input': 'needs_user_input',
+  clarification: 'needs_user_input',
+};
+
+const RESUME_STRATEGY_ALIASES: Record<string, GeminiTaskResumeStrategy> = {
+  continue: 'same_conversation',
+  'same-conv': 'same_conversation',
+  'attach-connector': 'same_conversation_with_tag',
+  'retag': 'same_conversation_with_tag',
+  'with-tag': 'same_conversation_with_tag',
+  'same-conv-tag': 'same_conversation_with_tag',
+  wait: 'wait_for_quota_reset',
+  'wait-reset': 'wait_for_quota_reset',
+  'wait-quota': 'wait_for_quota_reset',
+  failover: 'failover_new_account',
+  'switch-account': 'failover_new_account',
+  'new-account': 'failover_new_account',
+  human: 'needs_human',
+  manual: 'needs_human',
+};
+
+export const normalizeProgressState = (v: unknown): GeminiTaskProgressState | null =>
+  coerceEnum(v, GEMINI_TASK_PROGRESS_STATES, PROGRESS_STATE_ALIASES);
+export const normalizeStuckReason = (v: unknown): GeminiTaskStuckReason | null =>
+  coerceEnum(v, GEMINI_TASK_STUCK_REASONS, STUCK_REASON_ALIASES);
+export const normalizeResumeStrategy = (v: unknown): GeminiTaskResumeStrategy | null =>
+  coerceEnum(v, GEMINI_TASK_RESUME_STRATEGIES, RESUME_STRATEGY_ALIASES);
+
+export const validateProgressState = enumValidator('progressState', GEMINI_TASK_PROGRESS_STATES);
+export const validateStuckReason = enumValidator('stuckReason', GEMINI_TASK_STUCK_REASONS);
+export const validateResumeStrategy = enumValidator('suggestedResumeStrategy', GEMINI_TASK_RESUME_STRATEGIES);
+export const validateBoolean = (name: string) => (v: unknown): Validation =>
+  typeof v === 'boolean' ? { ok: true } : fail('INVALID_INPUT', `${name} must be a boolean`);
+
 export const normalizeDepKind = (v: unknown): GeminiTaskDepKind | null =>
   coerceEnum(v, GEMINI_TASK_DEP_KINDS, DEP_KIND_ALIASES);
 
@@ -483,6 +612,8 @@ export const validateShortString = (name: string, maxChars = 300) => (v: unknown
   if (v.length > maxChars) return fail('INVALID_INPUT', `${name} exceeds ${maxChars} chars`);
   return { ok: true };
 };
+export const validateStuckDetail = validateShortString('stuckDetail', MAX_STUCK_DETAIL_CHARS);
+export const validateResumePrompt = validateShortString('suggestedResumePrompt', MAX_RESUME_PROMPT_CHARS);
 
 export const validateStatus = enumValidator('status', GEMINI_TASK_STATUSES);
 export const validatePriority = enumValidator('priority', GEMINI_TASK_PRIORITIES);
@@ -1761,6 +1892,13 @@ export function toListRow(doc: GeminiTaskDoc, allDocs: readonly GeminiTaskDoc[])
     lastSelfReportAt: doc.lastSelfReportAt,
     lastSummaryAt: doc.lastSummaryAt,
     lastSummarySource: doc.lastSummarySource,
+    progressState: doc.progressState ?? 'unknown',
+    stuckReason: doc.stuckReason ?? 'none',
+    stuckDetail: doc.stuckDetail ?? '',
+    resumable: Boolean(doc.resumable),
+    suggestedResumeStrategy: doc.suggestedResumeStrategy ?? 'none',
+    suggestedResumePrompt: doc.suggestedResumePrompt ?? '',
+    stuckDetectedAt: doc.stuckDetectedAt ?? null,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
     removed: doc.removed,
@@ -1813,6 +1951,13 @@ export function toApiTask(
     lastSelfReportAt: doc.lastSelfReportAt,
     lastSummaryAt: doc.lastSummaryAt,
     lastSummarySource: doc.lastSummarySource,
+    progressState: doc.progressState ?? 'unknown',
+    stuckReason: doc.stuckReason ?? 'none',
+    stuckDetail: doc.stuckDetail ?? '',
+    resumable: Boolean(doc.resumable),
+    suggestedResumeStrategy: doc.suggestedResumeStrategy ?? 'none',
+    suggestedResumePrompt: doc.suggestedResumePrompt ?? '',
+    stuckDetectedAt: doc.stuckDetectedAt ?? null,
     updatesCount: doc.updates.length,
     updates,
     dependencies: readiness.dependencies,
@@ -1984,7 +2129,119 @@ export interface SummaryTranscriptTurn {
   at?: string | null;
 }
 
-export function buildSummaryPrompt(task: GeminiTaskDoc, turns: readonly SummaryTranscriptTurn[]): string {
+export interface AccountQuotaHint {
+  fiveHourlyUsedPct?: number | null;
+  weeklyUsedPct?: number | null;
+  fiveHourlyRefreshAt?: string | null;
+  weeklyRefreshAt?: string | null;
+}
+
+export interface DeterministicStuckHints {
+  hintReason: GeminiTaskStuckReason;
+  hintStrategy: GeminiTaskResumeStrategy;
+  hintDetail: string;
+  signals: string[];
+}
+
+export function detectDeterministicStuckHints(
+  turns: readonly SummaryTranscriptTurn[],
+  quota?: AccountQuotaHint | null,
+): DeterministicStuckHints {
+  const signals: string[] = [];
+  let hintReason: GeminiTaskStuckReason = 'none';
+  let hintStrategy: GeminiTaskResumeStrategy = 'none';
+  let hintDetail = '';
+
+  const tailText = turns
+    .filter((t) => t.role === 'assistant' || t.role === 'system')
+    .slice(-2)
+    .map((t) => t.text || '')
+    .join('\n');
+
+  const setHint = (reason: GeminiTaskStuckReason, strategy: GeminiTaskResumeStrategy, detail: string) => {
+    signals.push(detail);
+    if (hintReason === 'none') {
+      hintReason = reason;
+      hintStrategy = strategy;
+      hintDetail = detail;
+    }
+  };
+
+  if (
+    /5[- ]?hour(?:ly)?\s+(?:usage\s+)?limit|reached your (?:5[- ]?hour|current|usage) limit|try again in \d+\s*(?:hour|hr|minute|min)/i.test(tailText) ||
+    (typeof quota?.fiveHourlyUsedPct === 'number' && quota.fiveHourlyUsedPct >= 95)
+  ) {
+    setHint(
+      'rate_limit_5h',
+      'wait_for_quota_reset',
+      quota?.fiveHourlyRefreshAt
+        ? `5-hour usage limit reached (resets ${quota.fiveHourlyRefreshAt})`
+        : '5-hour usage limit reached',
+    );
+  }
+  if (
+    /weekly\s+(?:usage\s+)?limit|exceeded.*weekly/i.test(tailText) ||
+    (typeof quota?.weeklyUsedPct === 'number' && quota.weeklyUsedPct >= 95)
+  ) {
+    setHint(
+      'rate_limit_weekly',
+      'failover_new_account',
+      quota?.weeklyRefreshAt
+        ? `Weekly usage limit reached (resets ${quota.weeklyRefreshAt})`
+        : 'Weekly usage limit reached',
+    );
+  }
+  if (
+    /\b(?:econnrefused|econnreset|etimedout|502|503|504|bad gateway|service unavailable)\b|(?:connector|mcp|lm[- ]?assist).{0,40}(?:disconnect|unavailable|unreachable|offline|restart|drop|lost|failed to (?:call|connect|reach))|failed to call (?:mcp|tool)|server (?:was )?restarted/i.test(
+      tailText,
+    )
+  ) {
+    setHint(
+      'connector_disconnected',
+      'same_conversation_with_tag',
+      'Lm Assist connector appears disconnected or interrupted',
+    );
+  }
+  if (
+    /don'?t have access to (?:your )?(?:local|machine|files|tools|mcp|terminal)|(?:attach|mention|tag|enable|select).{0,35}(?:@?lm[- ]?assist|connector|mcp)|no mcp tools (?:are )?available/i.test(
+      tailText,
+    )
+  ) {
+    setHint(
+      'missing_connector_tag',
+      'same_conversation_with_tag',
+      'Missing @Lm Assist connector attachment in conversation',
+    );
+  }
+  if (
+    /something went wrong|network error|temporarily unavailable|connection (?:lost|timed out)|request timed out/i.test(
+      tailText,
+    )
+  ) {
+    setHint('transient_error', 'same_conversation_with_tag', 'Transient network or response error interrupted turn');
+  }
+  if (
+    /(?:would you like|shall i|do you want) me to (?:continue|proceed|go ahead|implement|apply|run|finish)|let me know if you(?:'d| would) like me to (?:continue|proceed|finish)/i.test(
+      tailText,
+    )
+  ) {
+    setHint('paused_mid_work', 'same_conversation_with_tag', 'Paused mid-work waiting for confirmation to continue');
+  }
+
+  return { hintReason, hintStrategy, hintDetail, signals };
+}
+
+export interface SummaryPromptContext {
+  idleMinutes?: number | null;
+  accountQuotaNote?: string;
+  detectedSignals?: string[];
+}
+
+export function buildSummaryPrompt(
+  task: GeminiTaskDoc,
+  turns: readonly SummaryTranscriptTurn[],
+  ctx: SummaryPromptContext = {},
+): string {
   const { subtasks: hSubs } = hydrateSubTasks(task.subtasks);
   const subtaskBlock =
     hSubs.length > 0
@@ -1996,10 +2253,27 @@ export function buildSummaryPrompt(task: GeminiTaskDoc, turns: readonly SummaryT
           ),
         ]
       : [];
+  const signalBlock: string[] = [];
+  if (typeof ctx.idleMinutes === 'number' && Number.isFinite(ctx.idleMinutes) && ctx.idleMinutes > 0) {
+    signalBlock.push(`Minutes since last new conversation turn: ${Math.round(ctx.idleMinutes)}`);
+  }
+  if (ctx.accountQuotaNote) {
+    signalBlock.push(`Current account quota note: ${ctx.accountQuotaNote}`);
+  }
+  if (Array.isArray(ctx.detectedSignals) && ctx.detectedSignals.length > 0) {
+    signalBlock.push(`Observed signals: ${ctx.detectedSignals.join('; ')}`);
+  }
+
   const header = [
-    `Please summarize the current progress of the engineering task below based on the recent conversation notes, and reply with ONLY valid JSON matching this schema (no tool calls needed):`,
+    `Please inspect the progress of the engineering task below based on the recent conversation notes — judge whether it is actively progressing, completed, stuck (and why), waiting on user input, or failed — and reply with ONLY valid JSON matching this schema (no tool calls needed):`,
     `{`,
     `  "inferredStatus": "running" | "waiting_for_user" | "blocked" | "completed" | "failed",`,
+    `  "progressState": "progressing" | "completed" | "stuck" | "needs_user" | "failed",`,
+    `  "stuckReason": "none" | "connector_disconnected" | "missing_connector_tag" | "rate_limit_5h" | "rate_limit_weekly" | "transient_error" | "paused_mid_work" | "waiting_approval" | "needs_user_input" | "unknown",`,
+    `  "stuckDetail": "short explanation if stuck or needs_user, else empty string",`,
+    `  "resumable": true or false,`,
+    `  "resumeStrategy": "none" | "same_conversation" | "same_conversation_with_tag" | "wait_for_quota_reset" | "failover_new_account" | "needs_human",`,
+    `  "resumeHint": "brief natural follow-up instruction if resumable, else empty string",`,
     `  "progressPct": 0..100 or null,`,
     `  "phase": "short current phase",`,
     `  "summary": "concise 2-4 sentence summary of what has actually been done",`,
@@ -2013,6 +2287,7 @@ export function buildSummaryPrompt(task: GeminiTaskDoc, turns: readonly SummaryT
     `Task Title: ${task.title}`,
     `Current Recorded Status: ${task.status}`,
     task.phase ? `Current Phase: ${task.phase}` : '',
+    ...signalBlock,
     ...subtaskBlock,
     '',
     `--- TRANSCRIPT EXCERPT (most recent turns) ---`,
@@ -2044,6 +2319,12 @@ export function buildSummaryPrompt(task: GeminiTaskDoc, turns: readonly SummaryT
 
 export interface ParsedSummaryResponse {
   inferredStatus: Exclude<GeminiTaskStatus, 'pending' | 'cancelled'> | null;
+  progressState: GeminiTaskProgressState;
+  stuckReason: GeminiTaskStuckReason;
+  stuckDetail: string;
+  resumable: boolean;
+  resumeStrategy: GeminiTaskResumeStrategy;
+  resumeHint: string;
   progressPct: number | null;
   phase: string;
   summary: string;
@@ -2056,10 +2337,40 @@ export interface ParsedSummaryResponse {
 
 const SUMMARY_STATUSES = new Set(['running', 'waiting_for_user', 'blocked', 'completed', 'failed']);
 
-export function parseSummaryResponse(rawText: string): ParsedSummaryResponse {
+function defaultStrategyForReason(reason: GeminiTaskStuckReason): GeminiTaskResumeStrategy {
+  switch (reason) {
+    case 'connector_disconnected':
+    case 'missing_connector_tag':
+    case 'transient_error':
+    case 'paused_mid_work':
+    case 'waiting_approval':
+    case 'unknown':
+      return 'same_conversation_with_tag';
+    case 'rate_limit_5h':
+      return 'wait_for_quota_reset';
+    case 'rate_limit_weekly':
+      return 'failover_new_account';
+    case 'needs_user_input':
+      return 'needs_human';
+    default:
+      return 'none';
+  }
+}
+
+export function parseSummaryResponse(
+  rawText: string,
+  fallbackHints?: DeterministicStuckHints | null,
+): ParsedSummaryResponse {
   const trimmed = String(rawText || '').trim();
+  const hasHint = Boolean(fallbackHints && fallbackHints.hintReason !== 'none');
   const emptyFallback = (): ParsedSummaryResponse => ({
     inferredStatus: null,
+    progressState: hasHint ? 'stuck' : 'unknown',
+    stuckReason: hasHint ? fallbackHints!.hintReason : 'none',
+    stuckDetail: hasHint ? fallbackHints!.hintDetail : '',
+    resumable: hasHint ? fallbackHints!.hintReason !== 'needs_user_input' : false,
+    resumeStrategy: hasHint ? fallbackHints!.hintStrategy : 'none',
+    resumeHint: '',
     progressPct: null,
     phase: '',
     summary: trimmed.slice(0, 1200),
@@ -2123,8 +2434,67 @@ export function parseSummaryResponse(rawText: string): ParsedSummaryResponse {
     }
   }
 
+  const rawProgState = parsed.progressState !== undefined ? normalizeProgressState(parsed.progressState) : null;
+  const rawReason = parsed.stuckReason !== undefined ? normalizeStuckReason(parsed.stuckReason) : null;
+  const rawStrat = parsed.resumeStrategy !== undefined ? normalizeResumeStrategy(parsed.resumeStrategy) : null;
+  let stuckDetail =
+    typeof parsed.stuckDetail === 'string' ? parsed.stuckDetail.trim().slice(0, MAX_STUCK_DETAIL_CHARS) : '';
+  const resumeHint =
+    typeof parsed.resumeHint === 'string' ? parsed.resumeHint.trim().slice(0, MAX_RESUME_PROMPT_CHARS) : '';
+
+  let progressState: GeminiTaskProgressState = rawProgState ?? 'unknown';
+  let stuckReason: GeminiTaskStuckReason = rawReason ?? 'none';
+
+  if (progressState === 'unknown') {
+    if (inferredStatus === 'completed') progressState = 'completed';
+    else if (inferredStatus === 'failed') progressState = 'failed';
+    else if (stuckReason !== 'none') {
+      progressState = stuckReason === 'needs_user_input' ? 'needs_user' : 'stuck';
+    } else if (hasHint) {
+      progressState = 'stuck';
+      stuckReason = fallbackHints!.hintReason;
+      if (!stuckDetail) stuckDetail = fallbackHints!.hintDetail;
+    } else if (inferredStatus === 'waiting_for_user') {
+      progressState = 'needs_user';
+    } else if (inferredStatus === 'blocked') {
+      progressState = 'stuck';
+      if (stuckReason === 'none') stuckReason = 'unknown';
+    } else if (inferredStatus === 'running') {
+      progressState = 'progressing';
+    }
+  } else if (progressState === 'stuck' && stuckReason === 'none') {
+    stuckReason = hasHint ? fallbackHints!.hintReason : 'unknown';
+    if (!stuckDetail && hasHint) stuckDetail = fallbackHints!.hintDetail;
+  }
+
+  let resumeStrategy: GeminiTaskResumeStrategy =
+    rawStrat && rawStrat !== 'none'
+      ? rawStrat
+      : progressState === 'stuck'
+        ? defaultStrategyForReason(stuckReason)
+        : progressState === 'needs_user'
+          ? 'needs_human'
+          : 'none';
+
+  const resumable =
+    typeof parsed.resumable === 'boolean'
+      ? parsed.resumable
+      : progressState === 'stuck' && stuckReason !== 'needs_user_input' && resumeStrategy !== 'needs_human';
+
+  if (progressState === 'completed' || progressState === 'progressing' || progressState === 'failed') {
+    stuckReason = 'none';
+    stuckDetail = '';
+    resumeStrategy = 'none';
+  }
+
   return {
     inferredStatus,
+    progressState,
+    stuckReason,
+    stuckDetail,
+    resumable: progressState === 'stuck' ? resumable : false,
+    resumeStrategy,
+    resumeHint,
     progressPct,
     phase,
     summary: summary || trimmed.slice(0, 1200),
@@ -2134,4 +2504,124 @@ export function parseSummaryResponse(rawText: string): ParsedSummaryResponse {
     subtaskUpdates,
     parsedJson: true,
   };
+}
+
+export function buildGeminiTaskResumePrompt(
+  task: GeminiTaskDoc,
+  opts: {
+    reason: GeminiTaskStuckReason;
+    customMessage?: string;
+    connectorMention?: string;
+    newOwnerToken?: string;
+  },
+): string {
+  const mention = (opts.connectorMention || task.connectorMention || DEFAULT_CONNECTOR_MENTION).trim();
+  const openers: Record<GeminiTaskStuckReason, string> = {
+    connector_disconnected: `Looks like the ${mention} connector was briefly disconnected (it is back online now). Please check the current repo/task state and continue from where you left off.`,
+    missing_connector_tag: `I attached ${mention} so you have full tool access to continue. Please check your current state and carry the work through to completion.`,
+    rate_limit_5h: `The 5-hour usage window has reset — please pick up from where you stopped and continue finishing this task.`,
+    rate_limit_weekly: `Usage quota is available again — please continue from where you stopped and finish the remaining work.`,
+    transient_error: `Looks like there was a temporary interruption on the previous turn. Please verify where things stand and continue finishing the task.`,
+    paused_mid_work: `Yes, please go ahead and continue implementing the remaining steps until the task is fully complete and verified.`,
+    waiting_approval: `Please go ahead and proceed with the next safe implementation and verification steps to complete this task.`,
+    needs_user_input: `Please review the note below and continue working on this task.`,
+    unknown: `Please check the current state of this task and continue working through the remaining steps to completion.`,
+    none: `Please continue working through the remaining steps to finish this task.`,
+  };
+
+  const lines: string[] = [openers[opts.reason] ?? openers.unknown];
+
+  const extra = (opts.customMessage || task.suggestedResumePrompt || '').trim();
+  if (extra) {
+    lines.push('', extra);
+  }
+
+  const { subtasks: hSubs, summary: stSummary } = hydrateSubTasks(task.subtasks);
+  if (hSubs.length > 0 && stSummary.incompleteRequired.length > 0) {
+    lines.push('', `Remaining required sub-tasks (${stSummary.incompleteRequired.length} left):`);
+    for (const s of stSummary.incompleteRequired) {
+      lines.push(`- \`${s.id}\` (${s.status})${s.key ? ' [KEY]' : ''}: **${s.title}**`);
+    }
+    lines.push(
+      'Please update each sub-task in order using `gemini_task_report` (`subtaskUpdates`) with `evidence` before marking the task `completed`.',
+    );
+  }
+
+  if (opts.newOwnerToken) {
+    lines.push(
+      '',
+      `Keep task \`${task.name}\` updated via \`gemini_task_report\` using \`id: "${task.name}"\` and \`ownerToken: "${opts.newOwnerToken}"\`.`,
+    );
+  } else {
+    lines.push(
+      '',
+      `Please keep task \`${task.name}\` updated via \`gemini_task_report\` with your progress, summary, handoff notes, and final completion status.`,
+    );
+  }
+  return lines.join('\n');
+}
+
+export function buildGeminiTaskFailoverPrompt(
+  task: GeminiTaskDoc,
+  newOwnerToken: string,
+  readiness: TaskReadiness,
+  opts: { fromAccount?: string | null; reason?: GeminiTaskStuckReason; customMessage?: string } = {},
+): string {
+  const lines: string[] = [
+    `Please call \`bootstrap()\` first, then pick up and finish this task from where it left off:`,
+    '',
+    `**${task.title}**`,
+    `- Task: \`${task.name}\` · Update key: \`${newOwnerToken}\``,
+  ];
+  const targetParts = [
+    task.targetNode ? `node=${task.targetNode}` : '',
+    task.repo ? `repo=${task.repo}` : '',
+    task.project ? `project=${task.project}` : '',
+    task.branch ? `branch=${task.branch}` : '',
+  ].filter(Boolean);
+  if (targetParts.length > 0) lines.push(`- Target: ${targetParts.join(' · ')}`);
+  if (task.summary) lines.push('', '**Work completed so far:**', task.summary.trim());
+  if (task.handoff) lines.push('', '**Handoff notes:**', task.handoff.trim());
+  if (task.commits.length > 0) lines.push(`- Commits so far: ${task.commits.slice(-5).join(', ')}`);
+  if (task.filesChanged.length > 0) lines.push(`- Files touched so far: ${task.filesChanged.slice(-10).join(', ')}`);
+  if (task.artifacts.length > 0) lines.push(`- Artifacts: ${task.artifacts.slice(-5).join(', ')}`);
+
+  lines.push('', '**Original task instructions:**', task.prompt.trim());
+
+  if (opts.customMessage && opts.customMessage.trim()) {
+    lines.push('', opts.customMessage.trim());
+  } else if (opts.reason === 'rate_limit_weekly' || opts.reason === 'rate_limit_5h') {
+    lines.push('', 'The previous account hit its usage limit mid-way, so please inspect existing changes first rather than redoing finished work.');
+  }
+
+  const { subtasks: hSubs, summary: stSummary } = hydrateSubTasks(task.subtasks);
+  if (hSubs.length > 0) {
+    lines.push(
+      '',
+      `Sub-task checklist (${stSummary.completed}/${stSummary.total} completed, ${stSummary.requiredRemaining} required remaining):`,
+    );
+    for (const st of hSubs) {
+      const tags = [
+        st.key ? '[KEY]' : '',
+        st.required ? '[required]' : '[optional]',
+        st.dependsOn.length > 0 ? `after: ${st.dependsOn.join(', ')}` : '',
+      ].filter(Boolean).join(' ');
+      lines.push(`- \`${st.id}\` (${st.status}) ${tags}: **${st.title}**`);
+      if (st.acceptance) lines.push(`  - Acceptance: ${st.acceptance}`);
+    }
+  }
+
+  if (readiness.dependencies.length > 0) {
+    lines.push('', 'Context from related/upstream tasks:');
+    for (const dep of readiness.dependencies) {
+      lines.push(`- \`${dep.taskId}\` (${dep.kind}, ${dep.status}): **${dep.title ?? 'missing'}**`);
+      if (dep.handoff) lines.push(`  - Handoff: ${dep.handoff.slice(0, 600)}`);
+    }
+  }
+
+  lines.push(
+    '',
+    `Please keep task \`${task.name}\` up to date via \`gemini_task_report\` (with \`id: "${task.name}"\` and \`ownerToken: "${newOwnerToken}"\`) as you progress and when you finish.`,
+  );
+  return lines.join('\n');
 }

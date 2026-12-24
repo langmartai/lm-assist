@@ -40,6 +40,7 @@ const MANAGE_ACTIONS = [
   'dispatch',
   'reconcile',
   'sync-summarize',
+  'resume',
   'scheduler-status',
   'accounts-capacity',
   'active-sessions',
@@ -257,7 +258,7 @@ export const GEMINI_TASK_TOOL_DEFS = [
     name: 'gemini_task_manage',
     description:
       'Admin task management for gemini-tasks: raw-update, link, unlink, release, ' +
-      'reassign, remove, restore, dispatch, reconcile, sync-summarize, scheduler-status, accounts-capacity, active-sessions.',
+      'reassign, remove, restore, dispatch, reconcile, sync-summarize, resume, scheduler-status, accounts-capacity, active-sessions.',
     inputSchema: obj(
       {
         action: { ...S, enum: [...MANAGE_ACTIONS] },
@@ -268,6 +269,10 @@ export const GEMINI_TASK_TOOL_DEFS = [
         note: S,
         dryRun: B,
         forceSummarize: B,
+        force: B,
+        checkFirst: B,
+        strategy: S,
+        message: S,
         refresh: B,
         patch: { type: 'object' as const, properties: {} },
         runtime: { ...S, enum: RUNTIMES },
@@ -410,6 +415,32 @@ export const GEMINI_TASK_HANDLERS: Record<string, (args: Record<string, unknown>
                 ...(a.dryRun !== undefined ? { dryRun: flag(a.dryRun) } : {}),
                 ...(a.forceSummarize !== undefined ? { forceSummarize: flag(a.forceSummarize) } : {}),
                 ...(id ? { taskId: id } : {}),
+              }),
+            ),
+          );
+        case 'resume':
+          if (id) {
+            return pretty(
+              await workerPost(
+                `/gemini-tasks/${encodeURIComponent(id)}/resume`,
+                hinted({
+                  ...(a.dryRun !== undefined ? { dryRun: flag(a.dryRun) } : {}),
+                  ...(a.force !== undefined ? { force: flag(a.force) } : {}),
+                  ...(a.checkFirst !== undefined ? { checkFirst: flag(a.checkFirst) } : {}),
+                  ...(typeof a.strategy === 'string' && a.strategy ? { strategy: a.strategy } : {}),
+                  ...(typeof a.message === 'string' && a.message ? { message: a.message } : {}),
+                  ...(typeof a.account === 'string' && a.account ? { account: a.account } : {}),
+                }),
+              ),
+            );
+          }
+          return pretty(
+            await workerPost(
+              '/gemini-tasks/scheduler/run',
+              hinted({
+                mode: 'resume',
+                ...(a.dryRun !== undefined ? { dryRun: flag(a.dryRun) } : {}),
+                ...(a.force !== undefined ? { forceResume: flag(a.force) } : {}),
               }),
             ),
           );

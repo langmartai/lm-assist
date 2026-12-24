@@ -21,6 +21,47 @@ export type GeminiTaskTargetRuntime = 'any' | GeminiTaskRuntime;
 
 export type GeminiTaskDepKind = 'depends-on' | 'soft-depends-on' | 'relates-to';
 
+export type GeminiTaskProgressState =
+  | 'unknown'
+  | 'progressing'
+  | 'completed'
+  | 'stuck'
+  | 'needs_user'
+  | 'failed';
+
+export type GeminiTaskStuckReason =
+  | 'none'
+  | 'connector_disconnected'
+  | 'missing_connector_tag'
+  | 'rate_limit_5h'
+  | 'rate_limit_weekly'
+  | 'transient_error'
+  | 'paused_mid_work'
+  | 'waiting_approval'
+  | 'needs_user_input'
+  | 'unknown';
+
+export type GeminiTaskResumeStrategy =
+  | 'none'
+  | 'same_conversation'
+  | 'same_conversation_with_tag'
+  | 'wait_for_quota_reset'
+  | 'failover_new_account'
+  | 'needs_human';
+
+export const STUCK_REASON_LABELS: Record<GeminiTaskStuckReason, string> = {
+  none: 'None',
+  connector_disconnected: 'Connector disconnected',
+  missing_connector_tag: 'Missing @Lm Assist tag',
+  rate_limit_5h: '5h quota limit',
+  rate_limit_weekly: 'Weekly quota limit',
+  transient_error: 'Transient error',
+  paused_mid_work: 'Paused mid-work',
+  waiting_approval: 'Waiting approval',
+  needs_user_input: 'Needs user input',
+  unknown: 'Stalled',
+};
+
 export type GeminiSubTaskStatus =
   | 'pending'
   | 'in_progress'
@@ -86,6 +127,13 @@ export interface PublicGeminiTaskAssignment {
   lastObservedDigest?: string | null;
   lastObservedTurnCount?: number | null;
   lastObservedAt?: number | null;
+  lastDigestChangedAt?: number | null;
+  lastIdleCheckAt?: number | null;
+  resumeCount?: number;
+  lastResumeAt?: number | null;
+  lastResumeReason?: GeminiTaskStuckReason | null;
+  lastResumeStrategy?: GeminiTaskResumeStrategy | null;
+  resumeAfterAt?: number | null;
 }
 
 export interface GeminiTaskListRow {
@@ -125,6 +173,13 @@ export interface GeminiTaskListRow {
   lastSelfReportAt: number | null;
   lastSummaryAt: number | null;
   lastSummarySource: 'none' | 'self-report' | 'scheduler-summary' | 'operator';
+  progressState?: GeminiTaskProgressState;
+  stuckReason?: GeminiTaskStuckReason;
+  stuckDetail?: string;
+  resumable?: boolean;
+  suggestedResumeStrategy?: GeminiTaskResumeStrategy;
+  suggestedResumePrompt?: string;
+  stuckDetectedAt?: number | null;
   createdAt: number;
   updatedAt: number;
   removed: boolean;
@@ -162,7 +217,7 @@ export interface DependentEntry {
 
 export interface GeminiTaskUpdate {
   at: number;
-  source: 'self-report' | 'scheduler-summary' | 'scheduler-dispatch' | 'claim' | 'operator';
+  source: 'self-report' | 'scheduler-summary' | 'scheduler-dispatch' | 'scheduler-resume' | 'claim' | 'operator';
   by: string;
   status?: GeminiTaskStatus;
   phase?: string;
@@ -209,6 +264,13 @@ export interface GeminiTaskFull {
   lastSelfReportAt: number | null;
   lastSummaryAt: number | null;
   lastSummarySource: 'none' | 'self-report' | 'scheduler-summary' | 'operator';
+  progressState?: GeminiTaskProgressState;
+  stuckReason?: GeminiTaskStuckReason;
+  stuckDetail?: string;
+  resumable?: boolean;
+  suggestedResumeStrategy?: GeminiTaskResumeStrategy;
+  suggestedResumePrompt?: string;
+  stuckDetectedAt?: number | null;
   updatesCount: number;
   updates: GeminiTaskUpdate[];
   dependencies: HydratedDependency[];

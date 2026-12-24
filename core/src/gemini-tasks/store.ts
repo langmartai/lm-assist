@@ -36,6 +36,7 @@ import {
   presenceOf,
   refuseSelfDependencies,
   validateAssignment,
+  validateBoolean,
   validateDependencies,
   validateDescription,
   validateGeminiMode,
@@ -44,12 +45,17 @@ import {
   validateNullableTimestamp,
   validatePriority,
   validateProgressPct,
+  validateProgressState,
   validatePrompt,
   validateRemoved,
   validateRequestIdField,
+  validateResumePrompt,
+  validateResumeStrategy,
   validateShortString,
   validateStatus,
   validateStringList,
+  validateStuckDetail,
+  validateStuckReason,
   validateSubTasks,
   validateSummary,
   validateSummarySource,
@@ -63,9 +69,12 @@ import {
   type GeminiTaskDep,
   type GeminiTaskDoc,
   type GeminiTaskMode,
+  type GeminiTaskProgressState,
+  type GeminiTaskResumeStrategy,
   type GeminiTaskRuntime,
   type GeminiTaskState,
   type GeminiTaskStatus,
+  type GeminiTaskStuckReason,
   type GeminiTaskUpdate,
   type GeminiTaskUpdateSource,
 } from './model';
@@ -125,6 +134,13 @@ const geminiTasksStore = createOverlayDocStore<GeminiTaskState>({
     { key: 'lastSelfReportAt', defaultValue: null, validate: validateNullableTimestamp('lastSelfReportAt') },
     { key: 'lastSummaryAt', defaultValue: null, validate: validateNullableTimestamp('lastSummaryAt') },
     { key: 'lastSummarySource', defaultValue: 'none', validate: validateSummarySource },
+    { key: 'progressState', defaultValue: 'unknown', validate: validateProgressState },
+    { key: 'stuckReason', defaultValue: 'none', validate: validateStuckReason },
+    { key: 'stuckDetail', defaultValue: '', validate: validateStuckDetail, summarize: (v) => lenOf(v as string) },
+    { key: 'resumable', defaultValue: false, validate: validateBoolean('resumable') },
+    { key: 'suggestedResumeStrategy', defaultValue: 'none', validate: validateResumeStrategy },
+    { key: 'suggestedResumePrompt', defaultValue: '', validate: validateResumePrompt, summarize: (v) => lenOf(v as string) },
+    { key: 'stuckDetectedAt', defaultValue: null, validate: validateNullableTimestamp('stuckDetectedAt') },
     { key: 'updates', defaultValue: [], validate: validateUpdates, equals: jsonEq, summarize: countOf },
     { key: 'removed', defaultValue: false, validate: validateRemoved },
     { key: 'requestId', defaultValue: '', validate: validateRequestIdField },
@@ -466,6 +482,13 @@ export async function claimGeminiTask(
         status: 'running',
         ...(clearAutoPhase ? { phase: '' } : {}),
         blockers: [],
+        progressState: 'progressing',
+        stuckReason: 'none',
+        stuckDetail: '',
+        resumable: false,
+        suggestedResumeStrategy: 'none',
+        suggestedResumePrompt: '',
+        stuckDetectedAt: null,
         assignment,
         updates: appendCapped(prev.updates, update, MAX_UPDATES),
       };
@@ -672,6 +695,23 @@ export async function reportGeminiTask(
       if (report.node !== undefined) assignPatch.node = report.node;
       if (report.url !== undefined) assignPatch.url = report.url;
       if (report.mode !== undefined) assignPatch.mode = report.mode;
+      if (report.status === 'running' || report.status === 'completed') {
+        patch.progressState = report.status === 'completed' ? 'completed' : 'progressing';
+        patch.stuckReason = 'none';
+        patch.stuckDetail = '';
+        patch.resumable = false;
+        patch.suggestedResumeStrategy = 'none';
+        patch.suggestedResumePrompt = '';
+        patch.stuckDetectedAt = null;
+        assignPatch.resumeAfterAt = null;
+        assignPatch.lastDigestChangedAt = now;
+      } else if (report.status === 'failed') {
+        patch.progressState = 'failed';
+        patch.resumable = false;
+      } else if (report.status === 'waiting_for_user') {
+        patch.progressState = 'needs_user';
+      }
+
       if (Object.keys(assignPatch).length > 0) {
         // Never allow self-report to overwrite claimDigest.
         patch.assignment = {
@@ -748,6 +788,13 @@ export interface RawTaskUpdateInput {
   filesChanged?: string[];
   blockers?: string[];
   nextSteps?: string[];
+  progressState?: GeminiTaskProgressState;
+  stuckReason?: GeminiTaskStuckReason;
+  stuckDetail?: string;
+  resumable?: boolean;
+  suggestedResumeStrategy?: GeminiTaskResumeStrategy;
+  suggestedResumePrompt?: string;
+  stuckDetectedAt?: number | null;
   removed?: boolean;
   /** Clear current assignment and return task to `pending`. */
   releaseToPending?: boolean;
@@ -799,7 +846,10 @@ export async function rawUpdateGeminiTask(
         'preferredAccount', 'geminiMode', 'model', 'thinkingLevel',
         'connectorMention', 'backlogId', 'parallelGroup', 'exclusiveKey',
         'dependencies', 'phase', 'progressPct', 'summary', 'handoff',
-        'artifacts', 'commits', 'filesChanged', 'blockers', 'nextSteps', 'removed',
+        'artifacts', 'commits', 'filesChanged', 'blockers', 'nextSteps',
+        'progressState', 'stuckReason', 'stuckDetail', 'resumable',
+        'suggestedResumeStrategy', 'suggestedResumePrompt', 'stuckDetectedAt',
+        'removed',
       ];
       for (const k of directKeys) {
         if (input[k] !== undefined) {
@@ -836,6 +886,13 @@ export async function rawUpdateGeminiTask(
       if (input.releaseToPending) {
         patch.assignment = null;
         if (input.status === undefined) patch.status = 'pending';
+        if (input.progressState === undefined) patch.progressState = 'unknown';
+        if (input.stuckReason === undefined) patch.stuckReason = 'none';
+        if (input.stuckDetail === undefined) patch.stuckDetail = '';
+        if (input.resumable === undefined) patch.resumable = false;
+        if (input.suggestedResumeStrategy === undefined) patch.suggestedResumeStrategy = 'none';
+        if (input.suggestedResumePrompt === undefined) patch.suggestedResumePrompt = '';
+        if (input.stuckDetectedAt === undefined) patch.stuckDetectedAt = null;
       } else if (input.reassign) {
         mintedToken = tokenGen();
         const c = input.reassign;

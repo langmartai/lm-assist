@@ -142,7 +142,19 @@ export function useGeminiTaskActions() {
       post<{ item: GeminiTaskFull }>(`/gemini-tasks/${encodeURIComponent(id)}/unlink`, { taskId }),
     remove: (id: string, restore = false) =>
       post<{ item: GeminiTaskFull }>(`/gemini-tasks/${encodeURIComponent(id)}/remove`, { restore }),
-    runScheduler: (body: { mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize'; dryRun?: boolean; taskId?: string; forceSummarize?: boolean }) =>
+    resume: (
+      id: string,
+      body: {
+        dryRun?: boolean;
+        force?: boolean;
+        checkFirst?: boolean;
+        strategy?: string;
+        message?: string;
+        account?: string;
+        attachConnector?: boolean;
+      } = {},
+    ) => post<{ item: GeminiTaskFull; outcome?: { result?: string } }>(`/gemini-tasks/${encodeURIComponent(id)}/resume`, body),
+    runScheduler: (body: { mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize' | 'resume'; dryRun?: boolean; taskId?: string; forceSummarize?: boolean; forceResume?: boolean }) =>
       post('/gemini-tasks/scheduler/run', body),
     updateSchedulerJob: (body: { enabled?: boolean; intervalMinutes?: number; config?: Record<string, unknown> }) =>
       put('/scheduler/jobs/gemini-task-scheduler', body),

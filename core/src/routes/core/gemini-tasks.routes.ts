@@ -38,6 +38,7 @@ import {
   computeTaskReadiness,
   normalizeDepKind,
   normalizeDependencies,
+  normalizeResumeStrategy,
   normalizeRuntime,
   normalizeStringList,
   normalizeSubTasks,
@@ -492,8 +493,13 @@ export async function handleGeminiTaskSchedulerRun(
 
     const modeRaw = typeof b.mode === 'string' ? b.mode.trim().toLowerCase() : undefined;
     const mode =
-      modeRaw === 'dispatch' || modeRaw === 'summarize' || modeRaw === 'reconcile' || modeRaw === 'all'
+      modeRaw === 'dispatch' || modeRaw === 'summarize' || modeRaw === 'reconcile' || modeRaw === 'resume' || modeRaw === 'all'
         ? modeRaw
+        : undefined;
+
+    const strategyNorm =
+      typeof b.strategy === 'string' && b.strategy.trim() && b.strategy.trim().toLowerCase() !== 'auto'
+        ? normalizeResumeStrategy(b.strategy)
         : undefined;
 
     const merged: GeminiTaskSchedulerConfig = {
@@ -502,12 +508,83 @@ export async function handleGeminiTaskSchedulerRun(
       ...(typeof b.dryRun === 'boolean' ? { dryRun: b.dryRun } : {}),
       ...(typeof b.taskId === 'string' && b.taskId.trim() ? { taskId: b.taskId.trim() } : {}),
       ...(typeof b.forceSummarize === 'boolean' ? { forceSummarize: b.forceSummarize } : {}),
+      ...(typeof b.forceResume === 'boolean' ? { forceResume: b.forceResume } : {}),
+      ...(strategyNorm ? { resumeStrategyOverride: strategyNorm } : {}),
+      ...(typeof b.message === 'string' && b.message.trim() ? { resumeMessage: b.message.trim() } : {}),
+      ...(typeof b.account === 'string' && b.account.trim() ? { resumeTargetAccount: b.account.trim() } : {}),
+      ...(typeof b.attachConnector === 'boolean' ? { attachConnectorOnResume: b.attachConnector } : {}),
       ...(typeof b.summaryAccount === 'string' && b.summaryAccount.trim() ? { summaryAccount: b.summaryAccount.trim() } : {}),
       ...(typeof b.summaryConvId === 'string' && b.summaryConvId.trim() ? { summaryConvId: b.summaryConvId.trim() } : {}),
       ...(port ? { port } : {}),
     };
     const tick = await runGeminiTaskSchedulerTick(merged, { dryRunForced: b.dryRun === true });
     return ok(tick);
+  } catch (e) {
+    return fail(codeOf(e), msgOf(e), 500);
+  }
+}
+
+export async function handleGeminiTaskResume(
+  id: string,
+  b: Record<string, unknown>,
+  port?: GeminiTasksPort,
+  _actor?: MissionActor,
+  origin?: OriginAnchorDeps,
+): Promise<Envelope> {
+  const hopped = b._originHop === true;
+  delete b._originHop;
+  stripRoutingKeys(b);
+  const anchored = hopped
+    ? null
+    : await anchorToOrigin(origin, `/gemini-tasks/${encodeURIComponent(id)}/resume`, b, ANCHOR_LABEL);
+  if (anchored) return anchored;
+
+  const existing = await getGeminiTaskDoc(id, port).catch(() => null);
+  if (!existing) return fail('NOT_FOUND', `no task "${id}"`, 404);
+
+  let baseCfg: GeminiTaskSchedulerConfig = {};
+  try {
+    const { getScheduledJobs } = require('../../scheduler/scheduled-jobs') as typeof import('../../scheduler/scheduled-jobs');
+    const job = getScheduledJobs().getJob('gemini-task-scheduler');
+    if (job?.config) baseCfg = { ...(job.config as GeminiTaskSchedulerConfig) };
+  } catch { /* use defaults */ }
+
+  const dryRun = b.dryRun === true || b.dryRun === 'true';
+  const checkFirst = b.checkFirst === true || b.checkFirst === 'true';
+  const forceResume = b.force === false || b.force === 'false' ? false : true;
+  const strategyRaw = typeof b.strategy === 'string' ? b.strategy.trim().toLowerCase() : '';
+  const strategyOverride =
+    strategyRaw && strategyRaw !== 'auto'
+      ? (normalizeResumeStrategy(strategyRaw) ?? undefined)
+      : 'auto';
+
+  const cfgBase: GeminiTaskSchedulerConfig = {
+    ...baseCfg,
+    dryRun,
+    taskId: id,
+    forceResume,
+    ...(strategyOverride ? { resumeStrategyOverride: strategyOverride } : {}),
+    ...(typeof b.message === 'string' && b.message.trim() ? { resumeMessage: b.message.trim() } : {}),
+    ...(typeof b.account === 'string' && b.account.trim() ? { resumeTargetAccount: b.account.trim() } : {}),
+    ...(typeof b.attachConnector === 'boolean' ? { attachConnectorOnResume: b.attachConnector } : {}),
+    ...(port ? { port } : {}),
+  };
+
+  try {
+    let summarize = null;
+    if (checkFirst) {
+      const sumTick = await runGeminiTaskSchedulerTick({ ...cfgBase, mode: 'summarize', forceSummarize: true }, { dryRunForced: dryRun });
+      summarize = sumTick.summarize;
+    }
+    const resumeTick = await runGeminiTaskSchedulerTick({ ...cfgBase, mode: 'resume' }, { dryRunForced: dryRun });
+    const allDocs = await listGeminiTaskDocs(port).catch(() => []);
+    const fresh = allDocs.find((d) => d.name === id) ?? (await getGeminiTaskDoc(id, port).catch(() => null));
+    return ok({
+      item: fresh ? toApiTask(fresh, allDocs.length ? allDocs : [fresh]) : null,
+      summarize,
+      resume: resumeTick.resume,
+      outcome: resumeTick.outcome,
+    });
   } catch (e) {
     return fail(codeOf(e), msgOf(e), 500);
   }
@@ -1026,6 +1103,7 @@ export function createGeminiTasksRoutes(_ctx: RouteContext): RouteHandler[] {
     { method: 'GET', pattern: /^\/gemini-tasks\/(?<id>[^/]+)\/history$/, handler: wrapped((req) => handleGeminiTaskHistory(req.params.id)) },
     { method: 'POST', pattern: /^\/gemini-tasks\/(?<id>[^/]+)\/claim$/, handler: wrapped((req) => handleGeminiTaskClaim(req.params.id, body(req), undefined, undefined, realGeminiTasksOriginAnchor())) },
     { method: 'POST', pattern: /^\/gemini-tasks\/(?<id>[^/]+)\/report$/, handler: wrapped((req) => handleGeminiTaskReport(req.params.id, body(req), undefined, undefined, realGeminiTasksOriginAnchor())) },
+    { method: 'POST', pattern: /^\/gemini-tasks\/(?<id>[^/]+)\/resume$/, handler: wrapped((req) => handleGeminiTaskResume(req.params.id, body(req), undefined, undefined, realGeminiTasksOriginAnchor())) },
     { method: 'POST', pattern: /^\/gemini-tasks\/(?<id>[^/]+)\/raw$/, handler: wrapped((req) => handleGeminiTaskRawUpdate(req.params.id, body(req), undefined, undefined, realGeminiTasksOriginAnchor())) },
     { method: 'POST', pattern: /^\/gemini-tasks\/(?<id>[^/]+)\/link$/, handler: wrapped((req) => handleGeminiTaskLink(req.params.id, body(req), undefined, undefined, realGeminiTasksOriginAnchor())) },
     { method: 'POST', pattern: /^\/gemini-tasks\/(?<id>[^/]+)\/unlink$/, handler: wrapped((req) => handleGeminiTaskUnlink(req.params.id, body(req), undefined, undefined, realGeminiTasksOriginAnchor())) },

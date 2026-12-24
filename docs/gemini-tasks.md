@@ -39,8 +39,16 @@ Illustrated walkthrough: [`examples/gemini-tasks/`](../examples/gemini-tasks/REA
    - **Scheduler-dispatched:** Built-in job `gemini-task-scheduler` (ships **disabled** + `dryRun: true`) runs three passes per tick: (1) **Monitor & Summarize** silent assigned tasks (`running`, `waiting_for_user`, `blocked`), (2) **Reconcile** dependency and `exclusiveKey` states (`blocked ↔ pending`), and (3) **Dispatch** unblocked `pending` tasks by priority to an eligible account with rolling 5h/weekly/daily quota headroom. On Gemini accounts, the scheduler verifies `@Lm Assist` is configured, forwards its exact `displayName`, claims the task, and launches a Gemini Task (`waitForReply: false`, `requireMentions: true`) with `userGesture: true` popup selection, post-click DOM chip verification, and a pre-submit integrity check before sending. Launch or mention-verification failures automatically release the task back to `pending`.
    - **Manual pickup via MCP:** A user starts a Gemini conversation or Antigravity session and calls `bootstrap()` → `gemini_task_claim({ pickNext: true, ... })` (or explicit `id`), receives the one-time `ownerToken` + prompt + dependency context, and reports progress back via `gemini_task_report`.
 
-4. **Silent-task summarization on behalf of non-reporting conversations:**
-   - When an active task's self-report is older than `staleReportMinutes` (default `10`), the scheduler reads the live conversation/session transcript, skips when the SHA-256 turn digest has not changed, and otherwise sends a bounded excerpt to a **Summary Gemini Task** (no MCP connector required) to produce structured JSON `{ inferredStatus, progressPct, phase, summary, handoff, blockers, nextSteps }`.
+4. **Silent-task summarization, stuck detection & intelligent resume:**
+   - The scheduler runs a 4-pass tick per cycle: (1) **Monitor & Summarize** silent or idle-stalled assigned tasks (including unchanged transcripts after `stuckIdleMinutes`), (2) **Resume Stuck** resumable tasks, (3) **Reconcile** dependency/lock states (`blocked ↔ pending`), and (4) **Dispatch** ready `pending` tasks.
+   - Pass 1 passes the transcript excerpt, elapsed idle minutes, account `5h`/`weekly` quota notes, and deterministic signal hints into a **Summary Gemini Task** (no MCP connector required), returning `{ inferredStatus, progressState, stuckReason, stuckDetail, resumable, resumeStrategy, resumeHint, progressPct, phase, summary, handoff, blockers, nextSteps, subtaskUpdates }`.
+   - Premature `completed` judgments are overridden to `stuck` (`paused_mid_work`) whenever required sub-tasks remain unfinished.
+   - Supported stuck reasons & recovery strategies:
+     - `connector_disconnected` / `missing_connector_tag`: verifies `@Lm Assist` is online (defers without burning attempts while offline), then resumes in the **same conversation** (`createNew: false`) with verified `@Lm Assist` chip attachment.
+     - `rate_limit_5h` / `rate_limit_weekly`: resumes in the same conversation once quota resets, fails over to another eligible account with `@Lm Assist` and a fresh `ownerToken` handoff prompt (`failover_new_account`), or defers with `resumeAfterAt` (`waiting-5h-reset` / `waiting-weekly-reset`).
+     - `transient_error` / `paused_mid_work` / `waiting_approval`: continues in the same conversation with `@Lm Assist` re-attached.
+     - `needs_user_input`: never auto-resumed.
+   - Safety guards: `maxResumesPerTask` (default `3`, escalates to `waiting_for_user`), `resumeCooldownMinutes` (default `10`), `maxResumesPerTick` (default `2`), and `autoResumeStuck` (default `true`, respects `dryRun: true`).
 
 ## Individual Sub-Tasks, Key Items & AI Self-Decomposition
 
@@ -60,7 +68,8 @@ Each task may carry up to `40` individual `subtasks[]` items with intra-task `de
 - `GET /gemini-tasks/capacity` — ranked Gemini & Antigravity account headroom (`?refresh=1`)
 - `GET /gemini-tasks/active-sessions` — observed cached Gemini & local Antigravity sessions with `trackedByTaskId`
 - `GET /gemini-tasks/scheduler/status` — `gemini-task-scheduler` job status
-- `POST /gemini-tasks/scheduler/run` — trigger tick (`mode: "all"|"reconcile"|"dispatch"|"summarize"`, `dryRun`, `taskId`, `forceSummarize`)
+- `POST /gemini-tasks/scheduler/run` — trigger tick (`mode: "all"|"reconcile"|"dispatch"|"summarize"|"resume"`, `dryRun`, `taskId`, `forceSummarize`, `forceResume`)
+- `POST /gemini-tasks/:id/resume` — check/diagnose and resume a stuck or assigned task (`dryRun`, `force`, `checkFirst`, `strategy`, `message`, `account`, `attachConnector`)
 - `POST /gemini-tasks` — create task (idempotent via `requestId`, optional `claim: true`)
 - `POST /gemini-tasks/claim-next` — atomically pick & claim highest-priority ready task
 - `GET /gemini-tasks/:id` / `GET /gemini-tasks/:id/history`

@@ -96,6 +96,7 @@ vi.mock('@/hooks/useGeminiTasks', () => ({
     link: async () => ({}),
     unlink: async () => ({}),
     remove: async () => ({}),
+    resume: async () => ({ item: { id: 'gt_aaa1' }, outcome: { result: 'ok' } }),
     runScheduler: async () => ({ outcome: { result: 'ok' } }),
     updateSchedulerJob: async () => ({}),
   }),
@@ -114,6 +115,7 @@ describe('GeminiTasksPage render', () => {
     expect(html).toContain('Scheduler: OFF');
     expect(html).toContain('Dry-Run (click to Arm Live)');
     expect(html).toContain('Reconcile');
+    expect(html).toContain('Resume Stuck');
     expect(html).toContain('alice');
     expect(html).toContain('5h 72%');
     expect(html).toContain('wk 88%');

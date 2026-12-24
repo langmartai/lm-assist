@@ -20,15 +20,22 @@ import * as crypto from 'node:crypto';
 import type { JobRunOutcome } from '../scheduler/scheduled-jobs';
 import {
   DEFAULT_CONNECTOR_MENTION,
+  buildGeminiTaskFailoverPrompt,
   buildGeminiTaskLaunchPrompt,
+  buildGeminiTaskResumePrompt,
   buildSummaryPrompt,
   compareTasksByPriority,
   computeTaskReadiness,
+  detectDeterministicStuckHints,
   evaluateAutoDependencyState,
+  hydrateSubTasks,
   parseSummaryResponse,
+  type AccountQuotaHint,
   type GeminiTaskDoc,
   type GeminiTaskMode,
+  type GeminiTaskResumeStrategy,
   type GeminiTaskRuntime,
+  type GeminiTaskStuckReason,
   type SummaryTranscriptTurn,
 } from '../gemini-tasks/model';
 import {
@@ -53,9 +60,20 @@ import type { MissionActor } from '../mission/mission-model';
 
 export interface GeminiTaskSchedulerConfig extends Partial<CapacityPolicy> {
   dryRun?: boolean;
-  mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize';
+  mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize' | 'resume';
   taskId?: string;
   forceSummarize?: boolean;
+  forceResume?: boolean;
+  autoResumeStuck?: boolean;
+  stuckIdleMinutes?: number;
+  maxResumesPerTask?: number;
+  resumeCooldownMinutes?: number;
+  maxResumesPerTick?: number;
+  allowAccountFailover?: boolean;
+  attachConnectorOnResume?: boolean;
+  resumeStrategyOverride?: GeminiTaskResumeStrategy | 'auto';
+  resumeMessage?: string;
+  resumeTargetAccount?: string;
   maxConcurrentTotal?: number;
   maxDispatchesPerTick?: number;
   maxSummariesPerTick?: number;
@@ -84,6 +102,13 @@ export const DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG: Required<
     | 'defaultConnectorMention'
     | 'summaryMode'
     | 'allowStatusTransition'
+    | 'autoResumeStuck'
+    | 'stuckIdleMinutes'
+    | 'maxResumesPerTask'
+    | 'resumeCooldownMinutes'
+    | 'maxResumesPerTick'
+    | 'allowAccountFailover'
+    | 'attachConnectorOnResume'
   >
 > = {
   maxConcurrentTotal: 3,
@@ -98,6 +123,13 @@ export const DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG: Required<
   defaultConnectorMention: DEFAULT_CONNECTOR_MENTION,
   summaryMode: 'chat',
   allowStatusTransition: true,
+  autoResumeStuck: true,
+  stuckIdleMinutes: 15,
+  maxResumesPerTask: 3,
+  resumeCooldownMinutes: 10,
+  maxResumesPerTick: 2,
+  allowAccountFailover: true,
+  attachConnectorOnResume: true,
 };
 
 export interface DispatchRequest {
@@ -146,12 +178,29 @@ export interface SummaryRunResult {
   message?: string;
 }
 
+export interface ResumeGeminiRequest {
+  account: string;
+  node?: string | null;
+  convId: string;
+  mode: GeminiTaskMode;
+  prompt: string;
+  connectorMention?: string;
+  attachConnector: boolean;
+  requireMentions: boolean;
+}
+
+export interface ResumeAntigravityRequest {
+  account?: string | null;
+  convId: string;
+  prompt: string;
+}
+
 export interface GeminiTaskSchedulerDeps {
   now?: () => number;
   actor?: () => MissionActor;
   listTasks?: () => Promise<GeminiTaskDoc[]>;
   claimTask?: (id: string, info: ClaimInfo, actor: MissionActor) => Promise<{ doc: GeminiTaskDoc; ownerToken: string }>;
-  rawUpdate?: (id: string, patch: RawTaskUpdateInput, actor: MissionActor) => Promise<{ doc: GeminiTaskDoc }>;
+  rawUpdate?: (id: string, patch: RawTaskUpdateInput, actor: MissionActor) => Promise<{ doc: GeminiTaskDoc; ownerToken?: string }>;
   discoverGeminiAccounts?: () => Promise<AccountCapacityInput[]>;
   discoverAntigravityAccounts?: () => Promise<AntigravityRateLimitSnapshotInput[]>;
   checkAccountConnector?: (
@@ -160,6 +209,8 @@ export interface GeminiTaskSchedulerDeps {
   ) => Promise<{ ok: boolean; displayName?: string; reason?: string }>;
   dispatchToGemini?: (req: DispatchRequest) => Promise<DispatchResult>;
   dispatchToAntigravity?: (req: DispatchRequest) => Promise<DispatchResult>;
+  resumeInGemini?: (req: ResumeGeminiRequest) => Promise<DispatchResult>;
+  resumeInAntigravity?: (req: ResumeAntigravityRequest) => Promise<DispatchResult>;
   readTaskConversation?: (task: GeminiTaskDoc) => Promise<ReadConversationResult>;
   runSummaryGeminiTurn?: (req: {
     account?: string;
@@ -221,7 +272,7 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
     },
     rawUpdate: async (id, patch, actor) => {
       const r = await rawUpdateGeminiTask(id, patch, actor, port);
-      return { doc: r.doc };
+      return { doc: r.doc, ...(r.ownerToken ? { ownerToken: r.ownerToken } : {}) };
     },
     discoverGeminiAccounts: async () => {
       const { getLocalGeminiSnapshot, discoverPeerGeminiSnapshots } =
@@ -437,6 +488,82 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
         return { ok: false, code: 'AG_DISPATCH_EXCEPTION', message: (e as Error).message };
       }
     },
+    resumeInGemini: async (req) => {
+      try {
+        const { thisNode } = require('../mission/mission-store') as typeof import('../mission/mission-store');
+        const selfNode = thisNode();
+        const isPeer = Boolean(req.node && req.node !== selfNode);
+        const mention = (req.connectorMention || '').trim() || DEFAULT_CONNECTOR_MENTION;
+        const payload = {
+          account: req.account,
+          createNew: false,
+          convId: req.convId,
+          mode: req.mode,
+          prompt: req.prompt,
+          ...(req.attachConnector ? { mentions: [mention], requireMentions: req.requireMentions } : {}),
+          waitForReply: false,
+          timeoutMs: 25_000,
+        };
+        const verifyMentions = (applied?: DispatchMentionResult[]): string | null => {
+          if (!req.attachConnector || !req.requireMentions) return null;
+          if (!Array.isArray(applied) || applied.length === 0) {
+            return 'Required @ connector mention was not verified as attached before resume submit.';
+          }
+          const bad = applied.filter((m) => !m.ok || m.chipVerified === false);
+          if (bad.length > 0) {
+            return `Required @ connector mention failed verification: ${bad.map((m) => m.name).join(', ')}`;
+          }
+          return null;
+        };
+        if (isPeer && req.node) {
+          const { proxyPeerGeminiPost } =
+            require('../utils/gemini-web-peer') as typeof import('../utils/gemini-web-peer');
+          const r = (await proxyPeerGeminiPost(req.node, '/gemini-web/browser/send', {
+            ...payload,
+            _localOnly: true,
+          })) as {
+            success?: boolean;
+            data?: { conversationId?: string | null; url?: string | null; mentionsApplied?: DispatchMentionResult[] };
+            error?: { code?: string; message?: string };
+          };
+          if (!r?.success) {
+            return { ok: false, code: r?.error?.code || 'PEER_RESUME_FAILED', message: r?.error?.message || 'peer resume send failed' };
+          }
+          const mErr = verifyMentions(r.data?.mentionsApplied);
+          if (mErr) {
+            return { ok: false, code: 'CONNECTOR_MENTION_FAILED', message: mErr, mentionsApplied: r.data?.mentionsApplied };
+          }
+          return { ok: true, conversationId: r.data?.conversationId ?? req.convId, url: r.data?.url ?? null, mentionsApplied: r.data?.mentionsApplied };
+        }
+        const { geminiWebCdpSend } =
+          require('../utils/gemini-web-cdp') as typeof import('../utils/gemini-web-cdp');
+        const r = await geminiWebCdpSend(payload);
+        if (!r.ok) return { ok: false, code: r.code, message: r.message };
+        const mErr = verifyMentions(r.mentionsApplied);
+        if (mErr) {
+          return { ok: false, code: 'CONNECTOR_MENTION_FAILED', message: mErr, mentionsApplied: r.mentionsApplied };
+        }
+        return { ok: true, conversationId: r.conversationId ?? req.convId, url: r.url, mentionsApplied: r.mentionsApplied };
+      } catch (e) {
+        return { ok: false, code: 'RESUME_EXCEPTION', message: (e as Error).message };
+      }
+    },
+    resumeInAntigravity: async (req) => {
+      try {
+        const { antigravityWebAction } =
+          require('../antigravity/antigravity-web-cdp') as typeof import('../antigravity/antigravity-web-cdp');
+        const r = await antigravityWebAction('send', {
+          account: req.account || undefined,
+          convId: req.convId,
+          prompt: req.prompt,
+          waitForReply: false,
+        });
+        if (!r.ok) return { ok: false, code: r.code, message: r.message };
+        return { ok: true, sessionId: req.convId, conversationId: req.convId };
+      } catch (e) {
+        return { ok: false, code: 'AG_RESUME_EXCEPTION', message: (e as Error).message };
+      }
+    },
     readTaskConversation: async (task) => {
       const a = task.assignment;
       if (!a) return { ok: false, turns: [], message: 'task has no assignment' };
@@ -536,10 +663,46 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
 
 export interface SummarizePassReport {
   checked: number;
-  summarized: Array<{ taskId: string; status: string; progressPct: number | null; summaryConvId: string | null }>;
-  wouldSummarize: Array<{ taskId: string; title: string; turnCount: number }>;
+  summarized: Array<{
+    taskId: string;
+    status: string;
+    progressPct: number | null;
+    progressState: string;
+    stuckReason: string;
+    resumable: boolean;
+    summaryConvId: string | null;
+  }>;
+  wouldSummarize: Array<{ taskId: string; title: string; turnCount: number; idleCheck?: boolean }>;
   skipped: Array<{ taskId: string; reason: string }>;
   errors: Array<{ taskId: string; error: string }>;
+}
+
+function accountQuotaHintFor(
+  task: GeminiTaskDoc,
+  evaluatedGemini: readonly AccountCandidate[],
+): { hint: AccountQuotaHint | null; note: string } {
+  const acct = task.assignment?.account;
+  if (!acct) return { hint: null, note: '' };
+  const cand = evaluatedGemini.find(
+    (c) =>
+      c.profile.toLowerCase() === acct.toLowerCase() ||
+      Boolean(c.email && c.email.toLowerCase() === acct.toLowerCase()),
+  );
+  if (!cand) return { hint: null, note: '' };
+  const hint: AccountQuotaHint = {
+    fiveHourlyUsedPct: cand.usage.fiveHourlyUsedPct,
+    weeklyUsedPct: cand.usage.weeklyUsedPct,
+    fiveHourlyRefreshAt: cand.usage.fiveHourlyRefreshAt,
+    weeklyRefreshAt: cand.usage.weeklyRefreshAt,
+  };
+  const parts: string[] = [];
+  if (typeof cand.usage.fiveHourlyUsedPct === 'number') {
+    parts.push(`5h used ${cand.usage.fiveHourlyUsedPct}%${cand.usage.fiveHourlyRefreshAt ? ` (resets ${cand.usage.fiveHourlyRefreshAt})` : ''}`);
+  }
+  if (typeof cand.usage.weeklyUsedPct === 'number') {
+    parts.push(`weekly used ${cand.usage.weeklyUsedPct}%${cand.usage.weeklyRefreshAt ? ` (resets ${cand.usage.weeklyRefreshAt})` : ''}`);
+  }
+  return { hint, note: parts.join(', ') };
 }
 
 export async function runMonitorAndSummarizePass(
@@ -552,6 +715,20 @@ export async function runMonitorAndSummarizePass(
   const actor = (deps.actor ?? (() => schedulerActor(now)))();
   const tasks = await (deps.listTasks ?? listGeminiTaskDocs)();
   const staleMs = Math.max(0, cfg.staleReportMinutes) * 60_000;
+  const idleStallMs = Math.max(1, cfg.stuckIdleMinutes) * 60_000;
+
+  let evaluatedGemini: AccountCandidate[] = [];
+  if (deps.discoverGeminiAccounts) {
+    try {
+      const rawGem = await deps.discoverGeminiAccounts();
+      evaluatedGemini = evaluateGeminiAccounts(rawGem, tasks, {
+        maxConcurrentPerAccount: cfg.maxConcurrentPerAccount,
+        maxFiveHourUsedPct: cfg.maxFiveHourUsedPct,
+        maxWeeklyUsedPct: cfg.maxWeeklyUsedPct,
+        maxDailyUsedPct: cfg.maxDailyUsedPct,
+      });
+    } catch { /* best-effort quota hints */ }
+  }
 
   const targets = tasks.filter((t) => {
     if (t.removed) return false;
@@ -589,17 +766,47 @@ export async function runMonitorAndSummarizePass(
       continue;
     }
     const digest = computeTurnsDigest(readRes.turns, readRes.lastId);
-    if (!cfg.forceSummarize && task.assignment?.lastObservedDigest === digest) {
+    const digestChanged = task.assignment?.lastObservedDigest !== digest;
+    const lastChangeRef =
+      task.assignment?.lastDigestChangedAt ??
+      task.assignment?.lastObservedAt ??
+      task.assignment?.dispatchedAt ??
+      task.assignment?.claimedAt ??
+      0;
+    const idleElapsedMs = lastChangeRef > 0 ? now - lastChangeRef : 0;
+    const idleCheckCooldownOk =
+      !task.assignment?.lastIdleCheckAt || now - task.assignment.lastIdleCheckAt >= idleStallMs;
+    const isIdleStalled =
+      !digestChanged &&
+      task.status === 'running' &&
+      task.progressState !== 'stuck' &&
+      idleElapsedMs >= idleStallMs &&
+      idleCheckCooldownOk;
+
+    if (!cfg.forceSummarize && !digestChanged && !isIdleStalled) {
       report.skipped.push({ taskId: task.name, reason: 'no new transcript changes since last summary' });
       continue;
     }
 
     if (dryRun) {
-      report.wouldSummarize.push({ taskId: task.name, title: task.title, turnCount: readRes.turns.length });
+      report.wouldSummarize.push({
+        taskId: task.name,
+        title: task.title,
+        turnCount: readRes.turns.length,
+        ...(isIdleStalled ? { idleCheck: true } : {}),
+      });
       continue;
     }
 
-    const prompt = buildSummaryPrompt(task, readRes.turns);
+    const { hint: quotaHint, note: accountQuotaNote } = accountQuotaHintFor(task, evaluatedGemini);
+    const detHints = detectDeterministicStuckHints(readRes.turns, quotaHint);
+    const idleMinutes = !digestChanged && idleElapsedMs > 0 ? Math.round(idleElapsedMs / 60_000) : null;
+
+    const prompt = buildSummaryPrompt(task, readRes.turns, {
+      idleMinutes,
+      accountQuotaNote,
+      detectedSignals: detHints.signals,
+    });
     const sumRes = await deps.runSummaryGeminiTurn!({
       account: cfg.summaryAccount || undefined,
       convId: cfg.summaryConvId || undefined,
@@ -611,13 +818,40 @@ export async function runMonitorAndSummarizePass(
       continue;
     }
 
-    const parsed = parseSummaryResponse(sumRes.text);
-    const nextStatus =
+    const parsed = parseSummaryResponse(sumRes.text, detHints);
+    let nextStatus =
       cfg.allowStatusTransition && parsed.inferredStatus ? parsed.inferredStatus : undefined;
+    let progressState = parsed.progressState;
+    let stuckReason = parsed.stuckReason;
+    let stuckDetail = parsed.stuckDetail;
+    let resumable = parsed.resumable;
+    let resumeStrategy = parsed.resumeStrategy;
+    let resumeHint = parsed.resumeHint;
+
     const validSubtaskUpdates =
       Array.isArray(task.subtasks) && task.subtasks.length > 0 && parsed.subtaskUpdates.length > 0
         ? parsed.subtaskUpdates.filter((u) => task.subtasks.some((st) => st.id === u.id))
         : [];
+
+    // Guard against premature "completed" while required sub-tasks remain unfinished.
+    if (Array.isArray(task.subtasks) && task.subtasks.length > 0 && (nextStatus === 'completed' || progressState === 'completed')) {
+      const simulated = task.subtasks.map((st) => {
+        const hit = validSubtaskUpdates.find((u) => u.id === st.id);
+        return hit ? { ...st, status: hit.status } : st;
+      });
+      const { summary: stSum } = hydrateSubTasks(simulated);
+      if (stSum.incompleteRequired.length > 0) {
+        nextStatus = 'running';
+        progressState = 'stuck';
+        stuckReason = 'paused_mid_work';
+        resumable = true;
+        resumeStrategy = 'same_conversation_with_tag';
+        stuckDetail = `Conversation stopped with ${stSum.incompleteRequired.length} required sub-task(s) still unfinished: ${stSum.incompleteRequired.map((s) => s.id).join(', ')}`;
+        if (!resumeHint) {
+          resumeHint = `Please finish the remaining required sub-task(s): ${stSum.incompleteRequired.map((s) => s.id).join(', ')}.`;
+        }
+      }
+    }
 
     await deps.rawUpdate!(
       task.name,
@@ -630,10 +864,22 @@ export async function runMonitorAndSummarizePass(
         ...(parsed.blockers.length > 0 ? { blockers: parsed.blockers } : {}),
         ...(parsed.nextSteps.length > 0 ? { nextSteps: parsed.nextSteps } : {}),
         ...(validSubtaskUpdates.length > 0 ? { subtaskUpdates: validSubtaskUpdates, forceSubtasks: true } : {}),
+        progressState,
+        stuckReason,
+        stuckDetail,
+        resumable,
+        suggestedResumeStrategy: resumeStrategy,
+        suggestedResumePrompt: resumeHint,
+        stuckDetectedAt:
+          progressState === 'stuck' || progressState === 'needs_user'
+            ? (task.stuckDetectedAt ?? now)
+            : null,
         assignmentPatch: {
           lastObservedDigest: digest,
           lastObservedTurnCount: readRes.totalTurns ?? readRes.turns.length,
           lastObservedAt: now,
+          ...(digestChanged ? { lastDigestChangedAt: now } : {}),
+          ...(isIdleStalled ? { lastIdleCheckAt: now } : {}),
         },
         appendUpdate: {
           source: 'scheduler-summary',
@@ -643,7 +889,12 @@ export async function runMonitorAndSummarizePass(
           ...(parsed.progressPct !== null ? { progressPct: parsed.progressPct } : {}),
           summary: parsed.summary,
           ...(parsed.handoff ? { handoff: parsed.handoff } : {}),
-          note: parsed.parsedJson ? 'Progress summary synced from recent conversation updates' : 'Progress summary synced from recent conversation notes',
+          note:
+            progressState === 'stuck'
+              ? `Detected stuck (${stuckReason}): ${stuckDetail || 'conversation stopped progressing'}`
+              : parsed.parsedJson
+                ? 'Progress summary synced from recent conversation updates'
+                : 'Progress summary synced from recent conversation notes',
           summaryConvId: sumRes.conversationId ?? cfg.summaryConvId ?? null,
         },
       },
@@ -653,8 +904,590 @@ export async function runMonitorAndSummarizePass(
       taskId: task.name,
       status: nextStatus ?? task.status,
       progressPct: parsed.progressPct,
+      progressState,
+      stuckReason,
+      resumable,
       summaryConvId: sumRes.conversationId ?? cfg.summaryConvId ?? null,
     });
+  }
+
+  return report;
+}
+
+export interface ResumePassReport {
+  checked: number;
+  resumed: Array<{
+    taskId: string;
+    title: string;
+    reason: GeminiTaskStuckReason;
+    strategy: GeminiTaskResumeStrategy;
+    account: string;
+    conversationId: string | null;
+    resumeCount: number;
+  }>;
+  wouldResume: Array<{
+    taskId: string;
+    title: string;
+    reason: GeminiTaskStuckReason;
+    strategy: GeminiTaskResumeStrategy;
+    account: string;
+  }>;
+  deferred: Array<{ taskId: string; reason: string; resumeAfterAt?: number | null }>;
+  escalatedToUser: Array<{ taskId: string; reason: string }>;
+  skipped: Array<{ taskId: string; reason: string }>;
+  errors: Array<{ taskId: string; error: string }>;
+}
+
+function parseRefreshTimestampMs(iso: string | null | undefined, fallbackMs: number): number {
+  if (!iso) return fallbackMs;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && parsed > Date.now() ? parsed : fallbackMs;
+}
+
+export async function runResumeStuckTasksPass(
+  rawConfig: GeminiTaskSchedulerConfig,
+  deps: GeminiTaskSchedulerDeps,
+): Promise<ResumePassReport> {
+  const cfg = { ...DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG, ...rawConfig };
+  const dryRun = cfg.dryRun !== false;
+  const force = cfg.forceResume === true;
+  const now = (deps.now ?? Date.now)();
+  const actor = (deps.actor ?? (() => schedulerActor(now)))();
+  const tasks = await (deps.listTasks ?? listGeminiTaskDocs)();
+  const cooldownMs = Math.max(0, cfg.resumeCooldownMinutes) * 60_000;
+
+  const policy: CapacityPolicy = {
+    maxConcurrentPerAccount: cfg.maxConcurrentPerAccount,
+    maxFiveHourUsedPct: cfg.maxFiveHourUsedPct,
+    maxWeeklyUsedPct: cfg.maxWeeklyUsedPct,
+    maxDailyUsedPct: cfg.maxDailyUsedPct,
+  };
+
+  const report: ResumePassReport = {
+    checked: 0,
+    resumed: [],
+    wouldResume: [],
+    deferred: [],
+    escalatedToUser: [],
+    skipped: [],
+    errors: [],
+  };
+
+  if (!cfg.autoResumeStuck && !force) {
+    return report;
+  }
+
+  const candidates = tasks.filter((t) => {
+    if (t.removed || !t.assignment) return false;
+    if (cfg.taskId && t.name !== cfg.taskId) return false;
+    if (t.status !== 'running' && t.status !== 'waiting_for_user' && t.status !== 'blocked') return false;
+    if (force) return true;
+    return t.progressState === 'stuck' && t.resumable === true;
+  });
+  report.checked = candidates.length;
+  if (candidates.length === 0) return report;
+
+  const geminiRaw = await (deps.discoverGeminiAccounts ? deps.discoverGeminiAccounts() : Promise.resolve([]));
+  const evaluatedGemini = evaluateGeminiAccounts(geminiRaw, tasks, policy);
+
+  for (const task of candidates) {
+    if (!force && report.resumed.length + report.wouldResume.length >= cfg.maxResumesPerTick) {
+      report.skipped.push({ taskId: task.name, reason: `maxResumesPerTick (${cfg.maxResumesPerTick}) reached` });
+      continue;
+    }
+
+    const assign = task.assignment!;
+    const reason: GeminiTaskStuckReason =
+      task.stuckReason && task.stuckReason !== 'none' ? task.stuckReason : 'unknown';
+    const currentResumeCount = assign.resumeCount ?? 0;
+
+    // 1. Circuit breaker on repeated auto-resume failures
+    if (!force && currentResumeCount >= cfg.maxResumesPerTask) {
+      if (!dryRun) {
+        await deps.rawUpdate!(
+          task.name,
+          {
+            status: 'waiting_for_user',
+            progressState: 'needs_user',
+            resumable: false,
+            suggestedResumeStrategy: 'needs_human',
+            blockers: [
+              ...task.blockers.filter((b) => !b.includes('max auto-resume attempts')),
+              `Reached max auto-resume attempts (${currentResumeCount}/${cfg.maxResumesPerTask}) for ${reason}`,
+            ],
+            appendUpdate: {
+              source: 'scheduler-resume',
+              by: 'gemini-task-scheduler',
+              status: 'waiting_for_user',
+              note: `Escalated to user after ${currentResumeCount} resume attempts (${reason})`,
+            },
+          },
+          actor,
+        );
+      }
+      report.escalatedToUser.push({
+        taskId: task.name,
+        reason: `reached maxResumesPerTask (${currentResumeCount}/${cfg.maxResumesPerTask})`,
+      });
+      continue;
+    }
+
+    // 2. Cooldown guard
+    if (!force && assign.lastResumeAt && now - assign.lastResumeAt < cooldownMs) {
+      const minsLeft = Math.ceil((cooldownMs - (now - assign.lastResumeAt)) / 60_000);
+      report.skipped.push({ taskId: task.name, reason: `resume cooldown active (${minsLeft}m left)` });
+      continue;
+    }
+
+    // 3. Human-only tasks never auto-resume
+    const baseStrategy: GeminiTaskResumeStrategy =
+      cfg.resumeStrategyOverride && cfg.resumeStrategyOverride !== 'auto'
+        ? cfg.resumeStrategyOverride
+        : task.suggestedResumeStrategy && task.suggestedResumeStrategy !== 'none'
+          ? task.suggestedResumeStrategy
+          : reason === 'rate_limit_5h'
+            ? 'wait_for_quota_reset'
+            : reason === 'rate_limit_weekly'
+              ? 'failover_new_account'
+              : reason === 'needs_user_input'
+                ? 'needs_human'
+                : 'same_conversation_with_tag';
+
+    if (!force && (reason === 'needs_user_input' || baseStrategy === 'needs_human')) {
+      report.skipped.push({ taskId: task.name, reason: 'task requires human input (needs_human)' });
+      continue;
+    }
+
+    // 4. Local Antigravity IDE sessions cannot be pushed externally
+    if (assign.runtime === 'antigravity-local') {
+      report.skipped.push({ taskId: task.name, reason: 'antigravity-local requires manual resume in IDE' });
+      continue;
+    }
+
+    const isGemini = assign.runtime === 'gemini-task' || assign.runtime === 'gemini-chat';
+    const currentAccount = assign.account
+      ? evaluatedGemini.find(
+          (c) =>
+            c.profile.toLowerCase() === assign.account!.toLowerCase() ||
+            Boolean(c.email && c.email.toLowerCase() === assign.account!.toLowerCase()),
+        ) ?? null
+      : null;
+
+    const requestedConnector =
+      (task.connectorMention || '').trim() ||
+      (cfg.defaultConnectorMention || '').trim() ||
+      DEFAULT_CONNECTOR_MENTION;
+
+    // 5. Resolve strategy for quota exhaustion (wait vs same-conv recover vs failover)
+    let chosenStrategy: GeminiTaskResumeStrategy = baseStrategy;
+    let failoverTarget: AccountCandidate | null = null;
+
+    if (
+      isGemini &&
+      (baseStrategy === 'wait_for_quota_reset' ||
+        baseStrategy === 'failover_new_account' ||
+        reason === 'rate_limit_5h' ||
+        reason === 'rate_limit_weekly')
+    ) {
+      const fiveHOk =
+        !currentAccount ||
+        currentAccount.usage.fiveHourlyUsedPct === null ||
+        currentAccount.usage.fiveHourlyUsedPct < cfg.maxFiveHourUsedPct;
+      const weeklyOk =
+        !currentAccount ||
+        currentAccount.usage.weeklyUsedPct === null ||
+        currentAccount.usage.weeklyUsedPct < cfg.maxWeeklyUsedPct;
+
+      if (baseStrategy !== 'failover_new_account' && fiveHOk && weeklyOk && (!assign.resumeAfterAt || now >= assign.resumeAfterAt)) {
+        chosenStrategy = 'same_conversation_with_tag';
+      } else {
+        // Look for an alternate eligible account if failover is allowed
+        const allowFailover =
+          cfg.allowAccountFailover &&
+          (baseStrategy === 'failover_new_account' || !task.preferredAccount || force);
+        if (allowFailover) {
+          const pool = evaluatedGemini.filter(
+            (c) =>
+              c.profile.toLowerCase() !== (assign.account || '').toLowerCase() &&
+              (!cfg.resumeTargetAccount || c.profile.toLowerCase() === cfg.resumeTargetAccount.toLowerCase()),
+          );
+          const pick = selectBestAccountForTask({ preferredAccount: cfg.resumeTargetAccount || '', targetNode: task.targetNode }, pool);
+          if (pick.ok) {
+            const eligibleList = cfg.resumeTargetAccount ? [pick.account] : pick.ranked.filter((c) => c.eligible);
+            for (const cand of eligibleList) {
+              if (!cfg.requireConnector || !deps.checkAccountConnector) {
+                failoverTarget = cand;
+                break;
+              }
+              const chk = await deps.checkAccountConnector(cand, requestedConnector);
+              if (chk.ok) {
+                failoverTarget = cand;
+                break;
+              }
+            }
+          }
+        }
+        if (failoverTarget) {
+          chosenStrategy = 'failover_new_account';
+        } else if (!force) {
+          const refreshIso =
+            reason === 'rate_limit_weekly'
+              ? currentAccount?.usage.weeklyRefreshAt
+              : currentAccount?.usage.fiveHourlyRefreshAt;
+          const resumeAfterAt = parseRefreshTimestampMs(refreshIso, now + 30 * 60_000);
+          const waitPhase = reason === 'rate_limit_weekly' ? 'waiting-weekly-reset' : 'waiting-5h-reset';
+          if (!dryRun) {
+            await deps.rawUpdate!(
+              task.name,
+              {
+                status: 'blocked',
+                phase: waitPhase,
+                assignmentPatch: { resumeAfterAt },
+                appendUpdate: {
+                  source: 'scheduler-resume',
+                  by: 'gemini-task-scheduler',
+                  status: 'blocked',
+                  phase: waitPhase,
+                  note: `Deferred until quota resets (${new Date(resumeAfterAt).toISOString()}) — no alternate eligible account available`,
+                },
+              },
+              actor,
+            );
+          }
+          report.deferred.push({
+            taskId: task.name,
+            reason: `quota-exhausted (${waitPhase})`,
+            resumeAfterAt,
+          });
+          continue;
+        } else {
+          chosenStrategy = 'same_conversation_with_tag';
+        }
+      }
+    }
+
+    // 6. Execute failover to a brand-new eligible account
+    if (chosenStrategy === 'failover_new_account' && isGemini) {
+      if (!failoverTarget) {
+        const pool = evaluatedGemini.filter(
+          (c) =>
+            c.profile.toLowerCase() !== (assign.account || '').toLowerCase() &&
+            (!cfg.resumeTargetAccount || c.profile.toLowerCase() === cfg.resumeTargetAccount.toLowerCase()),
+        );
+        const pick = selectBestAccountForTask({ preferredAccount: cfg.resumeTargetAccount || '', targetNode: task.targetNode }, pool);
+        if (pick.ok) failoverTarget = pick.account;
+      }
+      if (!failoverTarget) {
+        report.deferred.push({ taskId: task.name, reason: 'no eligible alternate account for failover' });
+        continue;
+      }
+      let resolvedConnector = requestedConnector;
+      if (cfg.requireConnector && deps.checkAccountConnector) {
+        const chk = await deps.checkAccountConnector(failoverTarget, requestedConnector);
+        if (!chk.ok) {
+          report.deferred.push({ taskId: task.name, reason: `connector missing on failover account ${failoverTarget.profile}` });
+          continue;
+        }
+        if (chk.displayName?.trim()) resolvedConnector = chk.displayName.trim();
+      }
+      if (dryRun) {
+        report.wouldResume.push({
+          taskId: task.name,
+          title: task.title,
+          reason,
+          strategy: 'failover_new_account',
+          account: failoverTarget.profile,
+        });
+        continue;
+      }
+      const mode: GeminiTaskMode = assign.mode === 'chat' ? 'chat' : 'task';
+      const reRes = await deps.rawUpdate!(
+        task.name,
+        {
+          reassign: {
+            runtime: assign.runtime,
+            account: failoverTarget.profile,
+            node: failoverTarget.node,
+            mode,
+            dispatchedBy: 'scheduler',
+          },
+        },
+        actor,
+      );
+      const newToken = reRes.ownerToken || '';
+      const readiness = computeTaskReadiness(task, tasks);
+      const prompt = buildGeminiTaskFailoverPrompt(reRes.doc, newToken, readiness, {
+        fromAccount: assign.account,
+        reason,
+        customMessage: cfg.resumeMessage,
+      });
+      const dispatchRes = await deps.dispatchToGemini!({
+        account: failoverTarget,
+        task: reRes.doc,
+        prompt,
+        title: `${task.title} [${task.name}]`,
+        mode,
+        connectorMention: resolvedConnector,
+        requireMentions: cfg.requireConnector !== false,
+        model: task.model || undefined,
+        thinkingLevel: task.thinkingLevel || undefined,
+      });
+      if (!dispatchRes.ok) {
+        await deps.rawUpdate!(
+          task.name,
+          {
+            status: 'blocked',
+            progressState: 'stuck',
+            stuckReason: reason,
+            resumable: true,
+            appendUpdate: {
+              source: 'scheduler-resume',
+              by: 'gemini-task-scheduler',
+              status: 'blocked',
+              note: `Failover launch to ${failoverTarget.profile} failed (${dispatchRes.code || 'ERROR'}): ${dispatchRes.message || 'unknown'}`,
+            },
+          },
+          actor,
+        );
+        report.errors.push({ taskId: task.name, error: `failover failed: ${dispatchRes.message || dispatchRes.code}` });
+        continue;
+      }
+      const nextCount = currentResumeCount + 1;
+      await deps.rawUpdate!(
+        task.name,
+        {
+          status: 'running',
+          progressState: 'progressing',
+          stuckReason: 'none',
+          stuckDetail: '',
+          resumable: false,
+          suggestedResumeStrategy: 'none',
+          suggestedResumePrompt: '',
+          stuckDetectedAt: null,
+          assignmentPatch: {
+            conversationId: dispatchRes.conversationId ?? null,
+            url: dispatchRes.url ?? null,
+            dispatchedAt: now,
+            resumeCount: nextCount,
+            lastResumeAt: now,
+            lastResumeReason: reason,
+            lastResumeStrategy: 'failover_new_account',
+            resumeAfterAt: null,
+            lastDigestChangedAt: now,
+          },
+          appendUpdate: {
+            source: 'scheduler-resume',
+            by: 'gemini-task-scheduler',
+            status: 'running',
+            note: `Resumed on new account ${failoverTarget.profile} (from ${assign.account || 'unknown'}, reason=${reason}, attempt ${nextCount})`,
+          },
+        },
+        actor,
+      );
+      report.resumed.push({
+        taskId: task.name,
+        title: task.title,
+        reason,
+        strategy: 'failover_new_account',
+        account: failoverTarget.profile,
+        conversationId: dispatchRes.conversationId ?? null,
+        resumeCount: nextCount,
+      });
+      continue;
+    }
+
+    // 7. Resume in existing Gemini conversation (with optional @Lm Assist re-tag)
+    if (isGemini) {
+      if (!assign.conversationId || !assign.account) {
+        report.skipped.push({ taskId: task.name, reason: 'missing conversationId or account for same-conversation resume' });
+        continue;
+      }
+      const attachConnector =
+        chosenStrategy === 'same_conversation_with_tag' ||
+        reason === 'connector_disconnected' ||
+        reason === 'missing_connector_tag' ||
+        cfg.attachConnectorOnResume !== false;
+      let resolvedConnector = requestedConnector;
+
+      if (attachConnector && deps.checkAccountConnector) {
+        const probeAcct: AccountCandidate = currentAccount ?? {
+          runtime: 'gemini',
+          profile: assign.account,
+          email: null,
+          label: null,
+          node: assign.node ?? null,
+          hostname: null,
+          port: null,
+          isDefault: false,
+          enabled: true,
+          loggedIn: true,
+          activeTaskCount: 1,
+          activeTaskIds: [task.name],
+          usage: {
+            subscriptionTier: null,
+            fiveHourlyUsedPct: null,
+            fiveHourlyRemainingCredits: null,
+            fiveHourlyRefreshAt: null,
+            weeklyUsedPct: null,
+            weeklyRemainingCredits: null,
+            weeklyRefreshAt: null,
+            dailyUsedPct: null,
+            dailyRefreshAt: null,
+            lastUpdated: null,
+          },
+          headroomPct: 50,
+          usageKnown: false,
+          eligible: true,
+          reasons: [],
+        };
+        const chk = await deps.checkAccountConnector(probeAcct, requestedConnector);
+        if (!chk.ok) {
+          report.deferred.push({
+            taskId: task.name,
+            reason: `connector "${requestedConnector}" still unavailable on ${assign.account}: ${chk.reason || 'not found'}`,
+          });
+          continue;
+        }
+        if (chk.displayName?.trim()) resolvedConnector = chk.displayName.trim();
+      }
+
+      if (dryRun) {
+        report.wouldResume.push({
+          taskId: task.name,
+          title: task.title,
+          reason,
+          strategy: attachConnector ? 'same_conversation_with_tag' : 'same_conversation',
+          account: assign.account,
+        });
+        continue;
+      }
+
+      const prompt = buildGeminiTaskResumePrompt(task, {
+        reason,
+        customMessage: cfg.resumeMessage,
+        connectorMention: resolvedConnector,
+      });
+      const resSend = await deps.resumeInGemini!({
+        account: assign.account,
+        node: assign.node ?? null,
+        convId: assign.conversationId,
+        mode: assign.mode === 'chat' ? 'chat' : 'task',
+        prompt,
+        connectorMention: resolvedConnector,
+        attachConnector,
+        requireMentions: attachConnector && cfg.requireConnector !== false,
+      });
+      if (!resSend.ok) {
+        report.errors.push({
+          taskId: task.name,
+          error: `${resSend.code || 'RESUME_FAILED'}: ${resSend.message || 'resume send failed'}`,
+        });
+        continue;
+      }
+      const nextCount = currentResumeCount + 1;
+      const usedStrategy: GeminiTaskResumeStrategy = attachConnector ? 'same_conversation_with_tag' : 'same_conversation';
+      await deps.rawUpdate!(
+        task.name,
+        {
+          status: 'running',
+          progressState: 'progressing',
+          stuckReason: 'none',
+          stuckDetail: '',
+          resumable: false,
+          suggestedResumeStrategy: 'none',
+          suggestedResumePrompt: '',
+          stuckDetectedAt: null,
+          assignmentPatch: {
+            resumeCount: nextCount,
+            lastResumeAt: now,
+            lastResumeReason: reason,
+            lastResumeStrategy: usedStrategy,
+            resumeAfterAt: null,
+            lastDigestChangedAt: now,
+          },
+          appendUpdate: {
+            source: 'scheduler-resume',
+            by: 'gemini-task-scheduler',
+            status: 'running',
+            note: `Resumed in conversation ${assign.conversationId} (${usedStrategy}, reason=${reason}, attempt ${nextCount})`,
+          },
+        },
+        actor,
+      );
+      report.resumed.push({
+        taskId: task.name,
+        title: task.title,
+        reason,
+        strategy: usedStrategy,
+        account: assign.account,
+        conversationId: assign.conversationId,
+        resumeCount: nextCount,
+      });
+      continue;
+    }
+
+    // 8. Resume in Antigravity Web session
+    if (assign.runtime === 'antigravity-web') {
+      const cid = assign.conversationId || assign.sessionId;
+      if (!cid) {
+        report.skipped.push({ taskId: task.name, reason: 'missing antigravity-web conversationId' });
+        continue;
+      }
+      if (dryRun) {
+        report.wouldResume.push({
+          taskId: task.name,
+          title: task.title,
+          reason,
+          strategy: 'same_conversation',
+          account: assign.account || 'default',
+        });
+        continue;
+      }
+      const prompt = buildGeminiTaskResumePrompt(task, { reason, customMessage: cfg.resumeMessage });
+      const resAg = await deps.resumeInAntigravity!({ account: assign.account, convId: cid, prompt });
+      if (!resAg.ok) {
+        report.errors.push({ taskId: task.name, error: `${resAg.code || 'AG_RESUME_FAILED'}: ${resAg.message || 'ag resume failed'}` });
+        continue;
+      }
+      const nextCount = currentResumeCount + 1;
+      await deps.rawUpdate!(
+        task.name,
+        {
+          status: 'running',
+          progressState: 'progressing',
+          stuckReason: 'none',
+          stuckDetail: '',
+          resumable: false,
+          suggestedResumeStrategy: 'none',
+          suggestedResumePrompt: '',
+          stuckDetectedAt: null,
+          assignmentPatch: {
+            resumeCount: nextCount,
+            lastResumeAt: now,
+            lastResumeReason: reason,
+            lastResumeStrategy: 'same_conversation',
+            resumeAfterAt: null,
+            lastDigestChangedAt: now,
+          },
+          appendUpdate: {
+            source: 'scheduler-resume',
+            by: 'gemini-task-scheduler',
+            status: 'running',
+            note: `Resumed Antigravity Web session ${cid} (reason=${reason}, attempt ${nextCount})`,
+          },
+        },
+        actor,
+      );
+      report.resumed.push({
+        taskId: task.name,
+        title: task.title,
+        reason,
+        strategy: 'same_conversation',
+        account: assign.account || 'default',
+        conversationId: cid,
+        resumeCount: nextCount,
+      });
+    }
   }
 
   return report;
@@ -1032,6 +1865,7 @@ export async function runGeminiTaskSchedulerTick(
 ): Promise<{
   dryRun: boolean;
   summarize: SummarizePassReport | null;
+  resume: ResumePassReport | null;
   reconcile: ReconcilePassReport | null;
   dispatch: DispatchPassReport | null;
   outcome: JobRunOutcome;
@@ -1042,10 +1876,21 @@ export async function runGeminiTaskSchedulerTick(
   const mode = cfg.mode ?? 'all';
 
   const summarize =
-    mode === 'dispatch' || mode === 'reconcile' ? null : await runMonitorAndSummarizePass(cfg, effectiveDeps);
-  const reconcile = mode === 'summarize' ? null : await runReconcileStatesPass(cfg, effectiveDeps);
+    mode === 'dispatch' || mode === 'reconcile' || mode === 'resume'
+      ? null
+      : await runMonitorAndSummarizePass(cfg, effectiveDeps);
+  const resume =
+    mode === 'dispatch' || mode === 'reconcile' || mode === 'summarize'
+      ? null
+      : await runResumeStuckTasksPass(cfg, effectiveDeps);
+  const reconcile =
+    mode === 'summarize' || mode === 'resume'
+      ? null
+      : await runReconcileStatesPass(cfg, effectiveDeps);
   const dispatch =
-    mode === 'summarize' || mode === 'reconcile' ? null : await runDispatchPass(cfg, effectiveDeps);
+    mode === 'summarize' || mode === 'reconcile' || mode === 'resume'
+      ? null
+      : await runDispatchPass(cfg, effectiveDeps);
 
   const parts: string[] = [];
   if (dryRun) parts.push('[dry-run]');
@@ -1053,6 +1898,14 @@ export async function runGeminiTaskSchedulerTick(
     parts.push(
       `sum: ${summarize.summarized.length} updated, ${summarize.wouldSummarize.length} would, ${summarize.skipped.length} skip` +
         (summarize.errors.length ? `, ${summarize.errors.length} err` : ''),
+    );
+  }
+  if (resume && (resume.resumed.length > 0 || resume.wouldResume.length > 0 || resume.deferred.length > 0 || resume.escalatedToUser.length > 0 || resume.errors.length > 0 || mode === 'resume')) {
+    parts.push(
+      `resume: ${resume.resumed.length} resumed, ${resume.wouldResume.length} would` +
+        (resume.deferred.length ? `, ${resume.deferred.length} defer` : '') +
+        (resume.escalatedToUser.length ? `, ${resume.escalatedToUser.length} escal` : '') +
+        (resume.errors.length ? `, ${resume.errors.length} err` : ''),
     );
   }
   if (reconcile && (reconcile.transitions.length > 0 || reconcile.wouldTransition.length > 0 || reconcile.errors.length > 0 || mode === 'reconcile')) {
@@ -1071,6 +1924,7 @@ export async function runGeminiTaskSchedulerTick(
   }
   const hasErrors = Boolean(
     (summarize?.errors.length ?? 0) > 0 ||
+      (resume?.errors.length ?? 0) > 0 ||
       (reconcile?.errors.length ?? 0) > 0 ||
       (dispatch?.errors.length ?? 0) > 0,
   );
@@ -1079,5 +1933,5 @@ export async function runGeminiTaskSchedulerTick(
     status: hasErrors ? 'error' : 'ok',
   };
 
-  return { dryRun, summarize, reconcile, dispatch, outcome };
+  return { dryRun, summarize, resume, reconcile, dispatch, outcome };
 }

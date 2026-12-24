@@ -5,6 +5,7 @@ import { X, Link2, RotateCcw, Sparkles, Trash2, Unlink, ArrowLeft, ArrowRight, P
 import { useGeminiTaskActions, useGeminiTaskDetail } from '@/hooks/useGeminiTasks';
 import {
   RUNTIME_LABELS,
+  STUCK_REASON_LABELS,
   formatRelativeTime,
   type GeminiSubTaskStatus,
   type GeminiTaskListRow,
@@ -45,6 +46,8 @@ export function TaskDetailDrawer({ taskId, allTasks, onClose, onChanged, onSelec
   const [newStDep, setNewStDep] = useState('');
   const [newStRequired, setNewStRequired] = useState(true);
   const [newStKey, setNewStKey] = useState(false);
+  const [resumeStrategy, setResumeStrategy] = useState('auto');
+  const [resumeNote, setResumeNote] = useState('');
 
   const bump = () => {
     setRefreshKey((k) => k + 1);
@@ -206,6 +209,23 @@ export function TaskDetailDrawer({ taskId, allTasks, onClose, onChanged, onSelec
                       </button>
                       <button
                         type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy}
+                        onClick={() =>
+                          void runOp('Resume', () =>
+                            actions.resume(item.id, {
+                              force: true,
+                              strategy: resumeStrategy,
+                              ...(resumeNote.trim() ? { message: resumeNote.trim() } : {}),
+                            }),
+                          )
+                        }
+                        style={{ gap: 4 }}
+                      >
+                        <Play size={12} /> Resume
+                      </button>
+                      <button
+                        type="button"
                         className="btn btn-sm btn-ghost"
                         disabled={busy}
                         onClick={() =>
@@ -320,6 +340,128 @@ export function TaskDetailDrawer({ taskId, allTasks, onClose, onChanged, onSelec
                   </div>
                 </div>
               )}
+
+              {/* Stuck Diagnosis & Resume Panel */}
+              {item.assignment &&
+                (item.progressState === 'stuck' ||
+                  item.progressState === 'needs_user' ||
+                  (item.stuckReason && item.stuckReason !== 'none') ||
+                  (item.assignment.resumeCount ?? 0) > 0) && (
+                  <div
+                    className="card"
+                    style={{
+                      padding: 12,
+                      background:
+                        item.progressState === 'stuck'
+                          ? 'rgba(251, 146, 60, 0.08)'
+                          : 'var(--color-bg-elevated)',
+                      borderColor:
+                        item.progressState === 'stuck'
+                          ? 'rgba(251, 146, 60, 0.35)'
+                          : 'var(--color-border-default)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 600, fontSize: 11, color: item.progressState === 'stuck' ? 'var(--color-status-orange)' : 'var(--color-text-primary)' }}>
+                        Health &amp; Resume
+                      </span>
+                      <span
+                        className={`badge ${
+                          item.progressState === 'stuck'
+                            ? 'badge-orange'
+                            : item.progressState === 'needs_user'
+                              ? 'badge-yellow'
+                              : 'badge-green'
+                        }`}
+                        style={{ fontSize: 9 }}
+                      >
+                        {item.progressState || 'unknown'}
+                      </span>
+                      {item.stuckReason && item.stuckReason !== 'none' && (
+                        <span className="badge badge-default" style={{ fontSize: 9 }}>
+                          {STUCK_REASON_LABELS[item.stuckReason]}
+                        </span>
+                      )}
+                      {(item.assignment.resumeCount ?? 0) > 0 && (
+                        <span style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)', fontSize: 10, color: 'var(--color-text-tertiary)' }}>
+                          ↻ {item.assignment.resumeCount} attempt{item.assignment.resumeCount !== 1 ? 's' : ''}
+                        </span>
+                      )}
+                    </div>
+                    {item.stuckDetail && (
+                      <div style={{ fontSize: 11, color: 'var(--color-text-secondary)' }}>
+                        {item.stuckDetail}
+                      </div>
+                    )}
+                    {item.assignment.resumeAfterAt && (
+                      <div style={{ fontSize: 10, fontFamily: 'var(--font-mono)', color: 'var(--color-status-yellow)' }}>
+                        Deferred until: {new Date(item.assignment.resumeAfterAt).toISOString()}
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <select
+                        className="input"
+                        value={resumeStrategy}
+                        onChange={(e) => setResumeStrategy(e.target.value)}
+                        style={{ width: 175, fontSize: 11 }}
+                      >
+                        <option value="auto">Auto ({item.suggestedResumeStrategy && item.suggestedResumeStrategy !== 'none' ? item.suggestedResumeStrategy : 'best'})</option>
+                        <option value="same_conversation_with_tag">Same Conv + @Lm Assist</option>
+                        <option value="same_conversation">Same Conv</option>
+                        <option value="failover_new_account">Failover New Account</option>
+                      </select>
+                      <input
+                        className="input"
+                        value={resumeNote}
+                        onChange={(e) => setResumeNote(e.target.value)}
+                        placeholder="Optional follow-up note…"
+                        style={{ flex: 1, minWidth: 140, fontSize: 11 }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy}
+                        onClick={() =>
+                          void runOp('Resume Now', async () => {
+                            await actions.resume(item.id, {
+                              force: true,
+                              strategy: resumeStrategy,
+                              ...(resumeNote.trim() ? { message: resumeNote.trim() } : {}),
+                            });
+                            setResumeNote('');
+                          })
+                        }
+                        style={{ gap: 4 }}
+                      >
+                        <Play size={11} /> Resume Now
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          void runOp('Check & Resume', async () => {
+                            await actions.resume(item.id, {
+                              force: true,
+                              checkFirst: true,
+                              strategy: resumeStrategy,
+                              ...(resumeNote.trim() ? { message: resumeNote.trim() } : {}),
+                            });
+                            setResumeNote('');
+                          })
+                        }
+                        style={{ gap: 4 }}
+                      >
+                        <Sparkles size={11} /> Check &amp; Resume
+                      </button>
+                    </div>
+                  </div>
+                )}
 
               {/* Blockers */}
               {item.blockers && item.blockers.length > 0 && (
@@ -921,7 +1063,9 @@ export function TaskDetailDrawer({ taskId, allTasks, onClose, onChanged, onSelec
                               ? 'badge-green'
                               : u.source === 'scheduler-summary'
                                 ? 'badge-purple'
-                                : 'badge-default'
+                                : u.source === 'scheduler-resume'
+                                  ? 'badge-cyan'
+                                  : 'badge-default'
                           }`}
                           style={{ fontSize: 9 }}
                         >

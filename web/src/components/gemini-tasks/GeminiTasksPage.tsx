@@ -26,6 +26,7 @@ import { useDeviceInfo } from '@/hooks/useDeviceInfo';
 import { useGeminiTaskActions, useGeminiTasksOverview } from '@/hooks/useGeminiTasks';
 import {
   RUNTIME_LABELS,
+  STUCK_REASON_LABELS,
   formatRelativeTime,
   type AccountCandidateView,
   type ActiveSessionRow,
@@ -241,7 +242,7 @@ export function GeminiTasksPage() {
 
   const runSched = async (
     label: string,
-    body: { mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize'; dryRun?: boolean; taskId?: string },
+    body: { mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize' | 'resume'; dryRun?: boolean; taskId?: string },
   ) => {
     setBusy(true);
     setBanner(null);
@@ -642,6 +643,15 @@ export function GeminiTasksPage() {
             </button>
             <button
               type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={busy}
+              onClick={() => void runSched('Resume stuck', { mode: 'resume', dryRun: false })}
+              style={{ gap: 4 }}
+            >
+              <Play size={12} /> Resume Stuck
+            </button>
+            <button
+              type="button"
               className="btn btn-sm btn-secondary"
               disabled={busy}
               onClick={() => void runSched('Dispatch ready', { mode: 'dispatch', dryRun: false })}
@@ -875,6 +885,18 @@ export function GeminiTasksPage() {
                                       taskId: task.id,
                                     })
                                   }
+                                  onResume={() => {
+                                    setBusy(true);
+                                    setBanner(null);
+                                    void actions
+                                      .resume(task.id, { force: true })
+                                      .then(async (res) => {
+                                        setBanner(`Resume ${task.id}: ${res?.outcome?.result || 'sent'}`);
+                                        await refresh();
+                                      })
+                                      .catch((e) => setBanner(`Resume ${task.id} failed: ${(e as Error).message}`))
+                                      .finally(() => setBusy(false));
+                                  }}
                                 />
                               ))}
                               {items.length === 0 && (
@@ -1251,11 +1273,13 @@ function GeminiKanbanCard({
   busy,
   onSelect,
   onDispatch,
+  onResume,
 }: {
   task: GeminiTaskListRow;
   busy: boolean;
   onSelect: () => void;
   onDispatch: () => void;
+  onResume: () => void;
 }) {
   const isBlocked = task.status === 'blocked' || (task.status === 'pending' && !task.ready);
   const accent = cardAccentColor(task);
@@ -1330,6 +1354,34 @@ function GeminiKanbanCard({
         >
           {task.phase ? `[${task.phase}] ` : ''}
           {task.summaryExcerpt}
+        </div>
+      )}
+
+      {/* Stuck / needs-user diagnosis badge */}
+      {task.progressState === 'stuck' && (
+        <div
+          style={{
+            marginTop: 5,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 5,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span
+            className="badge badge-orange"
+            style={{ fontSize: 9, padding: '1px 6px' }}
+            title={task.stuckDetail || 'Detected as stuck'}
+          >
+            Stuck: {STUCK_REASON_LABELS[task.stuckReason ?? 'unknown']}
+          </span>
+        </div>
+      )}
+      {task.progressState === 'needs_user' && (
+        <div style={{ marginTop: 5 }}>
+          <span className="badge badge-yellow" style={{ fontSize: 9, padding: '1px 6px' }}>
+            Needs input
+          </span>
         </div>
       )}
 
@@ -1438,10 +1490,25 @@ function GeminiKanbanCard({
           <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}>
             {RUNTIME_LABELS[task.assignment.runtime]}
             {task.assignment.account ? ` · ${task.assignment.account}` : ''}
+            {(task.assignment.resumeCount ?? 0) > 0 ? ` · ↻${task.assignment.resumeCount}` : ''}
           </span>
         )}
         {!task.assignment && task.lastSummaryAt && (
           <span>{formatRelativeTime(task.lastSummaryAt)}</span>
+        )}
+        {task.progressState === 'stuck' && task.resumable && (
+          <button
+            type="button"
+            className="btn btn-sm btn-secondary"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onResume();
+            }}
+            style={{ marginLeft: 'auto', padding: '2px 7px', fontSize: 10 }}
+          >
+            Resume
+          </button>
         )}
         {task.status === 'pending' && task.ready && (
           <button
