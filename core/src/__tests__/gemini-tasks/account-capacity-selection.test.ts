@@ -13,7 +13,7 @@ test('capacity selector picks highest headroom account, enforces caps, and respe
       account: 'acc-busy',
       claimedAt: 1,
       dispatchedBy: 'scheduler',
-      ownerTokenHash: 'a'.repeat(64),
+      claimDigest: 'a'.repeat(64),
     },
   } as unknown as GeminiTaskDoc;
 

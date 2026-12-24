@@ -224,7 +224,13 @@ export interface GeminiCdpSendResult {
   modeSwitch: unknown;
   modelSwitch: unknown;
   toolSelect: unknown;
-  mentionsApplied?: Array<{ name: string; matched: string | null; ok: boolean }>;
+  mentionsApplied?: Array<{
+    name: string;
+    matched: string | null;
+    ok: boolean;
+    chipVerified?: boolean;
+    available?: string[];
+  }>;
   submitted?: boolean;
   waitForReply?: boolean;
   thinking?: string;
@@ -577,7 +583,13 @@ export async function geminiWebCdpSend(
   const mentionList = Array.isArray(opts.mentions)
     ? opts.mentions.map((m) => String(m || '').replace(/^@+/, '').trim()).filter(Boolean)
     : [];
-  const mentionsApplied: Array<{ name: string; matched: string | null; ok: boolean }> = [];
+  const mentionsApplied: Array<{
+    name: string;
+    matched: string | null;
+    ok: boolean;
+    chipVerified?: boolean;
+    available?: string[];
+  }> = [];
 
   // Fill prompt editor (with optional @ mention chips via two-step CDP Input.insertText),
   // wait briefly for Angular/Quill, then send trusted Enter via CDP.
@@ -590,6 +602,32 @@ export async function geminiWebCdpSend(
     try { await sess.send('Emulation.setFocusEmulationEnabled', { enabled: true }, 3000); } catch { /* ignore */ }
     await sess.send('Page.bringToFront', {}, 5000);
     await sleep(120);
+
+    const clearEditorClean = async () => {
+      await evalInTab(port, tab.id, {
+        expression: `(() => {
+          const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+          if (!ed) return false;
+          ed.focus();
+          if (ed.tagName === 'TEXTAREA') {
+            ed.value = '';
+            ed.dispatchEvent(new Event('input', { bubbles: true }));
+          } else {
+            try {
+              document.execCommand('selectAll', false);
+              document.execCommand('delete', false);
+            } catch (_e) {}
+          }
+          return true;
+        })()`,
+        timeoutMs: 3000,
+      }).catch(() => {});
+    };
+
+    const pressEscape = async () => {
+      await sess.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, 3000).catch(() => {});
+      await sess.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, 3000).catch(() => {});
+    };
 
     if (mentionList.length > 0) {
       // Clear editor safely without assigning innerHTML (TrustedHTML policy on gemini.google.com).
@@ -621,12 +659,23 @@ export async function geminiWebCdpSend(
       }
       await sleep(120);
 
+      const chipSelectorJs = JSON.stringify(
+        '[contenteditable="false"], [data-mention], [data-extension-id], [class*="mention"], [class*="chip"], [class*="extension"], tool-chip, at-mention',
+      );
+      const itemSelectorJs = JSON.stringify(
+        'button.at-mentions-v2-item, .at-mentions-v2-panel [role="menuitem"], .at-mentions-v2-panel [role="option"], [role="listbox"] [role="option"]',
+      );
+      const panelItemSelectorJs = JSON.stringify(
+        'button.at-mentions-v2-item, .at-mentions-v2-panel [role="menuitem"], .at-mentions-v2-panel [role="option"]',
+      );
+
       for (const mentionName of mentionList) {
-        // Focus editor and place caret at end before inserting '@'.
-        await evalInTab(port, tab.id, {
+        const filterToken = mentionName.split(/\s+/)[0] || mentionName;
+        // Focus editor, snapshot pre-mention chip count, and place caret at end before inserting '@'.
+        const snapEv = await evalInTab(port, tab.id, {
           expression: `(() => {
             const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
-            if (!ed) return false;
+            if (!ed) return { ok: false, chipCount: 0 };
             ed.focus();
             if (ed.tagName !== 'TEXTAREA') {
               const sel = window.getSelection();
@@ -635,90 +684,197 @@ export async function geminiWebCdpSend(
                 sel.collapseToEnd();
               }
             }
-            return true;
+            const chipCount = ed.tagName === 'TEXTAREA' ? 0 : ed.querySelectorAll(${chipSelectorJs}).length;
+            return { ok: true, chipCount };
           })()`,
           timeoutMs: 3000,
         });
+        const preChipCount =
+          snapEv.ok && snapEv.result && typeof snapEv.result === 'object'
+            ? Number((snapEv.result as { chipCount?: number }).chipCount || 0)
+            : 0;
         await sleep(60);
+
         // Step 1: insert bare '@' to trigger .at-mentions-v2-panel (single-shot '@Name' does NOT open it).
         await sess.send('Input.insertText', { text: '@' }, 5000);
-        await sleep(550);
 
-        const tryPickMention = async (): Promise<{ ok?: boolean; matched?: string | null }> => {
-          const pickEv = await evalInTab(port, tab.id, {
-            expression: `(() => {
-              const want = ${JSON.stringify(mentionName)}.trim().toLowerCase();
-              const items = Array.from(document.querySelectorAll('button.at-mentions-v2-item, .at-mentions-v2-panel [role="menuitem"]'));
-              if (!items.length) return { ok: false, matched: null };
-              const getLabel = (el) => {
-                const nameEl = el.querySelector('.at-mentions-v2-item-name, .extension-name, .title, span');
-                const primary = (nameEl && nameEl.textContent ? nameEl.textContent : '').trim();
-                const full = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-                return { primary: primary || full, full };
-              };
-              let best = null;
-              let bestLabel = null;
-              for (const el of items) {
-                const { primary, full } = getLabel(el);
-                if (primary.toLowerCase() === want || full.toLowerCase() === want) {
-                  best = el; bestLabel = primary; break;
-                }
-              }
-              if (!best) {
+        const tryPickMentionOnce = async (): Promise<{
+          ok: boolean;
+          matched: string | null;
+          itemCount: number;
+          available: string[];
+        }> => {
+          const ev = (await sess.send(
+            'Runtime.evaluate',
+            {
+              expression: `(() => {
+                const norm = (s) => String(s || '').toLowerCase().replace(/[-_\\s]+/g, ' ').trim();
+                const want = norm(${JSON.stringify(mentionName)});
+                const items = Array.from(document.querySelectorAll(${itemSelectorJs}))
+                  .filter((el) => {
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                    return !r || (r.width > 0 && r.height > 0);
+                  });
+                if (!items.length) return { ok: false, matched: null, itemCount: 0, available: [] };
+                const getLabel = (el) => {
+                  const nameEl = el.querySelector('.at-mentions-v2-item-name, .extension-name, .title, span');
+                  const primary = (nameEl && nameEl.textContent ? nameEl.textContent : '').trim();
+                  const full = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                  return { primary: primary || full, full };
+                };
+                const available = items.slice(0, 15).map((el) => getLabel(el).primary).filter(Boolean);
+                let best = null;
+                let bestLabel = null;
                 for (const el of items) {
                   const { primary, full } = getLabel(el);
-                  if (primary.toLowerCase().startsWith(want) || full.toLowerCase().startsWith(want)) {
+                  if (norm(primary) === want || norm(full) === want) {
                     best = el; bestLabel = primary; break;
                   }
                 }
-              }
-              if (!best) {
-                for (const el of items) {
-                  const { primary, full } = getLabel(el);
-                  if (primary.toLowerCase().includes(want) || full.toLowerCase().includes(want)) {
-                    best = el; bestLabel = primary; break;
+                if (!best) {
+                  for (const el of items) {
+                    const { primary, full } = getLabel(el);
+                    if (norm(primary).startsWith(want) || norm(full).startsWith(want)) {
+                      best = el; bestLabel = primary; break;
+                    }
                   }
                 }
-              }
-              if (!best) return { ok: false, matched: null };
-              best.click();
-              return { ok: true, matched: bestLabel };
-            })()`,
-            timeoutMs: 5000,
-          });
-          return (pickEv.ok && pickEv.result && typeof pickEv.result === 'object'
-            ? pickEv.result
-            : { ok: false, matched: null }) as { ok?: boolean; matched?: string | null };
+                if (!best) {
+                  for (const el of items) {
+                    const { primary, full } = getLabel(el);
+                    if (norm(primary).includes(want) || norm(full).includes(want)) {
+                      best = el; bestLabel = primary; break;
+                    }
+                  }
+                }
+                if (!best) return { ok: false, matched: null, itemCount: items.length, available };
+                if (best.scrollIntoView) best.scrollIntoView({ block: 'nearest' });
+                best.click();
+                return { ok: true, matched: bestLabel, itemCount: items.length, available };
+              })()`,
+              userGesture: true,
+              returnByValue: true,
+            },
+            5000,
+          )) as { result?: { value?: { ok?: boolean; matched?: string | null; itemCount?: number; available?: string[] } } };
+          const val = ev?.result?.value;
+          return {
+            ok: Boolean(val?.ok),
+            matched: typeof val?.matched === 'string' ? val.matched : null,
+            itemCount: Number(val?.itemCount || 0),
+            available: Array.isArray(val?.available) ? val!.available : [],
+          };
         };
 
-        // Try matching immediately after '@'; if not visible yet, type only the first token
-        // (spaces dismiss Gemini's @ mention popup) and retry.
-        let pick = await tryPickMention();
+        const pollPickMention = async (maxWaitMs: number) => {
+          const deadline = Date.now() + maxWaitMs;
+          let last = { ok: false, matched: null as string | null, itemCount: 0, available: [] as string[] };
+          while (Date.now() < deadline) {
+            await sleep(150);
+            last = await tryPickMentionOnce();
+            if (last.ok) return last;
+          }
+          return last;
+        };
+
+        let pick = await pollPickMention(2200);
         if (!pick.ok) {
-          const filterToken = mentionName.split(/\s+/)[0] || mentionName;
+          // Spaces dismiss Gemini's @ mention popup; type only the first token and retry polling.
           await sess.send('Input.insertText', { text: filterToken }, 5000);
-          await sleep(450);
-          pick = await tryPickMention();
+          pick = await pollPickMention(1500);
         }
+
         if (pick.ok) {
-          mentionsApplied.push({ name: mentionName, matched: pick.matched ?? mentionName, ok: true });
-          await sleep(250);
+          const matchedLabel = pick.matched ?? mentionName;
+          const verifyDeadline = Date.now() + 1500;
+          const retryAt = Date.now() + 600;
+          let retried = false;
+          let chipVerified = false;
+
+          while (Date.now() < verifyDeadline) {
+            await sleep(150);
+            const vEv = await evalInTab(port, tab.id, {
+              expression: `(() => {
+                const norm = (s) => String(s || '').toLowerCase().replace(/[-_\\s]+/g, ' ').trim();
+                const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+                const panelOpen = Array.from(document.querySelectorAll(${panelItemSelectorJs})).some((el) => {
+                  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                  return Boolean(r && r.width > 0 && r.height > 0);
+                });
+                if (!ed) return { panelOpen, chipVerified: false };
+                const rawText = ed.tagName === 'TEXTAREA' ? (ed.value || '') : (ed.textContent || '');
+                const normText = norm(rawText);
+                const wantMatched = norm(${JSON.stringify(matchedLabel)});
+                const wantName = norm(${JSON.stringify(mentionName)});
+                const filterTok = norm(${JSON.stringify(filterToken)});
+                const trimmedRaw = rawText.trimEnd();
+                const endsWithRawAt = trimmedRaw.endsWith('@') || (filterTok.length > 0 && trimmedRaw.toLowerCase().endsWith('@' + filterTok));
+                let chipHit = false;
+                if (ed.tagName !== 'TEXTAREA') {
+                  const chips = Array.from(ed.querySelectorAll(${chipSelectorJs}));
+                  if (chips.length > ${preChipCount}) chipHit = true;
+                  if (!chipHit) {
+                    chipHit = chips.some((c) => {
+                      const ct = norm(c.textContent || '');
+                      return (wantMatched && ct.includes(wantMatched)) || (wantName && ct.includes(wantName));
+                    });
+                  }
+                }
+                const textHit =
+                  ((wantMatched && normText.includes(wantMatched)) || (wantName && normText.includes(wantName))) &&
+                  !endsWithRawAt;
+                return { panelOpen, chipVerified: !panelOpen && (chipHit || textHit) };
+              })()`,
+              timeoutMs: 3000,
+            });
+            const vRes = (vEv.ok && vEv.result && typeof vEv.result === 'object'
+              ? vEv.result
+              : { panelOpen: false, chipVerified: false }) as { panelOpen?: boolean; chipVerified?: boolean };
+            if (vRes.chipVerified) {
+              chipVerified = true;
+              break;
+            }
+            if (vRes.panelOpen && !retried && Date.now() >= retryAt) {
+              retried = true;
+              const rePick = await tryPickMentionOnce();
+              if (!rePick.ok) {
+                await sess.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, 3000).catch(() => {});
+                await sess.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, 3000).catch(() => {});
+              }
+            }
+          }
+
+          mentionsApplied.push({
+            name: mentionName,
+            matched: matchedLabel,
+            ok: chipVerified,
+            chipVerified,
+            ...(pick.available.length > 0 ? { available: pick.available } : {}),
+          });
+          await sleep(200);
         } else {
-          mentionsApplied.push({ name: mentionName, matched: null, ok: false });
+          mentionsApplied.push({
+            name: mentionName,
+            matched: null,
+            ok: false,
+            chipVerified: false,
+            ...(pick.available.length > 0 ? { available: pick.available } : {}),
+          });
           // Dismiss popup if open and add a trailing space so prompt text stays separate.
-          await sess.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, 3000);
-          await sess.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, 3000);
+          await pressEscape();
           await sess.send('Input.insertText', { text: ' ' }, 3000);
           await sleep(150);
         }
       }
 
-      if (opts.requireMentions === true && mentionsApplied.some((m) => !m.ok)) {
-        const failed = mentionsApplied.filter((m) => !m.ok).map((m) => m.name);
+      if (opts.requireMentions === true && mentionsApplied.some((m) => !m.ok || m.chipVerified === false)) {
+        await pressEscape();
+        await clearEditorClean();
+        const failed = mentionsApplied.filter((m) => !m.ok || m.chipVerified === false).map((m) => m.name);
         return {
           ok: false,
           code: 'CONNECTOR_MENTION_FAILED',
-          message: `Failed to attach required @ mention connector(s): ${failed.join(', ')}`,
+          message: `Failed to attach and verify required @ mention connector(s): ${failed.join(', ')}`,
           data: { mentionsApplied },
         };
       }
@@ -729,11 +885,13 @@ export async function geminiWebCdpSend(
           const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
           if (!ed) return { ok: false, error: 'editor_not_found' };
           ed.focus();
-          const text = ${JSON.stringify(opts.prompt)};
+          const rawText = ${JSON.stringify(opts.prompt)};
+          const existing = ed.tagName === 'TEXTAREA' ? (ed.value || '') : (ed.textContent || '');
+          const text = existing.length > 0 && !/\\s$/.test(existing) ? ' ' + rawText : rawText;
           if (ed.tagName === 'TEXTAREA') {
             const proto = Object.getPrototypeOf(ed);
             const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-            const next = (ed.value || '') + text;
+            const next = existing + text;
             if (desc && desc.set) desc.set.call(ed, next);
             else ed.value = next;
             ed.dispatchEvent(new Event('input', { bubbles: true }));
@@ -757,6 +915,43 @@ export async function geminiWebCdpSend(
           code: 'EDITOR_NOT_FOUND',
           message: 'Could not append prompt text after @ mentions.',
         };
+      }
+
+      // Pre-submit mention integrity check: ensure required @ mention chips survived appendEval.
+      if (opts.requireMentions === true) {
+        const expected = mentionsApplied.map((m) => m.matched || m.name);
+        const integrityEv = await evalInTab(port, tab.id, {
+          expression: `(() => {
+            const norm = (s) => String(s || '').toLowerCase().replace(/[-_\\s]+/g, ' ').trim();
+            const ed = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea');
+            if (!ed) return { ok: false, missing: ${JSON.stringify(expected)} };
+            const normText = norm(ed.tagName === 'TEXTAREA' ? (ed.value || '') : (ed.textContent || ''));
+            const chipTexts = ed.tagName === 'TEXTAREA'
+              ? []
+              : Array.from(ed.querySelectorAll(${chipSelectorJs})).map((c) => norm(c.textContent || ''));
+            const missing = [];
+            for (const label of ${JSON.stringify(expected)}) {
+              const want = norm(label);
+              const hit = chipTexts.some((t) => want && t.includes(want)) || (want && normText.includes(want));
+              if (!hit) missing.push(label);
+            }
+            return { ok: missing.length === 0, missing };
+          })()`,
+          timeoutMs: 3000,
+        });
+        const integ = (integrityEv.ok && integrityEv.result && typeof integrityEv.result === 'object'
+          ? integrityEv.result
+          : { ok: false, missing: expected }) as { ok?: boolean; missing?: string[] };
+        if (!integ.ok) {
+          await pressEscape();
+          await clearEditorClean();
+          return {
+            ok: false,
+            code: 'CONNECTOR_MENTION_FAILED',
+            message: `Required @ mention connector(s) lost after prompt append: ${(integ.missing || expected).join(', ')}`,
+            data: { reason: 'mention_lost_after_prompt_append', missing: integ.missing || expected, mentionsApplied },
+          };
+        }
       }
     } else {
       const fillEval = await evalInTab(port, tab.id, {

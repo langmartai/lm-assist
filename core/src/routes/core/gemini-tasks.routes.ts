@@ -213,7 +213,7 @@ export async function handleGeminiTaskList(
       removed: docs.filter((d) => d.removed).length,
       pending: nonRemoved.filter((r) => r.status === 'pending').length,
       ready: nonRemoved.filter((r) => r.ready).length,
-      blocked: nonRemoved.filter((r) => r.status === 'pending' && !r.ready).length,
+      blocked: nonRemoved.filter((r) => r.status === 'blocked' || (r.status === 'pending' && !r.ready)).length,
       running: nonRemoved.filter((r) => r.status === 'running').length,
       waiting: nonRemoved.filter((r) => r.status === 'waiting_for_user').length,
       completed: nonRemoved.filter((r) => r.status === 'completed').length,
@@ -467,7 +467,9 @@ export async function handleGeminiTaskSchedulerRun(
 
     const modeRaw = typeof b.mode === 'string' ? b.mode.trim().toLowerCase() : undefined;
     const mode =
-      modeRaw === 'dispatch' || modeRaw === 'summarize' || modeRaw === 'all' ? modeRaw : undefined;
+      modeRaw === 'dispatch' || modeRaw === 'summarize' || modeRaw === 'reconcile' || modeRaw === 'all'
+        ? modeRaw
+        : undefined;
 
     const merged: GeminiTaskSchedulerConfig = {
       ...baseCfg,

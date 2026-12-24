@@ -38,6 +38,7 @@ const MANAGE_ACTIONS = [
   'remove',
   'restore',
   'dispatch',
+  'reconcile',
   'sync-summarize',
   'scheduler-status',
   'accounts-capacity',
@@ -113,13 +114,13 @@ export const GEMINI_TASK_TOOL_DEFS = [
   {
     name: 'gemini_task_list',
     description:
-      'List active & pending Gemini/Antigravity execution tasks (or view="graph" for dependency DAG). ' +
-      'Distinct from backlog (ideas/design). Any task may read any other task. Read-only.',
+      'List tasks in the shared auto-tracked task system across Gemini & Antigravity (active & pending work, or view="graph" for dependency DAG). ' +
+      'Separate from backlog (ideas/design). Any conversation can read all tasks to coordinate. Read-only.',
     annotations: { readOnlyHint: true },
     inputSchema: obj({
-      view: { ...S, enum: ['list', 'graph'] },
-      status: { ...S, enum: STATUSES },
-      readyOnly: B,
+      view: { ...S, enum: ['list', 'graph'], description: '"list" (default) or "graph" for dependency DAG.' },
+      status: { ...S, enum: STATUSES, description: 'Filter by task status.' },
+      readyOnly: { ...B, description: 'Only return pending tasks with all dependencies satisfied and ready to claim.' },
       runtime: { ...S, enum: RUNTIMES },
       account: S,
       project: S,
@@ -132,22 +133,26 @@ export const GEMINI_TASK_TOOL_DEFS = [
   {
     name: 'gemini_task_get',
     description:
-      'Get ONE Gemini/Antigravity execution task by id (gt_...): full prompt, sanitized assignment ' +
-      '(no ownerToken), hydrated upstream dependencies (status/summary/handoff/commits/artifacts), ' +
-      'downstream dependents, readiness, and recent updates. Read-only.',
+      'Read ONE task record (gt_...) from the shared auto-tracked task system: full prompt, current assignment ' +
+      '(no ownerToken), hydrated upstream dependencies (status, summary, handoff, commits, artifacts), ' +
+      'downstream dependents, readiness, and recent updates. Use anytime to check peer progress. Read-only.',
     annotations: { readOnlyHint: true },
-    inputSchema: obj({ id: S, includeHistory: B, updatesLimit: N }, ['id']),
+    inputSchema: obj({
+      id: { ...S, description: 'Task ID (gt_...).' },
+      includeHistory: { ...B, description: 'Include revision history (default false).' },
+      updatesLimit: { ...N, description: 'Max recent update entries to return (default 20).' },
+    }, ['id']),
   },
   {
     name: 'gemini_task_create',
     description:
-      'Create an execution task (gt_...) for Gemini Task/Chat or Antigravity. Distinct from backlog. ' +
-      'Set claim=true to immediately assign it to the current conversation and receive a one-time ownerToken. ' +
-      'Idempotent via requestId.',
+      'Create an implementation task (gt_...) in the shared auto-tracked task system (separate from backlog). ' +
+      'Supports parallelGroup, exclusiveKey, and dependsOn for parallel or sequential work. ' +
+      'Set claim=true when starting work right away to receive your one-time ownerToken. Idempotent via requestId.',
     inputSchema: obj(
       {
-        title: S,
-        prompt: S,
+        title: { ...S, description: 'Short task title.' },
+        prompt: { ...S, description: 'Clear implementation prompt describing what to build and verify.' },
         description: S,
         priority: { ...S, enum: PRIORITIES },
         project: S,
@@ -161,12 +166,12 @@ export const GEMINI_TASK_TOOL_DEFS = [
         thinkingLevel: S,
         connectorMention: S,
         backlogId: S,
-        dependsOn: { type: 'array' as const, items: {}, description: 'Task IDs (gt_...) or {taskId, kind, requiredStatus?, note?} objects.' },
-        parallelGroup: S,
-        exclusiveKey: S,
+        dependsOn: { type: 'array' as const, items: {}, description: 'Task IDs (gt_...) or {taskId, kind: depends-on|soft-depends-on|relates-to, requiredStatus?: completed|any-report, note?} objects.' },
+        parallelGroup: { ...S, description: 'Group label for independent tasks that can run in parallel.' },
+        exclusiveKey: { ...S, description: 'Shared resource key preventing concurrent runs on the same branch/target.' },
         tags: { type: 'array' as const, items: S },
         requestId: S,
-        claim: B,
+        claim: { ...B, description: 'Claim immediately for this conversation and return one-time ownerToken.' },
         runtime: { ...S, enum: RUNTIMES },
         account: S,
         conversationId: S,
@@ -178,12 +183,11 @@ export const GEMINI_TASK_TOOL_DEFS = [
   {
     name: 'gemini_task_claim',
     description:
-      'Claim a pending task (by id, or pickNext=true for highest-priority ready task) for the current ' +
-      'Gemini conversation or Antigravity session. Returns one-time ownerToken (required for gemini_task_report), ' +
-      'full prompt, hydrated dependencies, and downstream dependents.',
+      'Claim an unassigned ready task (by id, or pickNext=true for highest-priority ready task) in the shared auto-tracked task system. ' +
+      'Returns your one-time ownerToken (keep it for gemini_task_report), full task prompt, hydrated upstream dependencies, and downstream dependents.',
     inputSchema: obj({
-      id: S,
-      pickNext: B,
+      id: { ...S, description: 'Specific pending task ID (gt_...) to claim.' },
+      pickNext: { ...B, description: 'Automatically pick the highest-priority ready pending task matching filters.' },
       project: S,
       repo: S,
       targetNode: S,
@@ -200,18 +204,17 @@ export const GEMINI_TASK_TOOL_DEFS = [
   {
     name: 'gemini_task_report',
     description:
-      'Report progress, status, handoff, commits, or blockers to YOUR OWN task ONLY (requires the matching ' +
-      'ownerToken issued by gemini_task_claim / launch prompt). Refuses writes to other tasks with OWNER_MISMATCH; ' +
-      'read peer tasks with gemini_task_get / gemini_task_list.',
+      'Actively update YOUR OWN task record in the shared auto-tracked task system (requires the matching ownerToken from gemini_task_claim or your task prompt). ' +
+      'Call at start, milestones, blockers/waiting, and completion so downstream tasks can read your summary, handoff, commits, and files. Refuses writes to other tasks (OWNER_MISMATCH).',
     inputSchema: obj(
       {
-        id: S,
-        ownerToken: S,
+        id: { ...S, description: 'Your own task ID (gt_...).' },
+        ownerToken: { ...S, description: 'Your one-time ownerToken (gtk_...) for this task.' },
         status: { ...S, enum: STATUSES },
-        phase: S,
-        progressPct: N,
-        summary: S,
-        handoff: S,
+        phase: { ...S, description: 'Short current phase (e.g. inspecting, coding, testing, done).' },
+        progressPct: { ...N, description: 'Completion estimate 0-100.' },
+        summary: { ...S, description: 'Concise progress summary.' },
+        handoff: { ...S, description: 'Concrete details, paths, APIs, or decisions follow-up tasks need.' },
         note: S,
         artifacts: { type: 'array' as const, items: S },
         commits: { type: 'array' as const, items: S },
@@ -229,8 +232,8 @@ export const GEMINI_TASK_TOOL_DEFS = [
   {
     name: 'gemini_task_manage',
     description:
-      'Scheduler/operator raw management for gemini-tasks (admin): raw-update, link, unlink, release, ' +
-      'reassign, remove, restore, dispatch, sync-summarize, scheduler-status, accounts-capacity, active-sessions.',
+      'Admin task management for gemini-tasks: raw-update, link, unlink, release, ' +
+      'reassign, remove, restore, dispatch, reconcile, sync-summarize, scheduler-status, accounts-capacity, active-sessions.',
     inputSchema: obj(
       {
         action: { ...S, enum: [...MANAGE_ACTIONS] },
@@ -359,6 +362,13 @@ export const GEMINI_TASK_HANDLERS: Record<string, (args: Record<string, unknown>
             await workerPost(
               '/gemini-tasks/scheduler/run',
               hinted({ mode: 'dispatch', ...(a.dryRun !== undefined ? { dryRun: flag(a.dryRun) } : {}), ...(id ? { taskId: id } : {}) }),
+            ),
+          );
+        case 'reconcile':
+          return pretty(
+            await workerPost(
+              '/gemini-tasks/scheduler/run',
+              hinted({ mode: 'reconcile', ...(a.dryRun !== undefined ? { dryRun: flag(a.dryRun) } : {}), ...(id ? { taskId: id } : {}) }),
             ),
           );
         case 'sync-summarize':

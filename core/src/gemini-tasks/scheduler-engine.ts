@@ -24,6 +24,7 @@ import {
   buildSummaryPrompt,
   compareTasksByPriority,
   computeTaskReadiness,
+  evaluateAutoDependencyState,
   parseSummaryResponse,
   type GeminiTaskDoc,
   type GeminiTaskMode,
@@ -52,7 +53,7 @@ import type { MissionActor } from '../mission/mission-model';
 
 export interface GeminiTaskSchedulerConfig extends Partial<CapacityPolicy> {
   dryRun?: boolean;
-  mode?: 'all' | 'dispatch' | 'summarize';
+  mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize';
   taskId?: string;
   forceSummarize?: boolean;
   maxConcurrentTotal?: number;
@@ -111,11 +112,20 @@ export interface DispatchRequest {
   thinkingLevel?: string;
 }
 
+export interface DispatchMentionResult {
+  name: string;
+  matched: string | null;
+  ok: boolean;
+  chipVerified?: boolean;
+  available?: string[];
+}
+
 export interface DispatchResult {
   ok: boolean;
   conversationId?: string | null;
   sessionId?: string | null;
   url?: string | null;
+  mentionsApplied?: DispatchMentionResult[];
   code?: string;
   message?: string;
 }
@@ -144,7 +154,10 @@ export interface GeminiTaskSchedulerDeps {
   rawUpdate?: (id: string, patch: RawTaskUpdateInput, actor: MissionActor) => Promise<{ doc: GeminiTaskDoc }>;
   discoverGeminiAccounts?: () => Promise<AccountCapacityInput[]>;
   discoverAntigravityAccounts?: () => Promise<AntigravityRateLimitSnapshotInput[]>;
-  checkAccountConnector?: (account: AccountCandidate, connectorName: string) => Promise<{ ok: boolean; reason?: string }>;
+  checkAccountConnector?: (
+    account: AccountCandidate,
+    connectorName: string,
+  ) => Promise<{ ok: boolean; displayName?: string; reason?: string }>;
   dispatchToGemini?: (req: DispatchRequest) => Promise<DispatchResult>;
   dispatchToAntigravity?: (req: DispatchRequest) => Promise<DispatchResult>;
   readTaskConversation?: (task: GeminiTaskDoc) => Promise<ReadConversationResult>;
@@ -306,14 +319,14 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
           connectors = Array.isArray(d?.connectors) ? d!.connectors : [];
         }
         const needle = connectorName.trim().toLowerCase();
-        const matched = connectors.some(
+        const matchedConn = connectors.find(
           (c) =>
             (c.displayName || '').toLowerCase().includes(needle) ||
             (c.url || '').toLowerCase().includes('lm-assist') ||
             (c.url || '').toLowerCase().includes('/mcp/gemini'),
         );
-        return matched
-          ? { ok: true }
+        return matchedConn
+          ? { ok: true, displayName: (matchedConn.displayName || '').trim() || connectorName }
           : { ok: false, reason: `connector "${connectorName}" not configured on account "${account.profile}"` };
       } catch (e) {
         return { ok: false, reason: (e as Error).message };
@@ -324,18 +337,30 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
         const { thisNode } = require('../mission/mission-store') as typeof import('../mission/mission-store');
         const selfNode = thisNode();
         const isPeer = Boolean(req.account.node && req.account.node !== selfNode);
+        const mention = (req.connectorMention || '').trim() || DEFAULT_CONNECTOR_MENTION;
         const payload = {
           account: req.account.profile,
           createNew: true,
           mode: req.mode,
           title: req.title,
           prompt: req.prompt,
-          mentions: req.connectorMention ? [req.connectorMention] : [],
+          mentions: [mention],
           requireMentions: req.requireMentions,
           waitForReply: false,
           timeoutMs: 25_000,
           ...(req.model ? { model: req.model } : {}),
           ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
+        };
+        const verifyMentions = (applied?: DispatchMentionResult[]): string | null => {
+          if (!req.requireMentions) return null;
+          if (!Array.isArray(applied) || applied.length === 0) {
+            return 'Required @ connector mention was not verified as attached before submit.';
+          }
+          const bad = applied.filter((m) => !m.ok || m.chipVerified === false);
+          if (bad.length > 0) {
+            return `Required @ connector mention failed verification: ${bad.map((m) => m.name).join(', ')}`;
+          }
+          return null;
         };
         if (isPeer && req.account.node) {
           const { proxyPeerGeminiPost } =
@@ -345,19 +370,51 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
             _localOnly: true,
           })) as {
             success?: boolean;
-            data?: { conversationId?: string | null; url?: string | null };
+            data?: {
+              conversationId?: string | null;
+              url?: string | null;
+              mentionsApplied?: DispatchMentionResult[];
+            };
             error?: { code?: string; message?: string };
           };
           if (!r?.success) {
             return { ok: false, code: r?.error?.code || 'PEER_DISPATCH_FAILED', message: r?.error?.message || 'peer send failed' };
           }
-          return { ok: true, conversationId: r.data?.conversationId ?? null, url: r.data?.url ?? null };
+          const mErr = verifyMentions(r.data?.mentionsApplied);
+          if (mErr) {
+            return {
+              ok: false,
+              code: 'CONNECTOR_MENTION_FAILED',
+              message: mErr,
+              mentionsApplied: r.data?.mentionsApplied,
+            };
+          }
+          return {
+            ok: true,
+            conversationId: r.data?.conversationId ?? null,
+            url: r.data?.url ?? null,
+            mentionsApplied: r.data?.mentionsApplied,
+          };
         }
         const { geminiWebCdpSend } =
           require('../utils/gemini-web-cdp') as typeof import('../utils/gemini-web-cdp');
         const r = await geminiWebCdpSend(payload);
         if (!r.ok) return { ok: false, code: r.code, message: r.message };
-        return { ok: true, conversationId: r.conversationId, url: r.url };
+        const mErr = verifyMentions(r.mentionsApplied);
+        if (mErr) {
+          return {
+            ok: false,
+            code: 'CONNECTOR_MENTION_FAILED',
+            message: mErr,
+            mentionsApplied: r.mentionsApplied,
+          };
+        }
+        return {
+          ok: true,
+          conversationId: r.conversationId,
+          url: r.url,
+          mentionsApplied: r.mentionsApplied,
+        };
       } catch (e) {
         return { ok: false, code: 'DISPATCH_EXCEPTION', message: (e as Error).message };
       }
@@ -499,7 +556,7 @@ export async function runMonitorAndSummarizePass(
   const targets = tasks.filter((t) => {
     if (t.removed) return false;
     if (cfg.taskId && t.name !== cfg.taskId) return false;
-    if (t.status !== 'running' && t.status !== 'waiting_for_user') return false;
+    if (t.status !== 'running' && t.status !== 'waiting_for_user' && t.status !== 'blocked') return false;
     return Boolean(t.assignment && (t.assignment.conversationId || t.assignment.sessionId));
   });
 
@@ -581,7 +638,7 @@ export async function runMonitorAndSummarizePass(
           ...(parsed.progressPct !== null ? { progressPct: parsed.progressPct } : {}),
           summary: parsed.summary,
           ...(parsed.handoff ? { handoff: parsed.handoff } : {}),
-          note: parsed.parsedJson ? 'Summarized via Summary Gemini Task' : 'Plain-text summary fallback via Summary Gemini Task',
+          note: parsed.parsedJson ? 'Progress summary synced from recent conversation updates' : 'Progress summary synced from recent conversation notes',
           summaryConvId: sumRes.conversationId ?? cfg.summaryConvId ?? null,
         },
       },
@@ -598,11 +655,104 @@ export async function runMonitorAndSummarizePass(
   return report;
 }
 
+export interface ReconcilePassReport {
+  checked: number;
+  transitions: Array<{
+    taskId: string;
+    fromStatus: string;
+    toStatus: string;
+    phase: string;
+    action: 'block' | 'unblock' | 'refresh-blockers';
+    reason: string;
+  }>;
+  wouldTransition: Array<{
+    taskId: string;
+    fromStatus: string;
+    toStatus: string;
+    phase: string;
+    action: 'block' | 'unblock' | 'refresh-blockers';
+    reason: string;
+  }>;
+  errors: Array<{ taskId: string; error: string }>;
+}
+
+export async function runReconcileStatesPass(
+  rawConfig: GeminiTaskSchedulerConfig,
+  deps: GeminiTaskSchedulerDeps,
+): Promise<ReconcilePassReport> {
+  const cfg = { ...DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG, ...rawConfig };
+  const dryRun = cfg.dryRun !== false;
+  const now = (deps.now ?? Date.now)();
+  const actor = (deps.actor ?? (() => schedulerActor(now)))();
+  const tasks = await (deps.listTasks ?? listGeminiTaskDocs)();
+
+  const candidates = tasks.filter((t) => {
+    if (t.removed || t.assignment) return false;
+    if (cfg.taskId && t.name !== cfg.taskId) return false;
+    return t.status === 'pending' || t.status === 'blocked';
+  });
+
+  const report: ReconcilePassReport = {
+    checked: candidates.length,
+    transitions: [],
+    wouldTransition: [],
+    errors: [],
+  };
+
+  for (const task of candidates) {
+    const dec = evaluateAutoDependencyState(task, tasks);
+    if (dec.action === 'none') continue;
+    const item = {
+      taskId: task.name,
+      fromStatus: task.status,
+      toStatus: dec.targetStatus,
+      phase: dec.targetPhase,
+      action: dec.action,
+      reason: dec.reason,
+    };
+    if (dryRun) {
+      report.wouldTransition.push(item);
+      continue;
+    }
+    try {
+      await deps.rawUpdate!(
+        task.name,
+        {
+          status: dec.targetStatus,
+          phase: dec.targetPhase,
+          blockers: dec.targetBlockers,
+          appendUpdate: {
+            source: 'scheduler-dispatch',
+            by: 'gemini-task-scheduler',
+            status: dec.targetStatus,
+            phase: dec.targetPhase,
+            note: dec.reason,
+          },
+        },
+        actor,
+      );
+      report.transitions.push(item);
+    } catch (e) {
+      report.errors.push({ taskId: task.name, error: (e as Error).message });
+    }
+  }
+
+  return report;
+}
+
 export interface DispatchPassReport {
   checked: number;
   atCapacity: boolean;
   runningCount: number;
-  dispatched: Array<{ taskId: string; title: string; runtime: GeminiTaskRuntime; account: string; conversationId: string | null; sessionId: string | null }>;
+  dispatched: Array<{
+    taskId: string;
+    title: string;
+    runtime: GeminiTaskRuntime;
+    account: string;
+    conversationId: string | null;
+    sessionId: string | null;
+    mentionsApplied?: DispatchMentionResult[];
+  }>;
   wouldDispatch: Array<{ taskId: string; title: string; runtime: GeminiTaskRuntime; account: string; node: string | null; mode: GeminiTaskMode }>;
   skipped: Array<{ taskId: string; reason: string }>;
   errors: Array<{ taskId: string; error: string }>;
@@ -684,7 +834,11 @@ export async function runDispatchPass(
       : task.targetRuntime === 'gemini-chat' || task.geminiMode === 'chat'
         ? 'gemini-chat'
         : 'gemini-task';
-    const connectorMention = task.connectorMention || cfg.defaultConnectorMention;
+    const requestedConnector =
+      (task.connectorMention || '').trim() ||
+      (cfg.defaultConnectorMention || '').trim() ||
+      DEFAULT_CONNECTOR_MENTION;
+    let resolvedConnector = requestedConnector;
 
     if (wantAntigravityWeb || !cfg.requireConnector || !deps.checkAccountConnector) {
       chosen = picked.account;
@@ -692,9 +846,12 @@ export async function runDispatchPass(
       const eligibleList = task.preferredAccount ? [picked.account] : picked.ranked.filter((c) => c.eligible);
       const failures: string[] = [];
       for (const cand of eligibleList) {
-        const chk = await deps.checkAccountConnector(cand, connectorMention);
+        const chk = await deps.checkAccountConnector(cand, requestedConnector);
         if (chk.ok) {
           chosen = cand;
+          if (chk.displayName && chk.displayName.trim()) {
+            resolvedConnector = chk.displayName.trim();
+          }
           break;
         }
         failures.push(`${cand.profile}: ${chk.reason || 'connector missing'}`);
@@ -702,7 +859,7 @@ export async function runDispatchPass(
       if (!chosen) {
         report.skipped.push({
           taskId: task.name,
-          reason: `connector "${connectorMention}" missing on eligible account(s) (${failures.join('; ')})`,
+          reason: `connector "${requestedConnector}" missing on eligible account(s) (${failures.join('; ')})`,
         });
         continue;
       }
@@ -730,7 +887,7 @@ export async function runDispatchPass(
                 node: chosen!.node,
                 claimedAt: now,
                 dispatchedBy: 'scheduler',
-                ownerTokenHash: '0'.repeat(64),
+                claimDigest: '0'.repeat(64),
               },
             }
           : t,
@@ -748,7 +905,7 @@ export async function runDispatchPass(
           node: chosen.node,
           mode,
           dispatchedBy: 'scheduler',
-          note: `scheduler dispatching to ${runtime} account ${chosen.profile}`,
+          note: `Assigned to ${runtime} (${chosen.profile})`,
         },
         actor,
       );
@@ -765,7 +922,7 @@ export async function runDispatchPass(
           prompt: launchPrompt,
           title: `${task.title} [${task.name}]`,
           mode,
-          connectorMention,
+          connectorMention: resolvedConnector,
           requireMentions: false,
           model: task.model || undefined,
           thinkingLevel: task.thinkingLevel || undefined,
@@ -776,8 +933,8 @@ export async function runDispatchPass(
           prompt: launchPrompt,
           title: `${task.title} [${task.name}]`,
           mode,
-          connectorMention,
-          requireMentions: Boolean(cfg.requireConnector && connectorMention),
+          connectorMention: resolvedConnector,
+          requireMentions: cfg.requireConnector !== false,
           model: task.model || undefined,
           thinkingLevel: task.thinkingLevel || undefined,
         });
@@ -792,7 +949,7 @@ export async function runDispatchPass(
             source: 'scheduler-dispatch',
             by: 'gemini-task-scheduler',
             status: 'pending',
-            note: `Dispatch failed (${dispatchRes.code || 'ERROR'}): ${dispatchRes.message || 'unknown error'} — released back to pending`,
+            note: `Start attempt failed (${dispatchRes.code || 'ERROR'}): ${dispatchRes.message || 'unknown error'} — returned to pending`,
           },
         },
         actor,
@@ -814,12 +971,41 @@ export async function runDispatchPass(
           source: 'scheduler-dispatch',
           by: 'gemini-task-scheduler',
           status: 'running',
-          note: `Launched on ${runtime} account "${chosen.profile}"${dispatchRes.conversationId ? ` (${dispatchRes.conversationId})` : ''}`,
+          note: `Started on ${runtime} (${chosen.profile})${dispatchRes.conversationId ? ` (${dispatchRes.conversationId})` : ''}`,
         },
       },
       actor,
     );
     workingTasks = workingTasks.map((t) => (t.name === task.name ? updated.doc : t));
+    if (task.exclusiveKey && task.exclusiveKey.trim()) {
+      const lockKey = task.exclusiveKey.trim();
+      for (const sibling of workingTasks) {
+        if (sibling.name === task.name || sibling.removed || sibling.assignment || sibling.status !== 'pending') continue;
+        if (sibling.exclusiveKey.trim() !== lockKey) continue;
+        const dec = evaluateAutoDependencyState(sibling, workingTasks);
+        if (dec.action !== 'none') {
+          try {
+            const sibRes = await deps.rawUpdate!(
+              sibling.name,
+              {
+                status: dec.targetStatus,
+                phase: dec.targetPhase,
+                blockers: dec.targetBlockers,
+                appendUpdate: {
+                  source: 'scheduler-dispatch',
+                  by: 'gemini-task-scheduler',
+                  status: dec.targetStatus,
+                  phase: dec.targetPhase,
+                  note: dec.reason,
+                },
+              },
+              actor,
+            );
+            workingTasks = workingTasks.map((t) => (t.name === sibling.name ? sibRes.doc : t));
+          } catch { /* best-effort lock state sync */ }
+        }
+      }
+    }
     report.dispatched.push({
       taskId: task.name,
       title: task.title,
@@ -827,6 +1013,7 @@ export async function runDispatchPass(
       account: chosen.profile,
       conversationId: dispatchRes.conversationId ?? null,
       sessionId: dispatchRes.sessionId ?? null,
+      ...(dispatchRes.mentionsApplied ? { mentionsApplied: dispatchRes.mentionsApplied } : {}),
     });
   }
 
@@ -840,6 +1027,7 @@ export async function runGeminiTaskSchedulerTick(
 ): Promise<{
   dryRun: boolean;
   summarize: SummarizePassReport | null;
+  reconcile: ReconcilePassReport | null;
   dispatch: DispatchPassReport | null;
   outcome: JobRunOutcome;
 }> {
@@ -848,8 +1036,11 @@ export async function runGeminiTaskSchedulerTick(
   const cfg: GeminiTaskSchedulerConfig = { ...DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG, ...rawConfig, dryRun };
   const mode = cfg.mode ?? 'all';
 
-  const summarize = mode === 'dispatch' ? null : await runMonitorAndSummarizePass(cfg, effectiveDeps);
-  const dispatch = mode === 'summarize' ? null : await runDispatchPass(cfg, effectiveDeps);
+  const summarize =
+    mode === 'dispatch' || mode === 'reconcile' ? null : await runMonitorAndSummarizePass(cfg, effectiveDeps);
+  const reconcile = mode === 'summarize' ? null : await runReconcileStatesPass(cfg, effectiveDeps);
+  const dispatch =
+    mode === 'summarize' || mode === 'reconcile' ? null : await runDispatchPass(cfg, effectiveDeps);
 
   const parts: string[] = [];
   if (dryRun) parts.push('[dry-run]');
@@ -857,6 +1048,12 @@ export async function runGeminiTaskSchedulerTick(
     parts.push(
       `sum: ${summarize.summarized.length} updated, ${summarize.wouldSummarize.length} would, ${summarize.skipped.length} skip` +
         (summarize.errors.length ? `, ${summarize.errors.length} err` : ''),
+    );
+  }
+  if (reconcile && (reconcile.transitions.length > 0 || reconcile.wouldTransition.length > 0 || reconcile.errors.length > 0 || mode === 'reconcile')) {
+    parts.push(
+      `reconcile: ${reconcile.transitions.length} updated, ${reconcile.wouldTransition.length} would` +
+        (reconcile.errors.length ? `, ${reconcile.errors.length} err` : ''),
     );
   }
   if (dispatch) {
@@ -867,11 +1064,15 @@ export async function runGeminiTaskSchedulerTick(
         (dispatch.errors.length ? `, ${dispatch.errors.length} err` : ''),
     );
   }
-  const hasErrors = Boolean((summarize?.errors.length ?? 0) > 0 || (dispatch?.errors.length ?? 0) > 0);
+  const hasErrors = Boolean(
+    (summarize?.errors.length ?? 0) > 0 ||
+      (reconcile?.errors.length ?? 0) > 0 ||
+      (dispatch?.errors.length ?? 0) > 0,
+  );
   const outcome: JobRunOutcome = {
     result: parts.join(' | ') || 'no-op',
     status: hasErrors ? 'error' : 'ok',
   };
 
-  return { dryRun, summarize, dispatch, outcome };
+  return { dryRun, summarize, reconcile, dispatch, outcome };
 }

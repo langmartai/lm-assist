@@ -54,12 +54,15 @@ export function GeminiTasksPage() {
 
   const activeTasks = filtered.filter((t) => t.status === 'running' || t.status === 'waiting_for_user');
   const readyPending = filtered.filter((t) => t.status === 'pending' && t.ready);
-  const blockedPending = filtered.filter((t) => t.status === 'pending' && !t.ready);
+  const blockedTasks = filtered.filter((t) => t.status === 'blocked' || (t.status === 'pending' && !t.ready));
   const finishedTasks = filtered.filter((t) =>
-    t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled' || t.status === 'blocked',
+    t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled',
   );
 
-  const runSched = async (label: string, body: { mode?: 'all' | 'dispatch' | 'summarize'; dryRun?: boolean }) => {
+  const runSched = async (
+    label: string,
+    body: { mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize'; dryRun?: boolean; taskId?: string },
+  ) => {
     setBusy(true);
     setBanner(null);
     try {
@@ -253,17 +256,17 @@ export function GeminiTasksPage() {
               emptyText="No unblocked pending tasks."
               onSelect={setSelectedId}
               actionLabel="Dispatch"
-              onAction={(t) => void runSched(`Dispatch ${t.id}`, { mode: 'dispatch', dryRun: false })}
+              onAction={(t) => void runSched(`Dispatch ${t.id}`, { mode: 'dispatch', dryRun: false, taskId: t.id })}
             />
             <TaskSection
-              title={`Blocked Pending (${blockedPending.length})`}
-              tasks={blockedPending}
+              title={`Blocked (${blockedTasks.length})`}
+              tasks={blockedTasks}
               emptyText="No blocked tasks."
               onSelect={setSelectedId}
             />
             {finishedTasks.length > 0 && (
               <TaskSection
-                title={`Completed / Failed / Blocked (${finishedTasks.length})`}
+                title={`Completed / Failed / Cancelled (${finishedTasks.length})`}
                 tasks={finishedTasks}
                 emptyText=""
                 onSelect={setSelectedId}

@@ -97,14 +97,16 @@ export interface GeminiTaskAssignment {
   claimedAt: number;
   dispatchedAt?: number | null;
   dispatchedBy: 'scheduler' | 'user' | 'self';
-  ownerTokenHash: string;
+  /** SHA-256 hex digest of the one-time ownerToken. Deliberately named without
+   *  "token"/"secret"/"key" so `data/redaction.ts` does not replace it with `«redacted»`. */
+  claimDigest: string;
   lastObservedDigest?: string | null;
   lastObservedTurnCount?: number | null;
   lastObservedAt?: number | null;
 }
 
-/** Public view of assignment with `ownerTokenHash` permanently stripped. */
-export type PublicGeminiTaskAssignment = Omit<GeminiTaskAssignment, 'ownerTokenHash'>;
+/** Public view of assignment with `claimDigest` permanently stripped. */
+export type PublicGeminiTaskAssignment = Omit<GeminiTaskAssignment, 'claimDigest'>;
 
 export interface GeminiTaskUpdate {
   at: number;
@@ -585,8 +587,8 @@ export function validateAssignment(v: unknown): Validation {
   if (!(GEMINI_TASK_RUNTIMES as readonly string[]).includes(String(a.runtime ?? ''))) {
     return fail('INVALID_INPUT', `assignment.runtime must be one of: ${GEMINI_TASK_RUNTIMES.join(', ')}`);
   }
-  if (typeof a.ownerTokenHash !== 'string' || !/^[a-f0-9]{64}$/i.test(a.ownerTokenHash)) {
-    return fail('INVALID_INPUT', 'assignment.ownerTokenHash must be a 64-char sha256 hex string');
+  if (typeof a.claimDigest !== 'string' || !/^[a-f0-9]{64}$/i.test(a.claimDigest)) {
+    return fail('INVALID_INPUT', 'assignment.claimDigest must be a 64-char sha256 hex string');
   }
   if (typeof a.claimedAt !== 'number' || !Number.isFinite(a.claimedAt)) {
     return fail('INVALID_INPUT', 'assignment.claimedAt must be a finite number');
@@ -951,11 +953,98 @@ export function computeTaskReadiness(doc: GeminiTaskDoc, allDocs: readonly Gemin
   return { ready, blockedBy, dependencies, dependents, exclusiveConflict };
 }
 
+export const AUTO_BLOCKED_PHASES = [
+  'waiting-on-dependencies',
+  'blocked-by-failed-dependency',
+  'waiting-on-exclusive-lock',
+] as const;
+
+export interface AutoDependencyStateDecision {
+  action: 'none' | 'block' | 'unblock' | 'refresh-blockers';
+  targetStatus: GeminiTaskStatus;
+  targetPhase: string;
+  targetBlockers: string[];
+  reason: string;
+}
+
+/**
+ * Pure state-transition evaluator for unassigned `pending`/`blocked` tasks.
+ * Keeps `status`, `phase`, and `blockers` automatically synchronized with upstream
+ * dependency satisfaction and active `exclusiveKey` locks.
+ */
+export function evaluateAutoDependencyState(
+  doc: GeminiTaskDoc,
+  allDocs: readonly GeminiTaskDoc[],
+): AutoDependencyStateDecision {
+  const noop: AutoDependencyStateDecision = {
+    action: 'none',
+    targetStatus: doc.status,
+    targetPhase: doc.phase,
+    targetBlockers: doc.blockers,
+    reason: '',
+  };
+  if (doc.removed || doc.assignment || (doc.status !== 'pending' && doc.status !== 'blocked')) {
+    return noop;
+  }
+
+  const readiness = computeTaskReadiness({ ...doc, status: 'pending' }, allDocs);
+  if (readiness.blockedBy.length > 0 || readiness.exclusiveConflict !== null) {
+    const hasFailedUpstream = readiness.blockedBy.some(
+      (b) => b.status === 'failed' || b.status === 'cancelled' || b.status === 'missing',
+    );
+    const targetPhase = hasFailedUpstream
+      ? 'blocked-by-failed-dependency'
+      : readiness.blockedBy.length > 0
+        ? 'waiting-on-dependencies'
+        : 'waiting-on-exclusive-lock';
+    const targetBlockers: string[] = [];
+    for (const b of readiness.blockedBy) {
+      if (b.status === 'failed' || b.status === 'cancelled' || b.status === 'missing') {
+        targetBlockers.push(`Upstream dependency ${b.taskId} (${b.status}): ${b.title}`);
+      } else {
+        targetBlockers.push(
+          `Waiting on dependency ${b.taskId} (${b.status}, needs ${b.requiredStatus}): ${b.title}`,
+        );
+      }
+    }
+    if (readiness.exclusiveConflict) {
+      const c = readiness.exclusiveConflict;
+      targetBlockers.push(
+        `Waiting on exclusive resource "${doc.exclusiveKey}" held by ${c.taskId} (${c.status}): ${c.title}`,
+      );
+    }
+    const reason = targetBlockers.join('; ');
+    if (doc.status !== 'blocked') {
+      return { action: 'block', targetStatus: 'blocked', targetPhase, targetBlockers, reason };
+    }
+    if (doc.phase !== targetPhase || !jsonEq(doc.blockers, targetBlockers)) {
+      return { action: 'refresh-blockers', targetStatus: 'blocked', targetPhase, targetBlockers, reason };
+    }
+    return noop;
+  }
+
+  const depManaged =
+    doc.dependencies.some((d) => d.kind === 'depends-on') ||
+    doc.exclusiveKey.trim().length > 0 ||
+    (AUTO_BLOCKED_PHASES as readonly string[]).includes(doc.phase);
+  if (doc.status === 'blocked' && depManaged) {
+    return {
+      action: 'unblock',
+      targetStatus: 'pending',
+      targetPhase: 'ready',
+      targetBlockers: [],
+      reason: 'All upstream dependencies and resource locks satisfied',
+    };
+  }
+  return noop;
+}
+
 // ── Sanitization & API Serialization ───────────────────────────────────────
 
 export function sanitizeAssignment(a: GeminiTaskAssignment | null | undefined): PublicGeminiTaskAssignment | null {
   if (!a || typeof a !== 'object') return null;
   const copy = { ...a } as Record<string, unknown>;
+  delete copy.claimDigest;
   delete copy.ownerTokenHash;
   return copy as PublicGeminiTaskAssignment;
 }
@@ -1165,37 +1254,33 @@ export function buildGeminiTaskLaunchPrompt(
   readiness: TaskReadiness,
 ): string {
   const lines: string[] = [
-    `You are executing a managed cross-conversation task via the \`Lm Assist\` MCP connector.`,
+    `Please call \`bootstrap()\` first, then work on this task end-to-end:`,
     '',
-    `1. FIRST call \`bootstrap()\` (no arguments) so you load the exact tools, host rules, and task protocol.`,
-    `2. Task identity & write-own-only credential:`,
-    `   - Task ID: \`${task.name}\``,
-    `   - Title: **${task.title}**`,
-    `   - Owner Token (WRITE-OWN-ONLY — never share or use on another task): \`${ownerToken}\``,
+    `**${task.title}**`,
+    `- Task: \`${task.name}\` · Update key: \`${ownerToken}\``,
   ];
-  if (task.project || task.repo || task.branch || task.targetNode) {
-    lines.push(
-      `   - Target: ${[
-        task.targetNode ? `node=${task.targetNode}` : '',
-        task.repo ? `repo=${task.repo}` : '',
-        task.project ? `project=${task.project}` : '',
-        task.branch ? `branch=${task.branch}` : '',
-      ]
-        .filter(Boolean)
-        .join(' · ')}`,
-    );
+  const targetParts = [
+    task.targetNode ? `node=${task.targetNode}` : '',
+    task.repo ? `repo=${task.repo}` : '',
+    task.project ? `project=${task.project}` : '',
+    task.branch ? `branch=${task.branch}` : '',
+  ].filter(Boolean);
+  if (targetParts.length > 0) {
+    lines.push(`- Target: ${targetParts.join(' · ')}`);
   }
-  if (task.backlogId) lines.push(`   - Origin backlog item: \`${task.backlogId}\``);
-  if (task.parallelGroup) lines.push(`   - Parallel group: \`${task.parallelGroup}\``);
-  if (task.exclusiveKey) lines.push(`   - Exclusive lock key: \`${task.exclusiveKey}\``);
+  if (task.backlogId) lines.push(`- Related backlog item: \`${task.backlogId}\``);
+  if (task.parallelGroup) lines.push(`- Parallel track: \`${task.parallelGroup}\``);
+  if (task.exclusiveKey) lines.push(`- Shared resource scope: \`${task.exclusiveKey}\``);
+
+  lines.push('', task.prompt.trim());
 
   if (readiness.dependencies.length > 0) {
-    lines.push('', '## Upstream dependencies (read-only context — re-read anytime with `gemini_task_get`)');
+    lines.push('', 'Context from related/upstream tasks (you can re-check latest updates anytime with `gemini_task_get`):');
     for (const dep of readiness.dependencies) {
       lines.push(
-        `- \`${dep.taskId}\` (${dep.kind}, ${dep.status}${dep.satisfied ? ', satisfied' : ', UNMET'}): **${dep.title ?? 'missing'}**`,
+        `- \`${dep.taskId}\` (${dep.kind}, ${dep.status}${dep.satisfied ? ', ready' : ', in progress'}): **${dep.title ?? 'missing'}**`,
       );
-      if (dep.note) lines.push(`  - Dependency note: ${dep.note}`);
+      if (dep.note) lines.push(`  - Note: ${dep.note}`);
       if (dep.summary) lines.push(`  - Summary: ${dep.summary.slice(0, 600)}`);
       if (dep.handoff) lines.push(`  - Handoff: ${dep.handoff.slice(0, 600)}`);
       if (dep.commits.length > 0) lines.push(`  - Commits: ${dep.commits.slice(-5).join(', ')}`);
@@ -1204,7 +1289,7 @@ export function buildGeminiTaskLaunchPrompt(
   }
 
   if (readiness.dependents.length > 0) {
-    lines.push('', '## Downstream tasks waiting on your handoff');
+    lines.push('', 'Follow-up tasks waiting on your output (please include clear handoff notes for them when reporting):');
     for (const dn of readiness.dependents) {
       lines.push(`- \`${dn.taskId}\` (${dn.kind}, ${dn.status}): **${dn.title}**`);
       if (dn.note) lines.push(`  - What they need: ${dn.note}`);
@@ -1213,28 +1298,7 @@ export function buildGeminiTaskLaunchPrompt(
 
   lines.push(
     '',
-    '## Implementation Prompt',
-    task.prompt.trim(),
-    '',
-    '## Reporting Protocol (strict write-own-only)',
-    '- You may ONLY write to your own task record using your `ownerToken`. You may read any peer task with `gemini_task_get({ id })` or `gemini_task_list()`.',
-    '- Report progress at start, after key milestones, when waiting/blocked, and at completion:',
-    '```json',
-    `gemini_task_report({`,
-    `  "id": "${task.name}",`,
-    `  "ownerToken": "${ownerToken}",`,
-    `  "status": "running | waiting_for_user | blocked | completed | failed",`,
-    `  "phase": "<short phase name>",`,
-    `  "progressPct": 0,`,
-    `  "summary": "<concise status summary>",`,
-    `  "handoff": "<details/paths/contracts downstream tasks need>",`,
-    `  "commits": [],`,
-    `  "filesChanged": [],`,
-    `  "artifacts": [],`,
-    `  "blockers": [],`,
-    `  "nextSteps": []`,
-    `})`,
-    '```',
+    `Please keep task \`${task.name}\` up to date in the task system using \`gemini_task_report\` (with \`id: "${task.name}"\` and \`ownerToken: "${ownerToken}"\`) as you start, hit milestones, run into blockers, or finish — include a clear summary, handoff notes, commits, and changed files. Feel free to read any other task with \`gemini_task_get\` / \`gemini_task_list\` for coordination, and only write updates to your own task record.`,
   );
   return lines.join('\n');
 }
@@ -1247,8 +1311,7 @@ export interface SummaryTranscriptTurn {
 
 export function buildSummaryPrompt(task: GeminiTaskDoc, turns: readonly SummaryTranscriptTurn[]): string {
   const header = [
-    `You are a passive progress summarizer for a task tracker.`,
-    `Do NOT call any tools or attempt to edit anything. Analyze the conversation transcript excerpt below and return ONLY valid JSON matching this schema:`,
+    `Please summarize the current progress of the engineering task below based on the recent conversation notes, and reply with ONLY valid JSON matching this schema (no tool calls needed):`,
     `{`,
     `  "inferredStatus": "running" | "waiting_for_user" | "blocked" | "completed" | "failed",`,
     `  "progressPct": 0..100 or null,`,

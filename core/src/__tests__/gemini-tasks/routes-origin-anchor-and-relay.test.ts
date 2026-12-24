@@ -71,5 +71,6 @@ test('routes enforce relay allowlist, origin-anchoring, 403 OWNER_MISMATCH, and 
 
   const got = await handleGeminiTaskGet(id, {}, livePort);
   assert.equal(got.success, true);
+  assert.equal(JSON.stringify(got.data).includes('claimDigest'), false);
   assert.equal(JSON.stringify(got.data).includes('ownerTokenHash'), false);
 });

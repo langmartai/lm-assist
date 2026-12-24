@@ -46,9 +46,9 @@ test('model validates, coerces enums, hashes owner tokens, strips hashes, and pa
     account: 'alice',
     claimedAt: 1,
     dispatchedBy: 'scheduler',
-    ownerTokenHash: hash,
+    claimDigest: hash,
   });
-  assert.equal((sanitized as Record<string, unknown>).ownerTokenHash, undefined);
+  assert.equal((sanitized as Record<string, unknown>).claimDigest, undefined);
 
   const parsed = parseSummaryResponse('```json\n{"inferredStatus":"completed","progressPct":140,"phase":"done","summary":"All tests green","handoff":"Commit abc","blockers":[],"nextSteps":[]}\n```');
   assert.equal(parsed.parsedJson, true);

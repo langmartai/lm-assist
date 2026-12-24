@@ -46,7 +46,14 @@ test('ownerToken enforces strict write-own-only isolation and is never leaked on
     (err: Error & { code?: string }) => err.code === 'OWNER_MISMATCH',
   );
 
-  // Public API view never leaks ownerTokenHash (in assignment or history)
+  // Public API view never leaks claimDigest (in assignment or history)
   const pub = toApiTask(okReport.doc, [okReport.doc, claimB.doc], { includeHistory: true });
+  assert.equal(JSON.stringify(pub).includes('claimDigest'), false);
   assert.equal(JSON.stringify(pub).includes('ownerTokenHash'), false);
+
+  // Regression: data-service redactRecord must NOT clobber claimDigest on read
+  const { redactRecord } = require('../../data/redaction') as typeof import('../../data/redaction');
+  const redacted = redactRecord({ id: okReport.doc.name, version: 0, fields: { ...okReport.doc }, createdAt: '', updatedAt: '' });
+  const roundTripped = (redacted.fields as { assignment: { claimDigest: string } }).assignment.claimDigest;
+  assert.equal(roundTripped, okReport.doc.assignment!.claimDigest);
 });

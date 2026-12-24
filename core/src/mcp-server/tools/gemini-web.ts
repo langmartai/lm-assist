@@ -110,7 +110,8 @@ export const geminiWebMutateToolDef = {
       createNew: { type: 'boolean' },
       mode: { type: 'string', enum: ['chat', 'task'], description: 'Composer mode (chat or task; applies to new conversations or switch-mode).' },
       prompt: { type: 'string' },
-      mentions: { type: 'array', items: { type: 'string' }, description: 'Optional @ mention chip names inserted before the prompt.' },
+      mentions: { type: 'array', items: { type: 'string' }, description: 'Optional @ mention chip names inserted before the prompt (use ["Lm Assist"] for Gemini tasks that need Lm Assist MCP access).' },
+      requireMentions: { type: 'boolean', description: 'When true and mentions is set, fail closed (CONNECTOR_MENTION_FAILED) if any @ mention connector chip cannot be attached and verified.' },
       model: { type: 'string' },
       thinkingLevel: { description: 'low|medium|high or 1|4|2.' },
       tool: { type: 'string', description: 'image|video|music|canvas or label.' },
@@ -202,12 +203,12 @@ export async function handleGeminiWebMutate(args: Record<string, unknown>): Prom
     case 'send':
       return postRaw(
         '/gemini-web/browser/send',
-        pickDefined(args, ['port', 'account', 'convId', 'createNew', 'mode', 'prompt', 'mentions', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
+        pickDefined(args, ['port', 'account', 'convId', 'createNew', 'mode', 'prompt', 'mentions', 'requireMentions', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
       );
     case 'create':
       return postRaw(
         '/gemini-web/browser/conversations/create',
-        pickDefined(args, ['port', 'account', 'mode', 'prompt', 'mentions', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
+        pickDefined(args, ['port', 'account', 'mode', 'prompt', 'mentions', 'requireMentions', 'model', 'thinkingLevel', 'tool', 'timeoutMs']),
       );
     case 'rename': {
       const id = requireStr(args, 'convId');

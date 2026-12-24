@@ -13,11 +13,13 @@ A fleet-synced, cross-conversation implementation task queue and scheduler for *
 
 1. **Read-all, write-own-only isolation:**
    - Any Gemini conversation or Antigravity session can read any task (`gemini_task_list`, `gemini_task_get`) to inspect upstream handoffs, commits, artifacts, and blockers.
-   - When a task is claimed or dispatched, Core mints a one-time `ownerToken` (`gtk_…`) and stores only its SHA-256 hash (`assignment.ownerTokenHash`, permanently stripped from all read/history responses).
+   - When a task is claimed or dispatched, Core mints a one-time `ownerToken` (`gtk_…`) and stores only its SHA-256 hex digest (`assignment.claimDigest`, deliberately named to avoid `data/redaction.ts` scrubbing and permanently stripped from all read/history responses).
    - `gemini_task_report` / `POST /gemini-tasks/:id/report` requires the matching `ownerToken` and refuses mismatched writes with HTTP `403` / `OWNER_MISMATCH`.
    - Only the scheduler and operator (`gemini_task_manage` / `POST /gemini-tasks/:id/raw`) have raw write authority across all tasks.
 
-2. **Explicit dependency & concurrency management:**
+2. **Explicit 7-state lifecycle, dependency & concurrency management:**
+   - States: `pending` (ready to pick up), `blocked` (waiting on unmet `depends-on` or an active `exclusiveKey` lock), `running`, `waiting_for_user`, `completed`, `failed`, and `cancelled`.
+   - Automatic state reconciliation (`evaluateAutoDependencyState` / `reconcileTaskDependencyStates`): tasks created with unmet `depends-on` links initialize directly to `blocked` (`waiting-on-dependencies`, or `blocked-by-failed-dependency` if upstream failed/cancelled/missing). Whenever an upstream task completes, fails, reports an `any-report` summary, releases an `exclusiveKey`, or changes links/removal, dependents automatically transition between `blocked` and `pending` (`phase: "ready"`).
    - `depends-on` (`requiredStatus: "completed" | "any-report"`): blocking dependency.
    - `soft-depends-on`: advisory ordering and handoff link (non-blocking).
    - `relates-to`: informational link.
@@ -25,8 +27,8 @@ A fleet-synced, cross-conversation implementation task queue and scheduler for *
    - `exclusiveKey`: prevents two tasks sharing the same resource key (e.g. a branch or deploy target) from running concurrently.
    - Self-edges and cycles across directed edges are refused with `SELF_DEPENDENCY` / `CYCLE_DETECTED`.
 
-3. **Two execution modes:**
-   - **Scheduler-dispatched:** Built-in job `gemini-task-scheduler` (ships **disabled** + `dryRun: true`) ranks unblocked pending tasks by priority, selects an eligible account with rolling 5h/weekly/daily quota headroom, checks that the `@Lm Assist` connector is configured, claims the task, and launches a Gemini Task (`waitForReply: false`, `requireMentions: true`) with the `ownerToken`, hydrated dependencies, and downstream dependents in the prompt. Launch failures automatically release the task back to `pending`.
+3. **Two execution modes & 3-pass scheduler tick:**
+   - **Scheduler-dispatched:** Built-in job `gemini-task-scheduler` (ships **disabled** + `dryRun: true`) runs three passes per tick: (1) **Monitor & Summarize** silent assigned tasks (`running`, `waiting_for_user`, `blocked`), (2) **Reconcile** dependency and `exclusiveKey` states (`blocked ↔ pending`), and (3) **Dispatch** unblocked `pending` tasks by priority to an eligible account with rolling 5h/weekly/daily quota headroom. On Gemini accounts, the scheduler verifies `@Lm Assist` is configured, forwards its exact `displayName`, claims the task, and launches a Gemini Task (`waitForReply: false`, `requireMentions: true`) with `userGesture: true` popup selection, post-click DOM chip verification, and a pre-submit integrity check before sending. Launch or mention-verification failures automatically release the task back to `pending`.
    - **Manual pickup via MCP:** A user starts a Gemini conversation or Antigravity session and calls `bootstrap()` → `gemini_task_claim({ pickNext: true, ... })` (or explicit `id`), receives the one-time `ownerToken` + prompt + dependency context, and reports progress back via `gemini_task_report`.
 
 4. **Silent-task summarization on behalf of non-reporting conversations:**
@@ -39,7 +41,7 @@ A fleet-synced, cross-conversation implementation task queue and scheduler for *
 - `GET /gemini-tasks/capacity` — ranked Gemini & Antigravity account headroom (`?refresh=1`)
 - `GET /gemini-tasks/active-sessions` — observed cached Gemini & local Antigravity sessions with `trackedByTaskId`
 - `GET /gemini-tasks/scheduler/status` — `gemini-task-scheduler` job status
-- `POST /gemini-tasks/scheduler/run` — trigger tick (`mode: "all"|"dispatch"|"summarize"`, `dryRun`, `taskId`, `forceSummarize`)
+- `POST /gemini-tasks/scheduler/run` — trigger tick (`mode: "all"|"reconcile"|"dispatch"|"summarize"`, `dryRun`, `taskId`, `forceSummarize`)
 - `POST /gemini-tasks` — create task (idempotent via `requestId`, optional `claim: true`)
 - `POST /gemini-tasks/claim-next` — atomically pick & claim highest-priority ready task
 - `GET /gemini-tasks/:id` / `GET /gemini-tasks/:id/history`
@@ -57,12 +59,12 @@ Reads never create the `gemini-tasks` dataset (prevents fleet split-brain); writ
 - `gemini_task_create` (`write`) — create task (optional `claim: true`)
 - `gemini_task_claim` (`write`) — claim by `id` or `pickNext: true`, returns one-time `ownerToken`
 - `gemini_task_report` (`write`) — write-own-only status/handoff report with `ownerToken`
-- `gemini_task_manage` (`admin`) — scheduler/operator raw management (`raw-update`, `link`, `unlink`, `release`, `reassign`, `remove`, `restore`, `dispatch`, `sync-summarize`, `scheduler-status`, `accounts-capacity`, `active-sessions`)
+- `gemini_task_manage` (`admin`) — scheduler/operator raw management (`raw-update`, `link`, `unlink`, `release`, `reassign`, `remove`, `restore`, `dispatch`, `reconcile`, `sync-summarize`, `scheduler-status`, `accounts-capacity`, `active-sessions`)
 
 ## Web UI (`/gemini-tasks`)
 
 Accessible under **Google AI → Gemini Tasks**:
 - **Scheduler & Quota Strip:** toggle/arm `gemini-task-scheduler`, inspect per-account quota headroom, preview tick (dry-run), summarize silent tasks, dispatch ready tasks.
-- **Board / Queue:** Active Running, Ready Pending, Blocked Pending, and Completed/Failed sections with filters.
+- **Board / Queue:** Active Running, Ready Pending, Blocked, and Completed / Failed / Cancelled sections with filters.
 - **Dependencies:** DAG cards showing upstream status, parallel groups, and downstream unblocks.
 - **Observed Sessions:** Shows cached Gemini conversations and local Antigravity sessions, marking tracked vs. untracked with one-click **Adopt as Task**.

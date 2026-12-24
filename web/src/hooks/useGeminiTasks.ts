@@ -137,7 +137,7 @@ export function useGeminiTaskActions() {
       post<{ item: GeminiTaskFull }>(`/gemini-tasks/${encodeURIComponent(id)}/unlink`, { taskId }),
     remove: (id: string, restore = false) =>
       post<{ item: GeminiTaskFull }>(`/gemini-tasks/${encodeURIComponent(id)}/remove`, { restore }),
-    runScheduler: (body: { mode?: 'all' | 'dispatch' | 'summarize'; dryRun?: boolean; taskId?: string; forceSummarize?: boolean }) =>
+    runScheduler: (body: { mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize'; dryRun?: boolean; taskId?: string; forceSummarize?: boolean }) =>
       post('/gemini-tasks/scheduler/run', body),
     updateSchedulerJob: (body: { enabled?: boolean; intervalMinutes?: number; config?: Record<string, unknown> }) =>
       put('/scheduler/jobs/gemini-task-scheduler', body),

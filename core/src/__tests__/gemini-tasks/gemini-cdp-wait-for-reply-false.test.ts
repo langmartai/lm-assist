@@ -8,6 +8,9 @@ test('geminiWebCdpSend implements requireMentions fail-closed guard and non-bloc
   assert.match(src, /requireMentions\?:\s*boolean/);
   assert.match(src, /waitForReply\?:\s*boolean/);
   assert.match(src, /CONNECTOR_MENTION_FAILED/);
+  assert.match(src, /chipVerified/);
+  assert.match(src, /userGesture:\s*true/);
+  assert.match(src, /mention_lost_after_prompt_append/);
   assert.match(src, /if \(opts\.waitForReply === false\)/);
   assert.match(src, /submitted:\s*true/);
   assert.match(src, /waitForReply:\s*false/);
