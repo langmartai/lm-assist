@@ -386,6 +386,36 @@ export function makeBuiltinJobs(nowMs: number): ScheduledJob[] {
       createdAt: at,
       updatedAt: at,
     },
+    {
+      id: 'gemini-task-scheduler',
+      name: 'Gemini task scheduler',
+      description:
+        'Cross-Gemini & Antigravity task scheduler: monitors active tasks whose self-reports are stale (summarizing transcripts via a Summary Gemini Task) and dispatches ready pending tasks to eligible accounts with rolling quota headroom (requiring @Lm Assist connector). Ships DISABLED + dry-run — enable and arm config.dryRun=false from /gemini-tasks or /scheduler.',
+      type: 'gemini-task-scheduler',
+      enabled: false,
+      intervalMinutes: 3,
+      config: {
+        dryRun: true,
+        maxConcurrentTotal: 3,
+        maxConcurrentPerAccount: 1,
+        maxFiveHourUsedPct: 85,
+        maxWeeklyUsedPct: 92,
+        maxDailyUsedPct: 95,
+        maxDispatchesPerTick: 2,
+        maxSummariesPerTick: 2,
+        staleReportMinutes: 10,
+        requireConnector: true,
+        defaultConnectorMention: 'Lm Assist',
+        summaryMode: 'chat',
+        allowStatusTransition: true,
+      },
+      lastRunAt: null,
+      lastResult: null,
+      lastStatus: null,
+      builtin: true,
+      createdAt: at,
+      updatedAt: at,
+    },
   ];
 }
 
@@ -531,6 +561,11 @@ export class ScheduledJobs {
     {
       const { registerDataSnapshot } = require('./data-snapshot');
       registerDataSnapshot(this);
+    }
+
+    {
+      const { registerGeminiTaskScheduler } = require('./gemini-task-scheduler');
+      registerGeminiTaskScheduler(this);
     }
   }
 

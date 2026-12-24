@@ -18,7 +18,7 @@
 export const CATEGORY_ORDER: string[] = [
   'core', 'session', 'mission', 'backlog', 'worker', 'agent', 'terminal', 'memory', 'data',
   'transfer', 'fleet', 'cluster', 'machine-access', 'ccr', 'claudeai', 'auth',
-  'github', 'colab', 'whatsapp', 'linkedin', 'gmail', 'desktop', 'backup', 'elevated', 'vm', 'container', 'antigravity', 'workspace', 'gemini-web', 'ui',
+  'github', 'colab', 'whatsapp', 'linkedin', 'gmail', 'desktop', 'backup', 'elevated', 'vm', 'container', 'antigravity', 'workspace', 'gemini-web', 'gemini-tasks', 'ui',
 ];
 
 /** Source dir prefix for the module paths recorded above. */
@@ -198,6 +198,11 @@ mod('workspace.ts', 'workspace', [
 ]);
 // --- gemini web direct CDP bridge ---
 mod('gemini-web.ts', 'gemini-web', ['gemini_web_query', 'gemini_web_mutate']);
+// --- cross-Gemini & Antigravity execution tasks ---
+mod('gemini-tasks.ts', 'gemini-tasks', [
+  'gemini_task_list', 'gemini_task_get', 'gemini_task_create',
+  'gemini_task_claim', 'gemini_task_report', 'gemini_task_manage',
+]);
 // --- pluggable UI pages ---
 mod('ui-pages.ts', 'ui', [
   'ui_pages', 'ui_pages_control', 'ui_enable', 'ui_register', 'ui_list',

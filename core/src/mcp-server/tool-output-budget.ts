@@ -170,6 +170,10 @@ export const MEASURED_BUDGETS: Record<string, ToolBudget> = {
   windows_terminal_list: { measuredBytes: 52395, budgetBytes: 73000, bound: 'NOTHING', verdict: 'NEEDS-SUMMARY', note: '~950 B per terminal x 55.' },
   mission_graph: { measuredBytes: 42771, budgetBytes: 60000, bound: 'NOTHING', verdict: 'NEEDS-CAP', note: 'Nodes+edges for every mission.' },
   ccr_cloud_list: { measuredBytes: 41480, budgetBytes: 58000, bound: 'NOTHING', verdict: 'NEEDS-CAP', note: '~829 B per cloud session x 50.' },
+  gemini_task_list: {
+    measuredBytes: 12000, budgetBytes: 25000, bound: 'PAGINATED', verdict: 'SAFE',
+    note: 'Paged summary (default limit 30, slimmed rows, summaryExcerpt<=300 chars) + graph mode (default 50 nodes).',
+  },
   backlog_list: { measuredBytes: 22351, budgetBytes: 30000, bound: 'PAGINATED', verdict: 'SAFE', note:
     'WAS 65,833 B on 2026-08-12 (90 visible items x ~800 B full rows; 24,015 -> 46,625 -> 65,833 in under three ' +
     'weeks) — past both its 60,000 budget AND the 65,536 enforced ceiling, so the ROUTINE no-arg call was being ' +
@@ -409,6 +413,8 @@ export const NOT_MEASURED: Record<string, string> = Object.fromEntries([
   // Bounded by an explicit page the route clamps (search 25 hits, list 100 rows,
   // read 24 KiB) and asserted by backup-output-size.test.ts, which renders
   // worst-case data through the real renderers and measures the bytes.
+  ...['gemini_task_get', 'gemini_task_create', 'gemini_task_claim', 'gemini_task_report', 'gemini_task_manage',
+  ].map((n) => [n, 'gemini-tasks: single-task read (updatesLimit default 20, history opt-in) or state-mutating write/claim/admin action']),
   ...['backup_status', 'backup_list', 'backup_search', 'backup_read',
   ].map((n) => [n, 'collector-only read; page-bounded, size asserted by backup-output-size.test.ts']),
   ...['backup_run', 'backup_remove',

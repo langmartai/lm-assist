@@ -17,7 +17,7 @@ describe('Sidebar nav catalog coverage and icon uniqueness', () => {
     // Key routes are placed in their intended groups.
     const expected: Record<string, string[]> = {
       core: ['/', '/components', '/mcp-tools', '/machines', '/clusters'],
-      google: ['/gemini', '/antigravity', '/colab'],
+      google: ['/gemini', '/gemini-tasks', '/antigravity', '/colab'],
       claude: [
         '/sessions',
         '/session-dashboard',

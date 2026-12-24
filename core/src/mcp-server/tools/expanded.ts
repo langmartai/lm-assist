@@ -88,6 +88,7 @@ import { ANTIGRAVITY_SESSION_TOOL_DEFS, ANTIGRAVITY_SESSION_HANDLERS } from './a
 import { ANTIGRAVITY_WEB_TOOL_DEFS, ANTIGRAVITY_WEB_HANDLERS } from './antigravity-web';
 import { WORKSPACE_TOOL_DEFS, WORKSPACE_HANDLERS } from './workspace';
 import { GEMINI_WEB_TOOL_DEFS, GEMINI_WEB_HANDLERS } from './gemini-web';
+import { GEMINI_TASK_TOOL_DEFS, GEMINI_TASK_HANDLERS } from './gemini-tasks';
 import { coworkCreateTaskDef, handleCoworkCreateTask } from './cowork';
 
 // ─── Tool definitions ────────────────────────────────────────────
@@ -1326,6 +1327,8 @@ export const EXPANDED_TOOL_DEFS = [
   ...MISSION_WORKFLOW_TOOL_DEFS,
   // backlog / feature-idea graph — backlog_list/get/create/update/link/unlink/review/discuss/remove/graph
   ...BACKLOG_TOOL_DEFS,
+  // cross-Gemini & Antigravity execution task system
+  ...GEMINI_TASK_TOOL_DEFS,
   // auth: guided re-login for cookie + OAuth
   ...CLAUDEAI_LOGIN_TOOL_DEFS,
   // fleet build/upgrade tracking — per-node build version (read, pull)
@@ -2656,6 +2659,8 @@ export const EXPANDED_HANDLERS: Record<
   ...MISSION_WORKFLOW_HANDLERS,
   // backlog / feature-idea graph
   ...BACKLOG_HANDLERS,
+  // cross-Gemini & Antigravity execution task system
+  ...GEMINI_TASK_HANDLERS,
   // auth: guided re-login for cookie + OAuth
   ...CLAUDEAI_LOGIN_HANDLERS,
   // fleet build/upgrade tracking

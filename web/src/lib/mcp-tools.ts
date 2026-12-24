@@ -514,7 +514,7 @@ const CLAUDE_ONLY_TERMINAL_TOOLS = new Set([
 const CLAUDE_ONLY_CATEGORIES = new Set([
   'mission', 'worker', 'agent', 'memory', 'ccr', 'claudeai', 'auth', 'backup',
 ]);
-const GOOGLE_CATEGORIES = new Set(['gemini-web', 'antigravity', 'colab']);
+const GOOGLE_CATEGORIES = new Set(['gemini-web', 'gemini-tasks', 'antigravity', 'colab']);
 
 export const MCP_CATEGORY_DISPLAY: Readonly<Record<string, McpCategoryDisplay>> = {
   core: { label: 'Core & Orientation', ecosystem: 'shared', note: 'Mixed: search/detail/feedback are Claude Code only' },
@@ -546,6 +546,7 @@ export const MCP_CATEGORY_DISPLAY: Readonly<Record<string, McpCategoryDisplay>> 
   antigravity: { label: 'Antigravity', ecosystem: 'google' },
   workspace: { label: 'Workspace Ops', ecosystem: 'shared' },
   'gemini-web': { label: 'Gemini Web', ecosystem: 'google' },
+  'gemini-tasks': { label: 'Gemini Tasks', ecosystem: 'google' },
   ui: { label: 'Pluggable UI Pages', ecosystem: 'shared' },
 };
 

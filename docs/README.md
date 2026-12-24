@@ -32,6 +32,7 @@ from elsewhere); this page is the navigation layer.
 - [gemini-web-routes.md](./gemini-web-routes.md) — Gemini Web (`gemini.google.com`) multi-account registry, via-Chrome JS bridge, direct Core-side CDP REST routes, `gemini_web_query`/`gemini_web_mutate` MCP tools, and `/gemini` Web UI
 - [antigravity-sessions.md](./antigravity-sessions.md) — local Antigravity Desktop/CLI session reader, `/antigravity-sessions` REST API, and `antigravity_list_sessions` / `antigravity_get_session` MCP tools
 - [gemini-autonomy-workflow.md](./gemini-autonomy-workflow.md) — starter prompt, Windows/Linux host-execution cheat-sheet, and end-to-end engineering workflow for Gemini chat (`gemini` MCP profile)
+- [gemini-tasks.md](./gemini-tasks.md) — cross-Gemini & Antigravity execution task system (`gemini-tasks` dataset, `gt_*` IDs, write-own-only `ownerToken` isolation, dependency DAG, quota-aware scheduler, silent-task summarization, `/gemini-tasks` Web UI)
 - [workspace-tools.md](./workspace-tools.md) — non-Claude cross-platform workspace tools (`shell_exec`, `fs_write`, `fs_edit`, `fs_grep`, `git_query`, `git_mutate`, `http_probe`, `web_check`) and `/workspace/*` REST API
 - [github-routes.md](./github-routes.md) — GitHub integration routes
 - [colab-routes.md](./colab-routes.md) — Google Colab CLI (`colab_query`, `colab_mutate`) and multi-account Colab Web CDP bridge (`/colab-web/*`, `colab_web_query`, `colab_web_mutate` with runtime switching & SSH setup), `/colab` Web UI, and `lm-assist colab` CLI

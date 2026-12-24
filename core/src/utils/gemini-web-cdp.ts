@@ -194,6 +194,10 @@ export interface GeminiCdpSendOptions {
   prompt: string;
   /** Optional `@` mention chip names (e.g. `['Lm Assist']`) inserted via the `@` popup before `prompt`. */
   mentions?: string[];
+  /** When true and `mentions` is non-empty, fail closed with `CONNECTOR_MENTION_FAILED` if any mention fails to attach. */
+  requireMentions?: boolean;
+  /** When false, return immediately after submit + best-effort `convId` discovery without waiting for the full reply. */
+  waitForReply?: boolean;
   model?: string;
   thinkingLevel?: string | number;
   tool?: string;
@@ -221,6 +225,8 @@ export interface GeminiCdpSendResult {
   modelSwitch: unknown;
   toolSelect: unknown;
   mentionsApplied?: Array<{ name: string; matched: string | null; ok: boolean }>;
+  submitted?: boolean;
+  waitForReply?: boolean;
   thinking?: string;
   steps?: GeminiTaskStep[];
   url: string;
@@ -707,6 +713,16 @@ export async function geminiWebCdpSend(
         }
       }
 
+      if (opts.requireMentions === true && mentionsApplied.some((m) => !m.ok)) {
+        const failed = mentionsApplied.filter((m) => !m.ok).map((m) => m.name);
+        return {
+          ok: false,
+          code: 'CONNECTOR_MENTION_FAILED',
+          message: `Failed to attach required @ mention connector(s): ${failed.join(', ')}`,
+          data: { mentionsApplied },
+        };
+      }
+
       // Append prompt text AFTER the inserted inline-chip spans (NO selectAll!).
       const appendEval = await evalInTab(port, tab.id, {
         expression: `(async () => {
@@ -881,6 +897,87 @@ export async function geminiWebCdpSend(
     };
   } finally {
     sess.close();
+  }
+
+  // Non-blocking launch mode: poll briefly ONLY for minted convId/respId, rename best-effort,
+  // and return immediately so `withPortLock(port)` releases in seconds.
+  if (opts.waitForReply === false) {
+    let quickConvId: string | null = cid;
+    let quickRespId: string | null = null;
+    let quickUrl = tab.url;
+    const quickDeadline = Date.now() + Math.min(timeoutMs, 15_000);
+    while (Date.now() < quickDeadline && !quickConvId) {
+      await sleep(600);
+      const qev = await evalInTab(port, tab.id, {
+        expression: `(() => {
+          const resps = Array.from(document.querySelectorAll('model-response'));
+          const last = resps.length ? resps[resps.length - 1] : null;
+          let convId = null;
+          let respId = null;
+          if (last) {
+            const rc = last.querySelector('[jslog*="BardVeMetadataKey"]') || last;
+            const jslog = rc && rc.getAttribute ? (rc.getAttribute('jslog') || '') : '';
+            const jm = jslog.match(/BardVeMetadataKey:([A-Za-z0-9+/=_-]+)/);
+            if (jm) {
+              try {
+                const decoded = JSON.parse(atob(jm[1].replace(/-/g, '+').replace(/_/g, '/')));
+                if (Array.isArray(decoded) && Array.isArray(decoded[0])) {
+                  if (typeof decoded[0][0] === 'string' && decoded[0][0].startsWith('r_')) respId = decoded[0][0];
+                  if (typeof decoded[0][1] === 'string' && decoded[0][1].startsWith('c_')) convId = decoded[0][1];
+                }
+              } catch {}
+            }
+          }
+          if (!convId) {
+            const pm = location.pathname.match(/\\/app\\/([a-f0-9]{8,32})/i);
+            if (pm) convId = 'c_' + pm[1].toLowerCase();
+          }
+          return { url: location.href, convId, respId };
+        })()`,
+        timeoutMs: 4000,
+      });
+      if (qev.ok && qev.result && typeof qev.result === 'object') {
+        const qr = qev.result as { url?: string; convId?: string | null; respId?: string | null };
+        if (qr.url) quickUrl = qr.url;
+        if (qr.convId) quickConvId = qr.convId;
+        if (qr.respId) quickRespId = qr.respId;
+      }
+    }
+    let quickRenamed = false;
+    const quickTitle = typeof opts.title === 'string' ? opts.title.trim() : '';
+    if (quickTitle && !cid && quickConvId) {
+      try {
+        const renEv = await evalInTab(port, tab.id, {
+          expression: snippetRenameConversation(quickConvId, quickTitle).snippet,
+          timeoutMs: 8_000,
+        });
+        if (renEv.ok && (renEv.result as { ok?: boolean } | null)?.ok !== false) {
+          quickRenamed = true;
+          updateCachedGeminiConversationTitle(cacheMeta.accountKey, quickConvId, quickTitle);
+        }
+      } catch { /* best-effort rename */ }
+    }
+    return {
+      ok: true,
+      conversationId: quickConvId,
+      bareId: quickConvId ? quickConvId.slice(2) : null,
+      responseId: quickRespId,
+      account: cacheMeta.profile,
+      port,
+      renamed: quickRenamed,
+      submitted: true,
+      waitForReply: false,
+      text: '',
+      turns: [],
+      attachments: [],
+      domMedia: { imgs: [], videos: [] },
+      modeSwitch,
+      modelSwitch,
+      toolSelect,
+      ...(mentionsApplied.length > 0 ? { mentionsApplied } : {}),
+      url: quickUrl,
+      timedOut: false,
+    };
   }
 
   // Poll for response completion (text or media).
@@ -1952,6 +2049,8 @@ export async function geminiWebCdpAction(
       const mode = modeRaw ? resolveGeminiMode(modeRaw) ?? undefined : undefined;
       if (modeRaw && !mode) return { ok: false, code: 'INVALID_MODE', message: 'mode must be "chat" or "task"' };
       const mentions = Array.isArray(params.mentions) ? params.mentions.map((m) => String(m)) : undefined;
+      const requireMentions = params.requireMentions === true || params.requireMentions === 'true';
+      const waitForReply = params.waitForReply === false || params.waitForReply === 'false' ? false : undefined;
       const res = await geminiWebCdpSend({
         port,
         account: cacheMeta.profile ?? undefined,
@@ -1961,6 +2060,8 @@ export async function geminiWebCdpAction(
         title: optStr('title'),
         prompt: str('prompt'),
         mentions,
+        ...(requireMentions ? { requireMentions: true } : {}),
+        ...(waitForReply === false ? { waitForReply: false } : {}),
         model: optStr('model'),
         thinkingLevel:
           typeof params.thinkingLevel === 'string' || typeof params.thinkingLevel === 'number'
@@ -1994,8 +2095,11 @@ export async function geminiWebCdpAction(
         port,
         createNew: true,
         mode,
+        title: optStr('title'),
         prompt,
         mentions,
+        ...(params.requireMentions === true || params.requireMentions === 'true' ? { requireMentions: true } : {}),
+        ...(params.waitForReply === false || params.waitForReply === 'false' ? { waitForReply: false } : {}),
         model: optStr('model'),
         thinkingLevel:
           typeof params.thinkingLevel === 'string' || typeof params.thinkingLevel === 'number'

@@ -1,0 +1,102 @@
+import { describe, it, expect, vi } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { GeminiTasksPage } from '../GeminiTasksPage';
+
+vi.mock('@/hooks/useGeminiTasks', () => ({
+  useGeminiTasksOverview: () => ({
+    tasks: {
+      items: [
+        {
+          id: 'gt_aaa1',
+          rev: 1,
+          title: 'Active Gemini task',
+          status: 'running',
+          priority: 'high',
+          ready: false,
+          project: 'lm-assist',
+          repo: 'langmartai/lm-assist',
+          branch: 'main',
+          targetNode: '',
+          targetRuntime: 'gemini-task',
+          preferredAccount: '',
+          geminiMode: 'task',
+          connectorMention: 'Lm Assist',
+          backlogId: '',
+          parallelGroup: 'p1',
+          exclusiveKey: '',
+          tags: [],
+          assignment: { runtime: 'gemini-task', account: 'alice', claimedAt: Date.now(), dispatchedBy: 'scheduler' },
+          phase: 'coding',
+          progressPct: 40,
+          summaryExcerpt: 'Editing routes',
+          hasHandoff: false,
+          blockedByCount: 0,
+          blockedByIds: [],
+          exclusiveConflict: null,
+          dependenciesCount: 0,
+          dependentsCount: 1,
+          lastSelfReportAt: Date.now(),
+          lastSummaryAt: Date.now(),
+          lastSummarySource: 'self-report',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          removed: false,
+        },
+      ],
+      counts: { shown: 1, total: 1, removed: 0, pending: 0, ready: 0, blocked: 0, running: 1, waiting: 0, completed: 0, failed: 0 },
+    },
+    graph: { nodes: [], edges: [] },
+    capacity: {
+      gemini: [
+        {
+          runtime: 'gemini',
+          profile: 'alice',
+          email: null,
+          label: null,
+          node: 'win1',
+          hostname: 'win1',
+          port: 9225,
+          isDefault: true,
+          enabled: true,
+          loggedIn: true,
+          activeTaskCount: 1,
+          activeTaskIds: ['gt_aaa1'],
+          headroomPct: 72,
+          usageKnown: true,
+          eligible: false,
+          reasons: ['at-concurrency-limit (1/1)'],
+          usage: { subscriptionTier: null, fiveHourlyUsedPct: 28, weeklyUsedPct: 12, dailyUsedPct: null, lastUpdated: null },
+        },
+      ],
+      antigravityWeb: [],
+      totals: { geminiAccounts: 1, geminiEligible: 0, antigravityAccounts: 0, antigravityEligible: 0, activeTasks: 1, readyPendingTasks: 0 },
+    },
+    sessions: [],
+    schedulerJob: { id: 'gemini-task-scheduler', enabled: false, intervalMinutes: 3, config: { dryRun: true }, lastRunAt: null, lastResult: null, lastStatus: null },
+    loading: false,
+    error: null,
+    refresh: async () => {},
+  }),
+  useGeminiTaskDetail: () => ({ item: null, loading: false, error: null }),
+  useGeminiTaskActions: () => ({
+    create: async () => ({ item: { id: 'gt_new' } }),
+    rawUpdate: async () => ({}),
+    link: async () => ({}),
+    unlink: async () => ({}),
+    remove: async () => ({}),
+    runScheduler: async () => ({ outcome: { result: 'ok' } }),
+    updateSchedulerJob: async () => ({}),
+  }),
+}));
+
+describe('GeminiTasksPage render', () => {
+  it('renders header, scheduler strip, account headroom chip, and active task card', () => {
+    const html = renderToStaticMarkup(createElement(GeminiTasksPage));
+    expect(html).toContain('Gemini &amp; Antigravity Execution Tasks');
+    expect(html).toContain('Scheduler: OFF');
+    expect(html).toContain('alice');
+    expect(html).toContain('72% free');
+    expect(html).toContain('Active Gemini task');
+  });
+});

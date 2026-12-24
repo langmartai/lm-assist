@@ -262,6 +262,13 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   // gemini web direct CDP bridge
   gemini_web_query: 'read',
   gemini_web_mutate: 'write',
+  // cross-Gemini & Antigravity execution tasks
+  gemini_task_list: 'read',
+  gemini_task_get: 'read',
+  gemini_task_create: 'write',
+  gemini_task_claim: 'write',
+  gemini_task_report: 'write',
+  gemini_task_manage: 'admin',
   // ccr — Claude Code remote support
   cc_sessions: 'read',
   ccr_preflight: 'read',

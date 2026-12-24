@@ -717,6 +717,8 @@ export function createGeminiWebRoutes(_ctx: RouteContext): RouteHandler[] {
           title,
           prompt: typeof b.prompt === 'string' ? b.prompt : '',
           mentions,
+          ...(b.requireMentions === true ? { requireMentions: true } : {}),
+          ...(b.waitForReply === false ? { waitForReply: false } : {}),
           model: typeof b.model === 'string' ? b.model : undefined,
           thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
           tool: typeof b.tool === 'string' ? b.tool : undefined,

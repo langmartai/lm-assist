@@ -42,6 +42,7 @@ export const TOPIC_TOOLS: Record<string, string[]> = {
   vm: ['vm_status', 'vm_create', 'vm_power', 'vm_snapshot', 'vm_delete'],
   antigravity: ['antigravity_list_sessions', 'antigravity_get_session', 'antigravity_search_sessions', 'antigravity_web_query', 'antigravity_web_mutate'],
   'gemini-web': ['gemini_web_query', 'gemini_web_mutate'],
+  'gemini-tasks': ['gemini_task_list', 'gemini_task_get', 'gemini_task_create', 'gemini_task_claim', 'gemini_task_report', 'gemini_task_manage'],
   'host-execution': ['shell_exec', 'fs_write', 'fs_edit', 'fs_grep', 'git_query', 'git_mutate', 'http_probe', 'web_check'],
   backlog: ['backlog_list', 'backlog_get', 'backlog_create', 'backlog_update', 'backlog_link', 'backlog_unlink', 'backlog_review', 'backlog_discuss', 'backlog_remove', 'backlog_graph'],
   desktop: ['desktop_status', 'desktop_windows', 'desktop_screenshot', 'desktop_window', 'desktop_input', 'desktop_clipboard', 'desktop_process', 'desktop_wait_for', 'desktop_find_text', 'desktop_click_text'],

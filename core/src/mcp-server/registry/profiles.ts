@@ -84,16 +84,17 @@ export const PROFILE_DEFINITIONS: Record<string, ProfileDefinition> = {
   },
   gemini: {
     description:
-      'Non-Claude workspace for Gemini & Antigravity (110 tools): orientation (bootstrap/guide/mcp_profile/session_status), ' +
+      'Non-Claude workspace for Gemini & Antigravity (118 tools): orientation (bootstrap/guide/mcp_profile/session_status), ' +
       'list_projects (sessions + local git/GitHub repos), antigravity local session reader/search, workspace ' +
-      '(shell_exec, fs_write/edit/grep, git_query/mutate, http_probe, web_check), gemini-web (gemini_web_query/mutate), backlog, files/transfer, fleet, clusters, data, ' +
+      '(shell_exec, fs_write/edit/grep, git_query/mutate, http_probe, web_check), gemini-web (gemini_web_query/mutate), ' +
+      'gemini-tasks (active/pending cross-conversation execution task queue, DAG & scheduler), backlog, files/transfer, fleet, clusters, data, ' +
       'generic terminals (terminal_list/capture/send/open_tab, windows_terminal_launch), machine-access, ' +
       'GitHub, Colab (CLI + Web CDP), desktop, elevated, VM (Hyper-V/KVM), Docker containers. ' +
       'Excludes Claude Code session/terminal tools (/terminal/cc*, search/detail/feedback), browser_task (claude --chrome), ' +
       'agent executions, memory (Claude memory/rules), ccr, claudeai, auth, missions, workers, backup, connectors, ui, plugins.',
     selectors: [
       'bootstrap', 'guide', 'mcp_profile', 'session_status',
-      'list_projects', 'antigravity', 'workspace', 'gemini-web', 'backlog', 'transfer',
+      'list_projects', 'antigravity', 'workspace', 'gemini-web', 'gemini-tasks', 'backlog', 'transfer',
       'fleet', 'cluster', 'data',
       'terminal_list', 'terminal_capture', 'terminal_send', 'terminal_open_tab', 'windows_terminal_launch',
       'machine-access', 'github', 'colab', 'desktop', 'elevated', 'vm', 'container',

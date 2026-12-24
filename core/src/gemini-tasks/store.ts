@@ -1,0 +1,739 @@
+/**
+ * Fleet-synced store for the Cross-Gemini & Antigravity Execution Task System
+ * (dataset `gemini-tasks`) — fourth instantiation of `createOverlayDocStore`.
+ *
+ * Enforces:
+ *  - Reads NEVER create the dataset (prevents fleet split-brain).
+ *  - Writes are origin-anchored at the routes layer.
+ *  - Create is idempotent on `requestId` or exact normalized title+prompt within 10 min.
+ *  - Strict owner-token write isolation on `reportGeminiTask` (throws `OWNER_MISMATCH`).
+ *  - Privileged raw writes via `rawUpdateGeminiTask` for the scheduler/operator only.
+ */
+import {
+  DEFAULT_CONNECTOR_MENTION,
+  GEMINI_TASKS_DATASET,
+  GEMINI_TASKS_HISTORY_CAP,
+  MAX_UPDATE_NOTE_CHARS,
+  MAX_UPDATES,
+  appendCapped,
+  compareTasksByPriority,
+  computeTaskReadiness,
+  countOf,
+  detectDependencyCycle,
+  findIdempotentMatch,
+  findPossibleDuplicates,
+  genGeminiTaskId,
+  hashOwnerToken,
+  jsonEq,
+  mintOwnerToken,
+  normalizeTitleKey,
+  presenceOf,
+  refuseSelfDependencies,
+  validateAssignment,
+  validateDependencies,
+  validateDescription,
+  validateGeminiMode,
+  validateGeminiTaskId,
+  validateHandoff,
+  validateNullableTimestamp,
+  validatePriority,
+  validateProgressPct,
+  validatePrompt,
+  validateRemoved,
+  validateRequestIdField,
+  validateShortString,
+  validateStatus,
+  validateStringList,
+  validateSummary,
+  validateSummarySource,
+  validateTags,
+  validateTargetRuntime,
+  validateTitle,
+  validateUpdates,
+  verifyOwnerToken,
+  type GeminiTaskAssignment,
+  type GeminiTaskDep,
+  type GeminiTaskDoc,
+  type GeminiTaskMode,
+  type GeminiTaskRuntime,
+  type GeminiTaskState,
+  type GeminiTaskStatus,
+  type GeminiTaskUpdate,
+  type GeminiTaskUpdateSource,
+} from './model';
+import { lenOf, type OverlayDocPort } from '../mcp-server/registry/doc-model';
+import { createOverlayDocStore } from '../mcp-server/registry/doc-store';
+import type { MissionActor } from '../mission/mission-model';
+
+export { GEMINI_TASKS_DATASET };
+
+export type GeminiTasksPort = OverlayDocPort<GeminiTaskState>;
+
+function throwCoded(code: string, message: string, data?: unknown): never {
+  const e = new Error(message) as Error & { code: string; data?: unknown };
+  e.code = code;
+  if (data !== undefined) e.data = data;
+  throw e;
+}
+
+const geminiTasksStore = createOverlayDocStore<GeminiTaskState>({
+  dataset: GEMINI_TASKS_DATASET,
+  datasetTitle: 'Cross-Gemini & Antigravity execution tasks',
+  label: 'gemini-tasks',
+  historyCap: GEMINI_TASKS_HISTORY_CAP,
+  validateName: validateGeminiTaskId,
+  fields: [
+    { key: 'title', defaultValue: '', validate: validateTitle },
+    { key: 'prompt', defaultValue: '', validate: validatePrompt, summarize: (v) => lenOf(v as string) },
+    { key: 'description', defaultValue: '', validate: validateDescription, summarize: (v) => lenOf(v as string) },
+    { key: 'status', defaultValue: 'pending', validate: validateStatus },
+    { key: 'priority', defaultValue: 'med', validate: validatePriority },
+    { key: 'tags', defaultValue: [], validate: validateTags, equals: jsonEq, summarize: countOf },
+    { key: 'project', defaultValue: '', validate: validateShortString('project', 300) },
+    { key: 'repo', defaultValue: '', validate: validateShortString('repo', 300) },
+    { key: 'branch', defaultValue: '', validate: validateShortString('branch', 200) },
+    { key: 'targetNode', defaultValue: '', validate: validateShortString('targetNode', 200) },
+    { key: 'targetRuntime', defaultValue: 'any', validate: validateTargetRuntime },
+    { key: 'preferredAccount', defaultValue: '', validate: validateShortString('preferredAccount', 200) },
+    { key: 'geminiMode', defaultValue: 'task', validate: validateGeminiMode },
+    { key: 'model', defaultValue: '', validate: validateShortString('model', 200) },
+    { key: 'thinkingLevel', defaultValue: '', validate: validateShortString('thinkingLevel', 80) },
+    { key: 'connectorMention', defaultValue: DEFAULT_CONNECTOR_MENTION, validate: validateShortString('connectorMention', 120) },
+    { key: 'backlogId', defaultValue: '', validate: validateShortString('backlogId', 64) },
+    { key: 'parallelGroup', defaultValue: '', validate: validateShortString('parallelGroup', 120) },
+    { key: 'exclusiveKey', defaultValue: '', validate: validateShortString('exclusiveKey', 120) },
+    { key: 'dependencies', defaultValue: [], validate: validateDependencies, equals: jsonEq, summarize: countOf },
+    { key: 'assignment', defaultValue: null, validate: validateAssignment, equals: jsonEq, summarize: presenceOf },
+    { key: 'phase', defaultValue: '', validate: validateShortString('phase', 200) },
+    { key: 'progressPct', defaultValue: null, validate: validateProgressPct },
+    { key: 'summary', defaultValue: '', validate: validateSummary, summarize: (v) => lenOf(v as string) },
+    { key: 'handoff', defaultValue: '', validate: validateHandoff, summarize: (v) => lenOf(v as string) },
+    { key: 'artifacts', defaultValue: [], validate: validateStringList('artifacts'), equals: jsonEq, summarize: countOf },
+    { key: 'commits', defaultValue: [], validate: validateStringList('commits'), equals: jsonEq, summarize: countOf },
+    { key: 'filesChanged', defaultValue: [], validate: validateStringList('filesChanged'), equals: jsonEq, summarize: countOf },
+    { key: 'blockers', defaultValue: [], validate: validateStringList('blockers'), equals: jsonEq, summarize: countOf },
+    { key: 'nextSteps', defaultValue: [], validate: validateStringList('nextSteps'), equals: jsonEq, summarize: countOf },
+    { key: 'lastSelfReportAt', defaultValue: null, validate: validateNullableTimestamp('lastSelfReportAt') },
+    { key: 'lastSummaryAt', defaultValue: null, validate: validateNullableTimestamp('lastSummaryAt') },
+    { key: 'lastSummarySource', defaultValue: 'none', validate: validateSummarySource },
+    { key: 'updates', defaultValue: [], validate: validateUpdates, equals: jsonEq, summarize: countOf },
+    { key: 'removed', defaultValue: false, validate: validateRemoved },
+    { key: 'requestId', defaultValue: '', validate: validateRequestIdField },
+  ],
+  refuseWrite: refuseSelfDependencies,
+});
+
+export async function getGeminiTaskDoc(id: string, port?: GeminiTasksPort): Promise<GeminiTaskDoc | null> {
+  return geminiTasksStore.get(id, port);
+}
+
+export async function listGeminiTaskDocs(port?: GeminiTasksPort): Promise<GeminiTaskDoc[]> {
+  return geminiTasksStore.list(port);
+}
+
+const createLocks = new Map<string, Promise<unknown>>();
+function withCreateLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = createLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => undefined);
+  createLocks.set(key, tail);
+  void tail.finally(() => {
+    if (createLocks.get(key) === tail) createLocks.delete(key);
+  });
+  return run;
+}
+
+export interface ClaimInfo {
+  runtime: GeminiTaskRuntime;
+  account?: string | null;
+  node?: string | null;
+  conversationId?: string | null;
+  sessionId?: string | null;
+  mode?: GeminiTaskMode | null;
+  url?: string | null;
+  dispatchedBy?: 'scheduler' | 'user' | 'self';
+  allowBlocked?: boolean;
+  note?: string;
+}
+
+export interface GeminiTaskCreateResult {
+  doc: GeminiTaskDoc;
+  changed: boolean;
+  ownerToken?: string;
+  idempotent?: { reason: 'requestId' | 'exact-repeat' };
+  possibleDuplicates?: Array<{ id: string; title: string; score: number }>;
+}
+
+function validateDepTargetsAndCycles(
+  docs: readonly GeminiTaskDoc[],
+  fromId: string,
+  deps: readonly GeminiTaskDep[],
+): void {
+  const known = new Set(docs.filter((d) => !d.removed).map((d) => d.name));
+  for (const dep of deps) {
+    if (dep.taskId === fromId) {
+      throwCoded('SELF_DEPENDENCY', `task ${fromId} cannot depend on itself`);
+    }
+    if (!known.has(dep.taskId)) {
+      throwCoded('DEPENDENCY_NOT_FOUND', `dependency target "${dep.taskId}" does not exist (or is removed)`);
+    }
+  }
+  const cycle = detectDependencyCycle(docs, fromId, deps);
+  if (cycle) {
+    throwCoded('CYCLE_DETECTED', `dependency cycle detected: ${cycle.join(' -> ')}`, { cycle });
+  }
+}
+
+export async function createGeminiTask(
+  fields: Partial<GeminiTaskState> & { title: string; prompt: string },
+  actor: MissionActor,
+  opts: { claim?: ClaimInfo } = {},
+  port?: GeminiTasksPort,
+  idGen: () => string = genGeminiTaskId,
+  tokenGen: () => string = mintOwnerToken,
+  now: number = Date.now(),
+): Promise<GeminiTaskCreateResult> {
+  const vt = validateTitle(fields.title);
+  if (!vt.ok) throwCoded(vt.code, vt.message);
+  const vp = validatePrompt(fields.prompt);
+  if (!vp.ok) throwCoded(vp.code, vp.message);
+
+  const requestId = typeof fields.requestId === 'string' ? fields.requestId : '';
+  const lockKey = requestId ? `rid:${requestId}` : `title:${normalizeTitleKey(fields.title)}`;
+
+  return withCreateLock(lockKey, async () => {
+    const docs = await listGeminiTaskDocs(port);
+    const hit = findIdempotentMatch(docs, { requestId, title: fields.title, prompt: fields.prompt, now });
+    if (hit) {
+      return { doc: hit.doc, changed: false, idempotent: { reason: hit.reason } };
+    }
+
+    const dups = findPossibleDuplicates(docs, fields.title);
+    const id = idGen();
+    const deps = Array.isArray(fields.dependencies) ? fields.dependencies : [];
+    if (deps.length > 0) {
+      validateDepTargetsAndCycles(docs, id, deps);
+    }
+
+    let mintedToken: string | undefined;
+    const r = await geminiTasksStore.mutate(
+      id,
+      (prev) => {
+        if (prev) throwCoded('ID_COLLISION', `task id ${id} already exists — retry the create`);
+        const initial: Partial<GeminiTaskState> = {
+          ...fields,
+          dependencies: deps,
+          status: fields.status ?? 'pending',
+          connectorMention: fields.connectorMention ?? DEFAULT_CONNECTOR_MENTION,
+          ...(requestId ? { requestId } : {}),
+        };
+        if (opts.claim) {
+          mintedToken = tokenGen();
+          const c = opts.claim;
+          initial.status = 'running';
+          initial.assignment = {
+            runtime: c.runtime,
+            account: c.account ?? null,
+            node: c.node ?? null,
+            conversationId: c.conversationId ?? null,
+            sessionId: c.sessionId ?? null,
+            mode: c.mode ?? (fields.geminiMode ?? 'task'),
+            url: c.url ?? null,
+            claimedAt: now,
+            dispatchedAt: c.conversationId || c.sessionId ? now : null,
+            dispatchedBy: c.dispatchedBy ?? 'user',
+            ownerTokenHash: hashOwnerToken(mintedToken),
+          };
+          initial.updates = [
+            {
+              at: now,
+              source: c.dispatchedBy === 'scheduler' ? 'scheduler-dispatch' : 'claim',
+              by: actor.id || actor.kind,
+              status: 'running',
+              ...(c.note ? { note: c.note.slice(0, MAX_UPDATE_NOTE_CHARS) } : {}),
+            },
+          ];
+        }
+        return initial;
+      },
+      actor,
+      port,
+    );
+
+    return {
+      doc: r.doc as GeminiTaskDoc,
+      changed: r.changed,
+      ...(mintedToken ? { ownerToken: mintedToken } : {}),
+      ...(dups.length ? { possibleDuplicates: dups } : {}),
+    };
+  });
+}
+
+export async function claimGeminiTask(
+  id: string,
+  claimInfo: ClaimInfo,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+  tokenGen: () => string = mintOwnerToken,
+  now: number = Date.now(),
+): Promise<{ doc: GeminiTaskDoc; ownerToken: string; readiness: ReturnType<typeof computeTaskReadiness> }> {
+  const allDocs = await listGeminiTaskDocs(port);
+  let mintedToken = '';
+  let capturedReadiness!: ReturnType<typeof computeTaskReadiness>;
+
+  const r = await geminiTasksStore.mutate(
+    id,
+    (prev) => {
+      if (!prev) throwCoded('NOT_FOUND', `no task "${id}"`);
+      if (prev.removed) throwCoded('TASK_REMOVED', `task "${id}" is removed`);
+      if (prev.status === 'running' || prev.status === 'waiting_for_user') {
+        throwCoded('ALREADY_ASSIGNED', `task "${id}" is already ${prev.status} (assigned to ${prev.assignment?.runtime ?? 'unknown'})`);
+      }
+      if (prev.status !== 'pending') {
+        throwCoded('INVALID_STATE', `task "${id}" cannot be claimed from status "${prev.status}" (must be "pending")`);
+      }
+      const readiness = computeTaskReadiness(prev, allDocs);
+      capturedReadiness = readiness;
+      if (!claimInfo.allowBlocked) {
+        if (readiness.blockedBy.length > 0) {
+          const list = readiness.blockedBy.map((b) => `${b.taskId} (${b.status})`).join(', ');
+          throwCoded('DEPENDENCIES_UNMET', `task "${id}" is blocked by unmet dependencies: ${list}`, {
+            blockedBy: readiness.blockedBy,
+          });
+        }
+        if (readiness.exclusiveConflict) {
+          throwCoded(
+            'EXCLUSIVE_CONFLICT',
+            `task "${id}" shares exclusiveKey "${prev.exclusiveKey}" with active task ${readiness.exclusiveConflict.taskId} (${readiness.exclusiveConflict.status})`,
+            { conflict: readiness.exclusiveConflict },
+          );
+        }
+      }
+
+      mintedToken = tokenGen();
+      const assignment: GeminiTaskAssignment = {
+        runtime: claimInfo.runtime,
+        account: claimInfo.account ?? null,
+        node: claimInfo.node ?? null,
+        conversationId: claimInfo.conversationId ?? null,
+        sessionId: claimInfo.sessionId ?? null,
+        mode: claimInfo.mode ?? prev.geminiMode,
+        url: claimInfo.url ?? null,
+        claimedAt: now,
+        dispatchedAt: claimInfo.conversationId || claimInfo.sessionId ? now : null,
+        dispatchedBy: claimInfo.dispatchedBy ?? 'user',
+        ownerTokenHash: hashOwnerToken(mintedToken),
+      };
+      const update: GeminiTaskUpdate = {
+        at: now,
+        source: claimInfo.dispatchedBy === 'scheduler' ? 'scheduler-dispatch' : 'claim',
+        by: actor.id || actor.kind,
+        status: 'running',
+        note: (claimInfo.note || `claimed by ${claimInfo.runtime}${claimInfo.account ? ` (${claimInfo.account})` : ''}`).slice(
+          0,
+          MAX_UPDATE_NOTE_CHARS,
+        ),
+      };
+      return {
+        status: 'running',
+        assignment,
+        updates: appendCapped(prev.updates, update, MAX_UPDATES),
+      };
+    },
+    actor,
+    port,
+  );
+
+  return { doc: r.doc as GeminiTaskDoc, ownerToken: mintedToken, readiness: capturedReadiness };
+}
+
+export interface PickNextFilter {
+  project?: string;
+  repo?: string;
+  targetNode?: string;
+  runtime?: GeminiTaskRuntime;
+  tag?: string;
+}
+
+export async function pickAndClaimNextTask(
+  filter: PickNextFilter,
+  claimInfo: ClaimInfo,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+  tokenGen: () => string = mintOwnerToken,
+  now: number = Date.now(),
+): Promise<{ doc: GeminiTaskDoc; ownerToken: string; readiness: ReturnType<typeof computeTaskReadiness> }> {
+  const allDocs = await listGeminiTaskDocs(port);
+  const candidates = allDocs
+    .filter((d) => !d.removed && d.status === 'pending')
+    .filter((d) => !filter.project || d.project.toLowerCase().includes(filter.project.toLowerCase()))
+    .filter((d) => !filter.repo || d.repo.toLowerCase().includes(filter.repo.toLowerCase()))
+    .filter((d) => !filter.targetNode || !d.targetNode || d.targetNode.toLowerCase() === filter.targetNode.toLowerCase())
+    .filter((d) => !filter.runtime || d.targetRuntime === 'any' || d.targetRuntime === filter.runtime)
+    .filter((d) => !filter.tag || d.tags.includes(filter.tag.toLowerCase()))
+    .filter((d) => computeTaskReadiness(d, allDocs).ready)
+    .sort(compareTasksByPriority);
+
+  if (candidates.length === 0) {
+    throwCoded('NO_READY_TASK', 'no unblocked pending task matches the requested criteria');
+  }
+
+  let lastErr: unknown = null;
+  for (const cand of candidates) {
+    try {
+      return await claimGeminiTask(cand.name, claimInfo, actor, port, tokenGen, now);
+    } catch (e) {
+      const code = (e as { code?: string }).code;
+      if (code === 'ALREADY_ASSIGNED' || code === 'EXCLUSIVE_CONFLICT' || code === 'DEPENDENCIES_UNMET') {
+        lastErr = e;
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw lastErr ?? new Error('no ready task could be claimed');
+}
+
+export interface TaskSelfReport {
+  status?: GeminiTaskStatus;
+  phase?: string;
+  progressPct?: number | null;
+  summary?: string;
+  handoff?: string;
+  note?: string;
+  artifacts?: string[];
+  commits?: string[];
+  filesChanged?: string[];
+  blockers?: string[];
+  nextSteps?: string[];
+  conversationId?: string | null;
+  sessionId?: string | null;
+  account?: string | null;
+  node?: string | null;
+  url?: string | null;
+  mode?: GeminiTaskMode | null;
+}
+
+/**
+ * STRICT WRITE-OWN-ONLY self-report.
+ * Requires the exact `ownerToken` returned when this task was claimed.
+ * Never allows writing to another task's record.
+ */
+export async function reportGeminiTask(
+  id: string,
+  ownerToken: unknown,
+  report: TaskSelfReport,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+  now: number = Date.now(),
+): Promise<{ doc: GeminiTaskDoc; changed: boolean }> {
+  const r = await geminiTasksStore.mutate(
+    id,
+    (prev) => {
+      if (!prev) throwCoded('NOT_FOUND', `no task "${id}"`);
+      if (prev.removed) throwCoded('TASK_REMOVED', `task "${id}" is removed`);
+      if (!prev.assignment || !verifyOwnerToken(ownerToken, prev.assignment.ownerTokenHash)) {
+        throwCoded(
+          'OWNER_MISMATCH',
+          'Tasks may only write to their own task record with their matching ownerToken; read other tasks with gemini_task_get / gemini_task_list.',
+        );
+      }
+
+      const patch: Partial<GeminiTaskState> = {};
+      if (report.status !== undefined) patch.status = report.status;
+      if (report.phase !== undefined) patch.phase = report.phase;
+      if (report.progressPct !== undefined) patch.progressPct = report.progressPct;
+      if (report.summary !== undefined) patch.summary = report.summary;
+      if (report.handoff !== undefined) patch.handoff = report.handoff;
+      if (report.artifacts !== undefined) patch.artifacts = report.artifacts;
+      if (report.commits !== undefined) patch.commits = report.commits;
+      if (report.filesChanged !== undefined) patch.filesChanged = report.filesChanged;
+      if (report.blockers !== undefined) patch.blockers = report.blockers;
+      if (report.nextSteps !== undefined) patch.nextSteps = report.nextSteps;
+
+      const assignPatch: Partial<GeminiTaskAssignment> = {};
+      if (report.conversationId !== undefined) assignPatch.conversationId = report.conversationId;
+      if (report.sessionId !== undefined) assignPatch.sessionId = report.sessionId;
+      if (report.account !== undefined) assignPatch.account = report.account;
+      if (report.node !== undefined) assignPatch.node = report.node;
+      if (report.url !== undefined) assignPatch.url = report.url;
+      if (report.mode !== undefined) assignPatch.mode = report.mode;
+      if (Object.keys(assignPatch).length > 0) {
+        // Never allow self-report to overwrite ownerTokenHash.
+        patch.assignment = {
+          ...prev.assignment,
+          ...assignPatch,
+          ownerTokenHash: prev.assignment.ownerTokenHash,
+        };
+      }
+
+      patch.lastSelfReportAt = now;
+      if (
+        (report.summary !== undefined && report.summary.trim()) ||
+        (report.handoff !== undefined && report.handoff.trim()) ||
+        (report.note !== undefined && report.note.trim())
+      ) {
+        patch.lastSummaryAt = now;
+        patch.lastSummarySource = 'self-report';
+      }
+
+      const updateEntry: GeminiTaskUpdate = {
+        at: now,
+        source: 'self-report',
+        by: actor.id || prev.assignment.conversationId || prev.assignment.sessionId || actor.kind,
+        ...(report.status !== undefined ? { status: report.status } : {}),
+        ...(report.phase !== undefined ? { phase: report.phase } : {}),
+        ...(report.progressPct !== undefined ? { progressPct: report.progressPct } : {}),
+        ...(report.summary !== undefined ? { summary: report.summary.slice(0, 1000) } : {}),
+        ...(report.handoff !== undefined ? { handoff: report.handoff.slice(0, 1000) } : {}),
+        ...(report.note !== undefined ? { note: report.note.slice(0, MAX_UPDATE_NOTE_CHARS) } : {}),
+      };
+      patch.updates = appendCapped(prev.updates, updateEntry, MAX_UPDATES);
+      return patch;
+    },
+    actor,
+    port,
+  );
+
+  return { doc: r.doc as GeminiTaskDoc, changed: r.changed };
+}
+
+export interface RawTaskUpdateInput {
+  title?: string;
+  prompt?: string;
+  description?: string;
+  status?: GeminiTaskStatus;
+  priority?: GeminiTaskState['priority'];
+  tags?: string[];
+  project?: string;
+  repo?: string;
+  branch?: string;
+  targetNode?: string;
+  targetRuntime?: GeminiTaskState['targetRuntime'];
+  preferredAccount?: string;
+  geminiMode?: GeminiTaskMode;
+  model?: string;
+  thinkingLevel?: string;
+  connectorMention?: string;
+  backlogId?: string;
+  parallelGroup?: string;
+  exclusiveKey?: string;
+  dependencies?: GeminiTaskDep[];
+  phase?: string;
+  progressPct?: number | null;
+  summary?: string;
+  handoff?: string;
+  artifacts?: string[];
+  commits?: string[];
+  filesChanged?: string[];
+  blockers?: string[];
+  nextSteps?: string[];
+  removed?: boolean;
+  /** Clear current assignment and return task to `pending`. */
+  releaseToPending?: boolean;
+  /** Update existing assignment fields (never modifies ownerTokenHash unless mintNewOwnerToken is true). */
+  assignmentPatch?: Partial<Omit<GeminiTaskAssignment, 'ownerTokenHash'>>;
+  /** Replace/reassign the task with a fresh assignment and newly minted ownerToken. */
+  reassign?: ClaimInfo;
+  /** Explicit update entry to append. */
+  appendUpdate?: {
+    source: GeminiTaskUpdateSource;
+    by?: string;
+    status?: GeminiTaskStatus;
+    phase?: string;
+    progressPct?: number | null;
+    summary?: string;
+    handoff?: string;
+    note?: string;
+    summaryConvId?: string | null;
+  };
+}
+
+/**
+ * Privileged RAW write — reserved for the Scheduler and Operator/Admin API.
+ * Can update any task, release stranded assignments, reassign with a fresh
+ * `ownerToken`, or write `scheduler-summary` records on behalf of silent tasks.
+ */
+export async function rawUpdateGeminiTask(
+  id: string,
+  input: RawTaskUpdateInput,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+  tokenGen: () => string = mintOwnerToken,
+  now: number = Date.now(),
+): Promise<{ doc: GeminiTaskDoc; changed: boolean; ownerToken?: string }> {
+  const allDocs = input.dependencies !== undefined ? await listGeminiTaskDocs(port) : [];
+  if (input.dependencies !== undefined) {
+    validateDepTargetsAndCycles(allDocs, id, input.dependencies);
+  }
+
+  let mintedToken: string | undefined;
+  const r = await geminiTasksStore.mutate(
+    id,
+    (prev) => {
+      if (!prev) throwCoded('NOT_FOUND', `no task "${id}"`);
+      const patch: Partial<GeminiTaskState> = {};
+      const directKeys: Array<keyof RawTaskUpdateInput & keyof GeminiTaskState> = [
+        'title', 'prompt', 'description', 'status', 'priority', 'tags',
+        'project', 'repo', 'branch', 'targetNode', 'targetRuntime',
+        'preferredAccount', 'geminiMode', 'model', 'thinkingLevel',
+        'connectorMention', 'backlogId', 'parallelGroup', 'exclusiveKey',
+        'dependencies', 'phase', 'progressPct', 'summary', 'handoff',
+        'artifacts', 'commits', 'filesChanged', 'blockers', 'nextSteps', 'removed',
+      ];
+      for (const k of directKeys) {
+        if (input[k] !== undefined) {
+          (patch as Record<string, unknown>)[k] = input[k];
+        }
+      }
+
+      if (input.releaseToPending) {
+        patch.assignment = null;
+        if (input.status === undefined) patch.status = 'pending';
+      } else if (input.reassign) {
+        mintedToken = tokenGen();
+        const c = input.reassign;
+        patch.assignment = {
+          runtime: c.runtime,
+          account: c.account ?? null,
+          node: c.node ?? null,
+          conversationId: c.conversationId ?? null,
+          sessionId: c.sessionId ?? null,
+          mode: c.mode ?? prev.geminiMode,
+          url: c.url ?? null,
+          claimedAt: now,
+          dispatchedAt: c.conversationId || c.sessionId ? now : null,
+          dispatchedBy: c.dispatchedBy ?? 'scheduler',
+          ownerTokenHash: hashOwnerToken(mintedToken),
+        };
+        if (input.status === undefined) patch.status = 'running';
+      } else if (input.assignmentPatch && prev.assignment) {
+        patch.assignment = {
+          ...prev.assignment,
+          ...input.assignmentPatch,
+          ownerTokenHash: prev.assignment.ownerTokenHash,
+        };
+      }
+
+      if (input.appendUpdate) {
+        const u = input.appendUpdate;
+        const entry: GeminiTaskUpdate = {
+          at: now,
+          source: u.source,
+          by: u.by || actor.id || actor.kind,
+          ...(u.status !== undefined ? { status: u.status } : {}),
+          ...(u.phase !== undefined ? { phase: u.phase } : {}),
+          ...(u.progressPct !== undefined ? { progressPct: u.progressPct } : {}),
+          ...(u.summary !== undefined ? { summary: u.summary.slice(0, 1000) } : {}),
+          ...(u.handoff !== undefined ? { handoff: u.handoff.slice(0, 1000) } : {}),
+          ...(u.note !== undefined ? { note: u.note.slice(0, MAX_UPDATE_NOTE_CHARS) } : {}),
+          ...(u.summaryConvId !== undefined ? { summaryConvId: u.summaryConvId } : {}),
+        };
+        patch.updates = appendCapped(prev.updates, entry, MAX_UPDATES);
+        if (u.source === 'scheduler-summary') {
+          patch.lastSummaryAt = now;
+          patch.lastSummarySource = 'scheduler-summary';
+        } else if (u.source === 'operator' && (u.summary || u.handoff)) {
+          patch.lastSummaryAt = now;
+          patch.lastSummarySource = 'operator';
+        } else if (u.source === 'self-report') {
+          patch.lastSelfReportAt = now;
+          patch.lastSummaryAt = now;
+          patch.lastSummarySource = 'self-report';
+        }
+      }
+      return patch;
+    },
+    actor,
+    port,
+  );
+
+  return {
+    doc: r.doc as GeminiTaskDoc,
+    changed: r.changed,
+    ...(mintedToken ? { ownerToken: mintedToken } : {}),
+  };
+}
+
+export async function linkGeminiTaskDep(
+  id: string,
+  dep: GeminiTaskDep,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+): Promise<{ doc: GeminiTaskDoc; changed: boolean }> {
+  const allDocs = await listGeminiTaskDocs(port);
+  const target = allDocs.find((d) => d.name === dep.taskId && !d.removed);
+  if (!target) {
+    throwCoded('DEPENDENCY_NOT_FOUND', `dependency target "${dep.taskId}" does not exist (or is removed)`);
+  }
+  const r = await geminiTasksStore.mutate(
+    id,
+    (prev) => {
+      if (!prev) throwCoded('NOT_FOUND', `no task "${id}"`);
+      if (dep.taskId === id) throwCoded('SELF_DEPENDENCY', `task ${id} cannot depend on itself`);
+      const next = [...prev.dependencies];
+      const idx = next.findIndex((x) => x.taskId === dep.taskId);
+      if (idx >= 0) {
+        if (jsonEq(next[idx], dep)) return null;
+        next[idx] = dep;
+      } else {
+        next.push(dep);
+      }
+      const cycle = detectDependencyCycle(allDocs, id, next);
+      if (cycle) throwCoded('CYCLE_DETECTED', `dependency cycle detected: ${cycle.join(' -> ')}`, { cycle });
+      return { dependencies: next };
+    },
+    actor,
+    port,
+  );
+  return { doc: r.doc as GeminiTaskDoc, changed: r.changed };
+}
+
+export async function unlinkGeminiTaskDep(
+  id: string,
+  taskId: string,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+): Promise<{ doc: GeminiTaskDoc; changed: boolean }> {
+  const r = await geminiTasksStore.mutate(
+    id,
+    (prev) => {
+      if (!prev) throwCoded('NOT_FOUND', `no task "${id}"`);
+      const next = prev.dependencies.filter((d) => d.taskId !== taskId);
+      if (next.length === prev.dependencies.length) return null;
+      return { dependencies: next };
+    },
+    actor,
+    port,
+  );
+  return { doc: r.doc as GeminiTaskDoc, changed: r.changed };
+}
+
+export async function removeGeminiTask(
+  id: string,
+  restore: boolean,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+): Promise<{ doc: GeminiTaskDoc; changed: boolean }> {
+  const r = await geminiTasksStore.mutate(
+    id,
+    (prev) => {
+      if (!prev) throwCoded('NOT_FOUND', `no task "${id}"`);
+      const wantRemoved = !restore;
+      if (prev.removed === wantRemoved) return null;
+      return { removed: wantRemoved };
+    },
+    actor,
+    port,
+  );
+  return { doc: r.doc as GeminiTaskDoc, changed: r.changed };
+}
+
+export async function rollbackGeminiTask(
+  id: string,
+  toRev: number,
+  actor: MissionActor,
+  port?: GeminiTasksPort,
+): Promise<{ doc: GeminiTaskDoc } | { error: { code: string; message: string } }> {
+  return geminiTasksStore.rollback(id, toRev, actor, port);
+}

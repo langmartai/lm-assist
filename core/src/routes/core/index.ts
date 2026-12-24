@@ -38,6 +38,7 @@ import { createMcpToolsRoutes } from './mcp-tools.routes';
 import { createMcpPluginsRoutes } from './mcp-plugins.routes';
 import { createAssistContentRoutes } from './assist-content.routes';
 import { createBacklogRoutes } from './backlog.routes';
+import { createGeminiTasksRoutes } from './gemini-tasks.routes';
 import { createNodeProfileRoutes } from './node-profile.routes';
 import { createDevModeRoutes } from './dev-mode.routes';
 import { createProjectSettingsRoutes } from './project-settings.routes';
@@ -128,6 +129,7 @@ export function createCoreRoutes(ctx: RouteContext): RouteHandler[] {
     ...createMcpPluginsRoutes(ctx),
     ...createAssistContentRoutes(ctx),
     ...createBacklogRoutes(ctx),
+    ...createGeminiTasksRoutes(ctx),
     ...createNodeProfileRoutes(),
     ...createDevModeRoutes(ctx),
     ...createProjectSettingsRoutes(ctx),

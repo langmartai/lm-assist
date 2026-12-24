@@ -20,7 +20,7 @@ test('gemini profile includes expected non-Claude workspace, node, file/dir, Git
 
   const expectedCategories = [
     'backlog', 'transfer', 'fleet', 'cluster',
-    'data', 'machine-access', 'github', 'colab', 'desktop', 'elevated', 'vm', 'container', 'antigravity', 'workspace', 'gemini-web',
+    'data', 'machine-access', 'github', 'colab', 'desktop', 'elevated', 'vm', 'container', 'antigravity', 'workspace', 'gemini-web', 'gemini-tasks',
   ];
   for (const cat of expectedCategories) {
     const tools = toolsInCategory(cat);
@@ -36,5 +36,5 @@ test('gemini profile includes expected non-Claude workspace, node, file/dir, Git
   ]) {
     assert.ok(keep.has(tool), `gemini must include "${tool}"`);
   }
-  assert.equal(keep.size, 110, `expected 110 tools in gemini profile, got ${keep.size}`);
+  assert.equal(keep.size, 118, `expected 118 tools in gemini profile, got ${keep.size}`);
 });

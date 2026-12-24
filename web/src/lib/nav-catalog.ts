@@ -13,6 +13,7 @@ export type NavIconId =
   | 'server'
   | 'boxes'
   | 'gemini'
+  | 'list-checks'
   | 'antigravity'
   | 'colab'
   | 'claude'
@@ -153,6 +154,14 @@ export const NAV_GROUPS: NavGroupMeta[] = [
         shortDescription: 'Multi-account Gemini Web CDP, CLI & Desktop MCP',
         groupId: 'google',
         componentId: 'browser-bridges',
+      },
+      {
+        href: '/gemini-tasks',
+        label: 'Gemini Tasks',
+        iconId: 'list-checks',
+        shortDescription: 'Cross-Gemini & Antigravity active/pending task queue, DAG & scheduler',
+        groupId: 'google',
+        componentId: 'scheduler-mission',
       },
       {
         href: '/antigravity',

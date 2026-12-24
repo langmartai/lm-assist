@@ -33,6 +33,7 @@ import {
   buildGeminiBootstrapPage,
   buildGeminiGuideResponse,
   formatCachedWebSnapshotBlock,
+  formatGeminiTasksBlock,
   formatRecentAntigravityBlock,
   GEMINI_BLURBS,
   GEMINI_GUIDES,
@@ -1548,6 +1549,38 @@ function cachedWebSnapshotBlock(): string {
   }
 }
 
+async function geminiTasksBootstrapBlock(): Promise<string> {
+  try {
+    const { listGeminiTaskDocs } =
+      require('../../gemini-tasks/store') as typeof import('../../gemini-tasks/store');
+    const { computeTaskReadiness } =
+      require('../../gemini-tasks/model') as typeof import('../../gemini-tasks/model');
+    const docs = await listGeminiTaskDocs();
+    if (!docs || docs.length === 0) return '';
+    const items = docs
+      .filter((d) => !d.removed)
+      .map((d) => {
+        const r = computeTaskReadiness(d, docs);
+        return {
+          id: d.name,
+          title: d.title,
+          status: d.status,
+          priority: d.priority,
+          ready: r.ready,
+          runtime: d.assignment?.runtime ?? null,
+          account: d.assignment?.account ?? null,
+          phase: d.phase,
+          progressPct: d.progressPct,
+          blockedByIds: r.blockedBy.map((b) => b.taskId),
+          project: d.repo || d.project,
+        };
+      });
+    return formatGeminiTasksBlock(items);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Compact cross-surface awareness block for non-`gemini` bootstrap so AI understands
  * what is active across Antigravity (Desktop + CLI) and cached Gemini/Antigravity Web
@@ -1583,10 +1616,15 @@ async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolRe
   }
   const view = viewFor(ep);
   if (isGeminiProfile(ep)) {
-    const [cluster, recentAntigravity] = await Promise.all([clusterBlock(), recentAntigravityBlock(5)]);
+    const [cluster, recentAntigravity, geminiTasks] = await Promise.all([
+      clusterBlock(),
+      recentAntigravityBlock(5),
+      geminiTasksBootstrapBlock(),
+    ]);
     const cachedWebSnapshot = cachedWebSnapshotBlock();
     return ok(buildGeminiBootstrapPage(args.page, {
       identity: fleetIdentity(ep ?? undefined),
+      geminiTasks,
       recentAntigravity,
       cachedWebSnapshot,
       cluster,
