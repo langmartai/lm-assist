@@ -242,12 +242,73 @@ const GEMINI_PARSE_TURNS_JS = `
           text = cand0[1];
         }
       }
+      // Extract thinking text from cand0[37] (present in both Chat thinking & Task mode).
+      let thinking = null;
+      if (cand0 && Array.isArray(cand0[37])) {
+        const tParts = [];
+        const rawT = cand0[37][0];
+        if (Array.isArray(rawT)) {
+          for (const s of rawT) if (typeof s === 'string' && s.trim()) tParts.push(s.trim());
+        } else if (typeof rawT === 'string' && rawT.trim()) {
+          tParts.push(rawT.trim());
+        }
+        if (tParts.length > 0) thinking = tParts.join('\\n\\n');
+      }
+      // Extract Task mode execution steps & thoughts from turn[3][4].
+      const steps = [];
+      const seenStepKeys = new Set();
+      const extraThoughts = [];
+      const trace = Array.isArray(turn[3]) && Array.isArray(turn[3][4]) ? turn[3][4] : [];
+      for (const entry of trace) {
+        if (!Array.isArray(entry)) continue;
+        const p = Array.isArray(entry[12]) ? entry[12] : null;
+        if (!p) continue;
+        // Tool calls at p[0]: [[..., connectorName, favicon, null, [[serverId, toolName]], ...]]
+        if (Array.isArray(p[0])) {
+          for (const call of p[0]) {
+            if (!Array.isArray(call)) continue;
+            const connName = typeof call[4] === 'string' ? call[4].trim() : '';
+            let toolName = '';
+            if (Array.isArray(call[7]) && Array.isArray(call[7][0]) && typeof call[7][0][1] === 'string') {
+              toolName = call[7][0][1].trim();
+            }
+            const label = connName && toolName ? (connName + ' · ' + toolName) : (connName || toolName);
+            if (label && !seenStepKeys.has('c:' + label)) {
+              seenStepKeys.add('c:' + label);
+              steps.push({ text: label, done: true, kind: 'connector' });
+            }
+          }
+        }
+        // Step thought text at p[3]
+        if (typeof p[3] === 'string' && p[3].trim()) {
+          const th = p[3].trim();
+          if (!extraThoughts.includes(th)) extraThoughts.push(th);
+          const firstLine = th.split(/\\r?\\n/)[0].trim();
+          if (firstLine && !seenStepKeys.has('s:' + firstLine)) {
+            seenStepKeys.add('s:' + firstLine);
+            steps.push({ text: firstLine, done: true, kind: 'step' });
+          }
+        }
+        // Step summary at p[9]
+        if (typeof p[9] === 'string' && p[9].trim()) {
+          const sum = p[9].trim();
+          if (!seenStepKeys.has('k:' + sum)) {
+            seenStepKeys.add('k:' + sum);
+            steps.push({ text: sum, done: true, kind: 'complete' });
+          }
+        }
+      }
+      if (!thinking && extraThoughts.length > 0) {
+        thinking = extraThoughts.join('\\n\\n');
+      }
       return {
         conversationId: typeof ids[0] === 'string' ? ids[0] : null,
         responseId: typeof ids[1] === 'string' ? ids[1] : null,
         prompt,
         candidateId,
         text,
+        ...(thinking ? { thinking } : {}),
+        ...(steps.length > 0 ? { steps } : {}),
       };
     });
   }
@@ -456,7 +517,10 @@ export function snippetReadConversation(
   const res = await callBatchExecute('hNvQHb', ${JSON.stringify(args)}, ${JSON.stringify(`/app/${bare}`)});
   if (!res.ok) return res;
   const turns = parseGeminiTurns(res.body);
-  const mode = (Array.isArray(res.body) && typeof res.body[11] === 'string' && res.body[11].length > 0) ? 'task' : 'chat';
+  const isTask =
+    (Array.isArray(res.body) && typeof res.body[11] === 'string' && res.body[11].length > 0) ||
+    turns.some((t) => Array.isArray(t.steps) && t.steps.length > 0);
+  const mode = isTask ? 'task' : 'chat';
   return { ...res, conversationId: ${JSON.stringify(cid)}, bareId: ${JSON.stringify(bare)}, mode, turns };
 })()`;
 
@@ -1048,34 +1112,120 @@ export function resolveGeminiToolLabel(tool: string): string {
 const GEMINI_SELECT_TOOL_JS = `
   async function selectGeminiTool(toolLabel) {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const btn =
-      document.querySelector('button[aria-label="Upload & tools"]') ||
-      document.querySelector('button[aria-label*="tools" i]');
+    const readTxt = (el) => String((el && (el.innerText || el.textContent)) || '').trim().replace(/\\s+/g, ' ');
+    const isVisible = (el) => {
+      if (!el) return false;
+      if (typeof el.getBoundingClientRect !== 'function') return true;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const isInteractive = (el) => {
+      if (!el || !isVisible(el)) return false;
+      if (el.disabled) return false;
+      if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+      return true;
+    };
+    const itemSel = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], button.mat-mdc-menu-item, .mat-mdc-menu-content button';
+    const dismissOpenOverlays = async () => {
+      const bd = document.querySelector('.cdk-overlay-backdrop');
+      if (bd && bd.click) {
+        try { bd.click(); } catch (_e) {}
+      }
+      if (typeof document.dispatchEvent === 'function' && typeof KeyboardEvent !== 'undefined') {
+        try {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+        } catch (_e) {}
+      }
+      const closeDeadline = Date.now() + 900;
+      while (Date.now() < closeDeadline) {
+        const stillBackdrop = document.querySelector('.cdk-overlay-backdrop');
+        const openItems = Array.from(document.querySelectorAll(itemSel)).filter(isVisible);
+        if (!stillBackdrop && openItems.length === 0) break;
+        await sleep(75);
+      }
+    };
+    const findToolsBtn = () => {
+      const candidates = [
+        document.querySelector('button[aria-label="Upload & tools"]'),
+        document.querySelector('button[aria-label*="tools" i]'),
+      ].filter(Boolean);
+      for (const c of candidates) {
+        if (isInteractive(c)) return c;
+      }
+      return candidates[0] || null;
+    };
+
+    await dismissOpenOverlays();
+
+    let btn = findToolsBtn();
+    const btnDeadline = Date.now() + 2500;
+    while ((!btn || !isInteractive(btn)) && Date.now() < btnDeadline) {
+      await sleep(100);
+      btn = findToolsBtn();
+    }
     if (!btn) {
       return { ok: false, error: 'tools_button_not_found', message: 'Could not locate Upload & tools button.' };
     }
-    if (btn.focus) btn.focus();
-    btn.click();
 
-    const itemSel = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], button.mat-mdc-menu-item, .mat-mdc-menu-content button';
-    let items = [];
-    const deadline = Date.now() + 2000;
-    while (Date.now() < deadline) {
-      items = Array.from(document.querySelectorAll(itemSel));
-      if (items.length > 0) break;
-      await sleep(100);
-    }
-    const readTxt = (el) => String((el && (el.innerText || el.textContent)) || '').trim().replace(/\\s+/g, ' ');
-    const availableTools = items.map(readTxt).filter(Boolean);
     const needle = String(toolLabel || '').trim().toLowerCase();
-    const target = items.find((el) => {
-      const t = readTxt(el).toLowerCase();
-      return t === needle || t.includes(needle);
-    });
+    let items = [];
+    let availableTools = [];
+    let target = null;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        await dismissOpenOverlays();
+        await sleep(200);
+        btn = findToolsBtn() || btn;
+      }
+      if (btn.focus) btn.focus();
+      btn.click();
+
+      items = [];
+      target = null;
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        const found = Array.from(document.querySelectorAll(itemSel)).filter(isVisible);
+        if (found.length > 0) {
+          items = found;
+          const match = found.find((el) => {
+            const t = readTxt(el).toLowerCase();
+            return t === needle || t.includes(needle);
+          });
+          if (match) {
+            target = match;
+            break;
+          }
+        }
+        await sleep(100);
+      }
+      availableTools = items.map(readTxt).filter(Boolean);
+      if (target) break;
+      // Retry if menu never opened, only showed stale model options, or only showed the initial upload items before tools mounted.
+      const looksLikeModelMenu = items.length > 0 && items.every((el) => {
+        const tid = el.getAttribute ? (el.getAttribute('data-test-id') || '') : '';
+        return tid.startsWith('bard-mode-option-') || /thinking level/i.test(readTxt(el));
+      });
+      const looksLikeOnlyUploads = items.length > 0 && items.length <= 3 && availableTools.every((t) => /upload|drive|photo|code/i.test(t));
+      if (items.length > 0 && !looksLikeModelMenu && !looksLikeOnlyUploads) break;
+    }
+
     if (!target) {
       const bd = document.querySelector('.cdk-overlay-backdrop');
       if (bd && bd.click) bd.click();
-      return { ok: false, error: 'tool_not_found', requestedTool: toolLabel, availableTools };
+      const activeModeBtn = document.querySelector('button.gem-segmented-button-action[aria-pressed="true"]');
+      const activeMode = activeModeBtn ? readTxt(activeModeBtn).toLowerCase() : null;
+      const isTaskImage = activeMode === 'task' && needle.includes('image');
+      return {
+        ok: false,
+        error: 'tool_not_found',
+        requestedTool: toolLabel,
+        availableTools,
+        ...(activeMode ? { activeMode } : {}),
+        ...(isTaskImage ? {
+          hint: 'In Task mode, "Create image" is not in the Upload & tools menu; omit tool and send an image-generation prompt directly to invoke Nano Banana · generate_image natively.',
+        } : {}),
+      };
     }
     target.click();
     await sleep(400);
@@ -1785,8 +1935,18 @@ export function snippetCreateConversation(opts: {
   let toolSelect = null;
   const wantTool = ${JSON.stringify(toolLabel)};
   if (wantTool) {
-    toolSelect = await selectGeminiTool(wantTool);
-    if (!toolSelect.ok) return { ...toolSelect, stage: 'select_tool' };
+    if (wantMode === 'task' && wantTool === 'Create image') {
+      toolSelect = {
+        ok: true,
+        skipped: 'native_in_task_mode',
+        requestedTool: wantTool,
+        note: 'Task mode invokes Nano Banana (generate_image) natively from the prompt without select-tool.',
+      };
+    } else {
+      if (modeSwitch || modelSwitch) await sleep(250);
+      toolSelect = await selectGeminiTool(wantTool);
+      if (!toolSelect.ok) return { ...toolSelect, stage: 'select_tool' };
+    }
   }
 
   const promptToSend = ${JSON.stringify(hasPrompt ? opts.prompt : null)};
@@ -2113,47 +2273,131 @@ export function snippetListAttachments(
   };
 }
 
-const ALLOWED_DOWNLOAD_HOSTS = new Set([
+export const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'contribution.usercontent.google.com',
   'lh3.googleusercontent.com',
+  'lh3.google.com',
   'gemini.google.com',
 ]);
 
+export interface ValidatedGeminiDownloadUrl {
+  cleanUrl: string;
+  kind: 'blob' | 'https';
+  host: string;
+}
+
 /**
- * Download an attachment or generated media asset inside the authenticated Gemini tab
- * and return it as base64. Only Google attachment/CDN hosts are permitted.
+ * Validate a Gemini attachment / generated-media URL against the allowlist.
+ * Accepts `https://` URLs on `ALLOWED_DOWNLOAD_HOSTS` and same-origin
+ * `blob:https://gemini.google.com/...` URLs rendered in the authenticated tab.
  */
-export function snippetDownloadAttachment(url: string): GeminiViaChromeSnippet {
+export function validateGeminiDownloadUrl(url: string): ValidatedGeminiDownloadUrl {
   if (typeof url !== 'string' || !url.trim()) {
     throw new Error('url is required');
   }
+  const trimmed = url.trim();
   let parsed: URL;
   try {
-    parsed = new URL(url.trim());
+    parsed = new URL(trimmed);
   } catch {
     throw new Error(`Invalid attachment URL: ${url}`);
   }
-  if (parsed.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(parsed.hostname.toLowerCase())) {
+  if (parsed.protocol === 'blob:') {
+    const innerRaw = trimmed.slice('blob:'.length);
+    let inner: URL;
+    try {
+      inner = new URL(innerRaw);
+    } catch {
+      throw new Error(`Invalid blob attachment URL: ${url}`);
+    }
+    const innerHost = inner.hostname.toLowerCase();
+    if (inner.protocol !== 'https:' || innerHost !== 'gemini.google.com') {
+      throw new Error(
+        `Disallowed attachment host: ${innerHost || inner.protocol} (allowed: ${Array.from(ALLOWED_DOWNLOAD_HOSTS).join(', ')}, blob:https://gemini.google.com/...)`,
+      );
+    }
+    return { cleanUrl: trimmed, kind: 'blob', host: innerHost };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(host)) {
     throw new Error(
       `Disallowed attachment host: ${parsed.hostname} (allowed: ${Array.from(ALLOWED_DOWNLOAD_HOSTS).join(', ')})`,
     );
   }
-  const cleanUrl = parsed.toString();
+  return { cleanUrl: parsed.toString(), kind: 'https', host };
+}
+
+/**
+ * Download an attachment or generated media asset inside the authenticated Gemini tab
+ * and return it as base64. Only Google attachment/CDN hosts and same-origin
+ * `blob:https://gemini.google.com/...` URLs are permitted.
+ */
+export function snippetDownloadAttachment(url: string): GeminiViaChromeSnippet {
+  const { cleanUrl, kind, host } = validateGeminiDownloadUrl(url);
 
   const snippet = `(async () => {
   if (location.hostname !== 'gemini.google.com') {
     return { ok: false, error: 'wrong_tab', reason: 'wrong_tab', pageUrl: location.href };
   }
   const targetUrl = ${JSON.stringify(cleanUrl)};
+  const isBlob = ${JSON.stringify(kind === 'blob')};
   let r;
   try {
-    r = await fetch(targetUrl, { credentials: 'include' });
+    r = await fetch(targetUrl, isBlob ? undefined : { credentials: 'include' });
   } catch (e) {
+    // Gemini revokes blob: URLs after <img> decode (or blocks blob: in connect-src);
+    // fall back to reading full naturalWidth x naturalHeight pixels from the rendered <img>.
+    if (isBlob && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      const imgs = Array.from(document.querySelectorAll('img'));
+      const img = imgs.find((el) => (el.currentSrc || el.src) === targetUrl && el.naturalWidth > 0 && el.naturalHeight > 0);
+      if (img) {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0);
+            const dataUrl = canvas.toDataURL('image/png');
+            const commaIdx = dataUrl.indexOf(',');
+            const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+            if (b64) {
+              const approxSize = Math.floor((b64.length * 3) / 4);
+              if (approxSize > ${MAX_GEMINI_DOWNLOAD_BYTES}) {
+                return { ok: false, error: 'too_large', size: approxSize, maxBytes: ${MAX_GEMINI_DOWNLOAD_BYTES}, url: targetUrl };
+              }
+              return {
+                ok: true,
+                status: 200,
+                statusText: 'OK (canvas fallback)',
+                url: targetUrl,
+                finalUrl: targetUrl,
+                contentType: 'image/png',
+                filename: 'gemini-image.png',
+                size: approxSize,
+                base64: b64,
+              };
+            }
+          }
+        } catch (_ce) { /* fall through to fetch_failed */ }
+      }
+    }
     return { ok: false, error: 'fetch_failed', reason: 'network_error', url: targetUrl, message: String((e && e.message) || e) };
   }
   if (!r.ok) {
     const body = await r.text().catch(() => '');
-    return { ok: false, error: 'http_error', status: r.status, statusText: r.statusText, url: targetUrl, body };
+    const statusLine = 'HTTP ' + r.status + (r.statusText ? ' ' + r.statusText : '');
+    const detail = body ? statusLine + ': ' + body.slice(0, 200) : statusLine;
+    return {
+      ok: false,
+      error: 'http_error',
+      status: r.status,
+      statusText: r.statusText,
+      url: targetUrl,
+      finalUrl: r.url || targetUrl,
+      body: body.slice(0, 2000),
+      message: detail,
+    };
   }
   const bytes = new Uint8Array(await r.arrayBuffer());
   if (bytes.length > ${MAX_GEMINI_DOWNLOAD_BYTES}) {
@@ -2176,6 +2420,7 @@ export function snippetDownloadAttachment(url: string): GeminiViaChromeSnippet {
     status: r.status,
     statusText: r.statusText,
     url: targetUrl,
+    finalUrl: r.url || targetUrl,
     contentType: r.headers.get('content-type') || 'application/octet-stream',
     filename,
     size: bytes.length,
@@ -2185,7 +2430,7 @@ export function snippetDownloadAttachment(url: string): GeminiViaChromeSnippet {
 
   return {
     snippet,
-    description: `Download Gemini attachment/media from ${parsed.hostname} (base64)`,
+    description: `Download Gemini attachment/media from ${kind === 'blob' ? 'blob:gemini.google.com' : host} (base64)`,
     url: cleanUrl,
     method: 'GET',
     instructions: INSTRUCTIONS,

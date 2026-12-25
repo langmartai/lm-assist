@@ -11,14 +11,32 @@
  * the completed turn + attachments via `hNvQHb`.
  */
 
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
   CDPSession,
   evalInTab,
+  getCookies,
   httpGetJSON,
   listTargets,
   navigateTab,
   sendCDP,
 } from './browser-control';
+
+export interface GeminiDownloadCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  session: boolean;
+}
+import { describeCwdPolicy, isCwdAllowed } from './cwd-allowlist';
+import { sensitiveReadReason } from '../file-transfer/fs-inspect';
 import {
   listGeminiAccounts,
   removeGeminiAccount,
@@ -46,6 +64,7 @@ import { installBanner } from './claudeai-banner';
 import { listChromeProfiles } from './claudeai-browser-profile';
 import type { BrowserKind } from './claudeai-browser-launch';
 import {
+  ALLOWED_DOWNLOAD_HOSTS,
   buildGeminiBatchExecuteSnippet,
   normalizeConvId,
   resolveGeminiMode,
@@ -78,6 +97,7 @@ import {
   snippetTurnMetadata,
   snippetUploadAttachment,
   snippetUserProfile,
+  validateGeminiDownloadUrl,
   type GeminiChatMode,
   type GeminiViaChromeSnippet,
 } from './gemini-web-via-chrome';
@@ -408,14 +428,15 @@ export async function geminiWebCdpSend(
       const post = await evalInTab(port, tab.id, {
         expression: `(() => ({
           isConvPath: /\\/app\\/[a-f0-9]{8,32}/i.test(location.pathname),
+          isNonHomePath: !/^\\/app\\/?$/i.test(location.pathname),
           respCount: document.querySelectorAll('model-response').length,
         }))()`,
         timeoutMs: 3000,
       });
       const pst = post.ok && post.result && typeof post.result === 'object'
-        ? (post.result as { isConvPath?: boolean; respCount?: number })
+        ? (post.result as { isConvPath?: boolean; isNonHomePath?: boolean; respCount?: number })
         : {};
-      if (pst.isConvPath || (pst.respCount || 0) > 0) {
+      if (pst.isConvPath || pst.isNonHomePath || (pst.respCount || 0) > 0) {
         await navigateTab(port, tab.id, { url: 'https://gemini.google.com/app' });
         await sleep(600);
         await waitForGeminiReady(port, tab.id, 12_000, { expectNewApp: true });
@@ -456,7 +477,7 @@ export async function geminiWebCdpSend(
         // Retry once after ensuring we're cleanly on /app (handles mid-navigation or late hydration).
         const errCode = (modeSwitch as { error?: string } | null)?.error;
         if (!mds.ok || errCode === 'mode_locked_in_conversation' || errCode === 'mode_toggle_not_found' || errCode === 'mode_switch_unconfirmed') {
-          if (errCode === 'mode_locked_in_conversation') {
+          if (errCode === 'mode_locked_in_conversation' || errCode === 'mode_toggle_not_found') {
             await navigateTab(port, tab.id, { url: 'https://gemini.google.com/app' });
             await sleep(800);
           } else {
@@ -533,18 +554,56 @@ export async function geminiWebCdpSend(
 
   let toolSelect: unknown = null;
   if (toolLabel) {
-    const ts = await evalInTab(port, tab.id, {
-      expression: snippetSelectTool(toolLabel).snippet,
-      timeoutMs: 12_000,
-    });
-    toolSelect = ts.ok ? ts.result : null;
-    if (!ts.ok || !toolSelect || !(toolSelect as { ok?: boolean }).ok) {
-      return {
-        ok: false,
-        code: 'TOOL_SELECT_FAILED',
-        message: `Failed to select Gemini tool "${toolLabel}".`,
-        data: toolSelect,
+    if (resolvedMode === 'task' && toolLabel === 'Create image') {
+      // In Task mode, "Create image" is not in the Upload & tools menu;
+      // sending an image-generation prompt invokes Nano Banana · generate_image natively.
+      toolSelect = {
+        ok: true,
+        skipped: 'native_in_task_mode',
+        requestedTool: toolLabel,
+        note: 'Task mode invokes Nano Banana (generate_image) natively from the prompt without select-tool.',
       };
+    } else {
+      if (modeSwitch || modelSwitch) {
+        await sleep(250);
+      }
+      let ts = await evalInTab(port, tab.id, {
+        expression: snippetSelectTool(toolLabel).snippet,
+        timeoutMs: 15_000,
+      });
+      toolSelect = ts.ok ? ts.result : null;
+      const tsObj = (toolSelect && typeof toolSelect === 'object')
+        ? (toolSelect as { ok?: boolean; error?: string; availableTools?: unknown[] })
+        : null;
+      if (!ts.ok || !tsObj || !tsObj.ok) {
+        // Retry once after a short settle to ride out post-mode/model-switch overlay teardown.
+        const transient =
+          !ts.ok ||
+          tsObj?.error === 'tools_button_not_found' ||
+          (tsObj?.error === 'tool_not_found' && (!Array.isArray(tsObj.availableTools) || tsObj.availableTools.length === 0));
+        if (transient) {
+          await sleep(500);
+          ts = await evalInTab(port, tab.id, {
+            expression: snippetSelectTool(toolLabel).snippet,
+            timeoutMs: 15_000,
+          });
+          toolSelect = ts.ok ? ts.result : null;
+        }
+      }
+      if (!ts.ok || !toolSelect || !(toolSelect as { ok?: boolean }).ok) {
+        const errHint =
+          (toolSelect as { hint?: string; message?: string; error?: string } | null)?.hint ||
+          (toolSelect as { message?: string } | null)?.message ||
+          (!ts.ok ? ts.error.message : null);
+        return {
+          ok: false,
+          code: 'TOOL_SELECT_FAILED',
+          message: errHint
+            ? `Failed to select Gemini tool "${toolLabel}": ${errHint}`
+            : `Failed to select Gemini tool "${toolLabel}".`,
+          data: toolSelect,
+        };
+      }
     }
   }
 
@@ -1772,12 +1831,589 @@ export async function geminiWebCdpEvalSnippet(
   }
   const val = ev.result;
   if (val && typeof val === 'object' && 'ok' in val && (val as { ok?: unknown }).ok === false) {
-    const obj = val as { error?: unknown; reason?: unknown; message?: unknown; hint?: unknown };
+    const obj = val as {
+      error?: unknown;
+      reason?: unknown;
+      message?: unknown;
+      hint?: unknown;
+      status?: unknown;
+      statusText?: unknown;
+      body?: unknown;
+    };
     const code = String(obj.error || obj.reason || 'GEMINI_WEB_ERROR').toUpperCase();
-    const message = String(obj.message || obj.hint || obj.error || obj.reason || 'Gemini Web call failed');
+    let message: string;
+    if (obj.message) {
+      message = String(obj.message);
+    } else if (typeof obj.status === 'number') {
+      const st = `HTTP ${obj.status}${obj.statusText ? ` ${String(obj.statusText)}` : ''}`;
+      const bodyStr = typeof obj.body === 'string' && obj.body.trim() ? `: ${obj.body.trim().slice(0, 200)}` : '';
+      message = `${st}${bodyStr}`;
+    } else {
+      message = String(obj.hint || obj.error || obj.reason || 'Gemini Web call failed');
+    }
     return { ok: false, code, message, data: val };
   }
   return { ok: true, data: val };
+}
+
+const MAX_GEMINI_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+
+/**
+ * Pure-JS image dimension parser for PNG, JPEG, WebP, and GIF buffers.
+ */
+export function parseImageDimensions(buf: Buffer): { width: number | null; height: number | null } {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return { width: null, height: null };
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width at 16, height at 20 (uint32BE)
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+
+  // GIF: GIF87a / GIF89a, width at 6, height at 8 (uint16LE)
+  if (
+    buf.length >= 10 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 30 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8 ' && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return {
+        width: buf.readUInt16LE(26) & 0x3fff,
+        height: buf.readUInt16LE(28) & 0x3fff,
+      };
+    }
+    if (chunk === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      return {
+        width: (bits & 0x3fff) + 1,
+        height: ((bits >> 14) & 0x3fff) + 1,
+      };
+    }
+    if (chunk === 'VP8X' && buf.length >= 30) {
+      return {
+        width: 1 + buf.readUIntLE(24, 3),
+        height: 1 + buf.readUIntLE(27, 3),
+      };
+    }
+  }
+
+  // JPEG: FF D8 ... SOFn markers
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < buf.length) {
+      if (buf[offset] !== 0xff) break;
+      while (offset < buf.length && buf[offset] === 0xff) offset++;
+      if (offset >= buf.length) break;
+      const marker = buf[offset++];
+      // Standalone markers without length
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 <= buf.length) {
+        return {
+          height: buf.readUInt16BE(offset + 3),
+          width: buf.readUInt16BE(offset + 5),
+        };
+      }
+      offset += segLen;
+    }
+  }
+
+  return { width: null, height: null };
+}
+
+function isPathInsideDir(targetPath: string, rootDir: string): boolean {
+  const normTarget = process.platform === 'win32' ? path.resolve(targetPath).toLowerCase() : path.resolve(targetPath);
+  const normRoot = process.platform === 'win32' ? path.resolve(rootDir).toLowerCase() : path.resolve(rootDir);
+  if (normTarget === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+function realpathForNewTarget(absPath: string): string {
+  const resolved = path.resolve(absPath);
+  const tail: string[] = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Validate `savePath` for direct-to-disk Gemini media downloads:
+ * - Must be an absolute path without null bytes
+ * - Must not point at a sensitive/credential file
+ * - Must lie inside configured CWD allowlist roots OR the OS temp directory
+ */
+export function resolveGeminiDownloadSavePath(
+  rawPath: string,
+): { ok: true; resolvedPath: string } | GeminiCdpSendError {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    return { ok: false, code: 'INVALID_SAVE_PATH', message: 'savePath must be a non-empty absolute path.' };
+  }
+  if (rawPath.includes('\0')) {
+    return { ok: false, code: 'INVALID_SAVE_PATH', message: 'savePath contains null bytes.' };
+  }
+  const trimmed = rawPath.trim();
+  if (!path.isAbsolute(trimmed)) {
+    return { ok: false, code: 'INVALID_SAVE_PATH', message: `savePath must be an absolute path: "${trimmed}"` };
+  }
+  const real = realpathForNewTarget(trimmed);
+  const secretReason = sensitiveReadReason(real);
+  if (secretReason) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN_PATH',
+      message: `Refusing to write download to sensitive path "${real}" (${secretReason}).`,
+    };
+  }
+  let realTmp = os.tmpdir();
+  try {
+    realTmp = fs.realpathSync(os.tmpdir());
+  } catch { /* fallback to os.tmpdir() */ }
+  if (!isCwdAllowed(real) && !isPathInsideDir(real, realTmp)) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN_PATH',
+      message: `savePath "${real}" is outside allowed roots (${describeCwdPolicy()}) and OS temp dir.`,
+    };
+  }
+  try {
+    if (fs.existsSync(real) && fs.statSync(real).isDirectory()) {
+      return { ok: false, code: 'INVALID_SAVE_PATH', message: `savePath "${real}" is an existing directory.` };
+    }
+  } catch { /* ignore stat errors on non-existent target */ }
+  return { ok: true, resolvedPath: real };
+}
+
+export function matchCookiesForUrl(cookies: GeminiDownloadCookie[], targetUrl: URL): string {
+  const host = targetUrl.hostname.toLowerCase();
+  const pathname = targetUrl.pathname || '/';
+  const isHttps = targetUrl.protocol === 'https:';
+  const nowSec = Date.now() / 1000;
+  const pairs: string[] = [];
+
+  for (const c of cookies) {
+    if (!c || !c.name) continue;
+    if (c.secure && !isHttps) continue;
+    if (typeof c.expires === 'number' && c.expires > 0 && c.expires < nowSec) continue;
+    const rawDomain = String(c.domain || '').toLowerCase();
+    if (!rawDomain) continue;
+    const domain = rawDomain.startsWith('.') ? rawDomain.slice(1) : rawDomain;
+    const hostMatches = rawDomain.startsWith('.')
+      ? host === domain || host.endsWith(`.${domain}`)
+      : host === domain || host.endsWith(`.${domain}`);
+    if (!hostMatches) continue;
+    const cookiePath = c.path || '/';
+    if (!pathname.startsWith(cookiePath)) continue;
+    pairs.push(`${c.name}=${c.value}`);
+  }
+  return pairs.join('; ');
+}
+
+function parseContentDispositionFilename(cd: string | null): string | null {
+  if (!cd) return null;
+  const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
+  if (!m || !m[1]) return null;
+  const raw = m[1].replace(/"$/, '').trim();
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export interface NodeDownloadFetchResult {
+  ok: true;
+  buffer: Buffer;
+  status: number;
+  statusText: string;
+  url: string;
+  finalUrl: string;
+  contentType: string;
+  filename: string | null;
+}
+
+/**
+ * Fetch an allowlisted HTTPS Google attachment/CDN URL from Node using the
+ * browser's authenticated CDP cookies and manual redirect following across
+ * `ALLOWED_DOWNLOAD_HOSTS` (handling `lh3.googleusercontent.com/gg/...` ->
+ * `lh3.google.com/rd-gg/...` -> `lh3.googleusercontent.com/rd-gg/...` without
+ * browser cross-origin CORS failures).
+ */
+export async function fetchAllowedUrlWithCdpCookies(
+  url: string,
+  cookies: GeminiDownloadCookie[],
+  opts: {
+    fetchFn?: typeof fetch;
+    maxRedirects?: number;
+    maxBytes?: number;
+    timeoutMs?: number;
+  } = {},
+): Promise<NodeDownloadFetchResult | GeminiCdpSendError> {
+  let validated;
+  try {
+    validated = validateGeminiDownloadUrl(url);
+  } catch (e) {
+    return { ok: false, code: 'INVALID_REQUEST', message: (e as Error).message };
+  }
+  if (validated.kind !== 'https') {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'fetchAllowedUrlWithCdpCookies only accepts https:// URLs.' };
+  }
+
+  const fetchFn = opts.fetchFn ?? fetch;
+  const maxRedirects = opts.maxRedirects ?? 8;
+  const maxBytes = opts.maxBytes ?? MAX_GEMINI_DOWNLOAD_BYTES;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+
+  let currentUrl = validated.cleanUrl;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const parsed = new URL(currentUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (parsed.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(host)) {
+        return {
+          ok: false,
+          code: 'DISALLOWED_REDIRECT_HOST',
+          message: `Disallowed redirect host: ${parsed.hostname} (allowed: ${Array.from(ALLOWED_DOWNLOAD_HOSTS).join(', ')})`,
+          data: { url: validated.cleanUrl, redirectUrl: currentUrl, host },
+        };
+      }
+
+      const headers: Record<string, string> = {
+        Referer: 'https://gemini.google.com/',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      };
+      const cookieHeader = matchCookiesForUrl(cookies, parsed);
+      if (cookieHeader) headers.Cookie = cookieHeader;
+
+      let res: Response;
+      try {
+        res = await fetchFn(currentUrl, {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal: ac.signal,
+        });
+      } catch (e) {
+        return {
+          ok: false,
+          code: 'FETCH_FAILED',
+          message: `Failed to fetch ${currentUrl}: ${(e as Error).message}`,
+          data: { url: validated.cleanUrl, currentUrl },
+        };
+      }
+
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (!loc) {
+          return {
+            ok: false,
+            code: 'HTTP_ERROR',
+            message: `HTTP ${res.status} ${res.statusText || 'Redirect'} without Location header`,
+            data: { status: res.status, statusText: res.statusText, url: currentUrl },
+          };
+        }
+        try {
+          currentUrl = new URL(loc, parsed).toString();
+        } catch {
+          return {
+            ok: false,
+            code: 'INVALID_REDIRECT',
+            message: `Invalid redirect Location header: ${loc}`,
+            data: { status: res.status, url: currentUrl, location: loc },
+          };
+        }
+        continue;
+      }
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        const statusLine = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+        const detail = body.trim() ? `${statusLine}: ${body.trim().slice(0, 200)}` : statusLine;
+        return {
+          ok: false,
+          code: 'HTTP_ERROR',
+          message: detail,
+          data: {
+            status: res.status,
+            statusText: res.statusText,
+            url: validated.cleanUrl,
+            finalUrl: currentUrl,
+            body: body.slice(0, 2000),
+          },
+        };
+      }
+
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) {
+        return {
+          ok: false,
+          code: 'TOO_LARGE',
+          message: `Downloaded asset is ${buf.length} bytes (max ${maxBytes}).`,
+          data: { size: buf.length, maxBytes, url: validated.cleanUrl, finalUrl: currentUrl },
+        };
+      }
+
+      return {
+        ok: true,
+        buffer: buf,
+        status: res.status,
+        statusText: res.statusText,
+        url: validated.cleanUrl,
+        finalUrl: currentUrl,
+        contentType: res.headers.get('content-type') || 'application/octet-stream',
+        filename: parseContentDispositionFilename(res.headers.get('content-disposition')),
+      };
+    }
+
+    return {
+      ok: false,
+      code: 'TOO_MANY_REDIRECTS',
+      message: `Exceeded max redirects (${maxRedirects}) downloading ${validated.cleanUrl}`,
+      data: { url: validated.cleanUrl, lastUrl: currentUrl },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function writeBufferAtomically(targetPath: string, buf: Buffer): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.lm-assist-dl-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, targetPath);
+  } catch (e) {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
+    throw e;
+  }
+}
+
+/**
+ * Upgrade bare `lh3.googleusercontent.com/gg/...` or `lh3.google.com/rd-gg/...`
+ * URLs (which default to a 512px downscale) to full resolution by appending `=s0`
+ * when no size directive (`=s...`, `=w...`, `=h...`) is already present.
+ */
+export function upgradeLh3FullResUrl(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'lh3.googleusercontent.com' && host !== 'lh3.google.com') return null;
+  if (!/^\/(?:gg|rd-gg|gg-dl|rd-gg-dl)\//i.test(parsed.pathname)) return null;
+  const lastSeg = parsed.pathname.split('/').pop() || '';
+  const eqIdx = lastSeg.indexOf('=');
+  if (eqIdx >= 0) {
+    const suffix = lastSeg.slice(eqIdx + 1);
+    if (/(?:^|-)(?:s|w|h)\d+/i.test(suffix)) return null;
+  }
+  parsed.pathname = `${parsed.pathname}=s0`;
+  return parsed.toString();
+}
+
+export async function geminiWebCdpDownload(opts: {
+  port: number;
+  url: string;
+  savePath?: string;
+  timeoutMs?: number;
+}): Promise<GeminiWebCdpEvalResult | GeminiCdpSendError> {
+  let validated;
+  try {
+    validated = validateGeminiDownloadUrl(opts.url);
+  } catch (e) {
+    return { ok: false, code: 'INVALID_REQUEST', message: (e as Error).message };
+  }
+
+  let resolvedSavePath: string | null = null;
+  if (opts.savePath !== undefined && opts.savePath !== null && String(opts.savePath).trim() !== '') {
+    const sp = resolveGeminiDownloadSavePath(String(opts.savePath));
+    if (!sp.ok) return sp;
+    resolvedSavePath = sp.resolvedPath;
+  }
+
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  let downloaded: {
+    buffer: Buffer;
+    status: number;
+    statusText: string;
+    url: string;
+    finalUrl: string;
+    contentType: string;
+    filename: string | null;
+  } | null = null;
+
+  const evalInTabDownload = async (): Promise<
+    | { ok: true; buffer: Buffer; status: number; statusText: string; url: string; finalUrl: string; contentType: string; filename: string | null }
+    | GeminiCdpSendError
+  > => {
+    const s = safeSnippet(() => snippetDownloadAttachment(validated.cleanUrl));
+    if (!s.ok) return s;
+    const ev = await geminiWebCdpEvalSnippet(s.snippet, { port: opts.port, timeoutMs });
+    if (!ev.ok) return ev;
+    const d = ev.data as {
+      base64?: string;
+      status?: number;
+      statusText?: string;
+      url?: string;
+      finalUrl?: string;
+      contentType?: string;
+      filename?: string | null;
+    };
+    if (!d || typeof d.base64 !== 'string') {
+      return { ok: false, code: 'DOWNLOAD_INVALID_PAYLOAD', message: 'In-tab download returned no base64 payload.', data: d };
+    }
+    return {
+      ok: true,
+      buffer: Buffer.from(d.base64, 'base64'),
+      status: typeof d.status === 'number' ? d.status : 200,
+      statusText: typeof d.statusText === 'string' ? d.statusText : 'OK',
+      url: d.url || validated.cleanUrl,
+      finalUrl: d.finalUrl || d.url || validated.cleanUrl,
+      contentType: d.contentType || 'application/octet-stream',
+      filename: d.filename ?? null,
+    };
+  };
+
+  const fetchViaCookies = async (): Promise<NodeDownloadFetchResult | GeminiCdpSendError> => {
+    const cookieRes = await getCookies(opts.port, undefined, {});
+    if (!cookieRes.ok) {
+      return {
+        ok: false,
+        code: 'CDP_COOKIES_FAILED',
+        message: `Failed to read CDP browser cookies on port ${opts.port}: ${cookieRes.error.message}`,
+      };
+    }
+    const fullResUrl = upgradeLh3FullResUrl(validated.cleanUrl);
+    if (fullResUrl) {
+      const upgraded = await fetchAllowedUrlWithCdpCookies(fullResUrl, cookieRes.cookies, { timeoutMs });
+      if (upgraded.ok) return upgraded;
+    }
+    return fetchAllowedUrlWithCdpCookies(validated.cleanUrl, cookieRes.cookies, { timeoutMs });
+  };
+
+  if (validated.kind === 'blob') {
+    const res = await evalInTabDownload();
+    if (!res.ok) return res;
+    downloaded = res;
+  } else if (validated.host === 'lh3.googleusercontent.com' || validated.host === 'lh3.google.com') {
+    // lh3.googleusercontent.com/gg/... 302-redirects through lh3.google.com/rd-gg/... which is
+    // blocked by browser CORS inside gemini.google.com; fetch directly from Node with CDP cookies.
+    const res = await fetchViaCookies();
+    if (res.ok) {
+      downloaded = res;
+    } else if (res.code === 'CDP_COOKIES_FAILED') {
+      const fallback = await evalInTabDownload();
+      if (!fallback.ok) return fallback;
+      downloaded = fallback;
+    } else {
+      return res;
+    }
+  } else {
+    const res = await evalInTabDownload();
+    if (res.ok) {
+      downloaded = res;
+    } else if (res.code === 'FETCH_FAILED' || res.code === 'HTTP_ERROR') {
+      const fallback = await fetchViaCookies();
+      if (fallback.ok) {
+        downloaded = fallback;
+      } else {
+        return res;
+      }
+    } else {
+      return res;
+    }
+  }
+
+  if (resolvedSavePath) {
+    try {
+      writeBufferAtomically(resolvedSavePath, downloaded.buffer);
+    } catch (e) {
+      return {
+        ok: false,
+        code: 'DISK_WRITE_FAILED',
+        message: `Failed to write downloaded media to "${resolvedSavePath}": ${(e as Error).message}`,
+      };
+    }
+    const { width, height } = parseImageDimensions(downloaded.buffer);
+    const sha256 = crypto.createHash('sha256').update(downloaded.buffer).digest('hex');
+    return {
+      ok: true,
+      data: {
+        ok: true,
+        savedPath: resolvedSavePath,
+        bytes: downloaded.buffer.length,
+        contentType: downloaded.contentType,
+        width,
+        height,
+        sha256,
+        ...(downloaded.filename ? { filename: downloaded.filename } : {}),
+        url: downloaded.url,
+        ...(downloaded.finalUrl && downloaded.finalUrl !== downloaded.url ? { finalUrl: downloaded.finalUrl } : {}),
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    data: {
+      ok: true,
+      status: downloaded.status,
+      statusText: downloaded.statusText,
+      url: downloaded.url,
+      finalUrl: downloaded.finalUrl,
+      contentType: downloaded.contentType,
+      filename: downloaded.filename,
+      size: downloaded.buffer.length,
+      base64: downloaded.buffer.toString('base64'),
+    },
+  };
 }
 
 /**
@@ -2190,9 +2826,12 @@ export async function geminiWebCdpAction(
     case 'download': {
       const url = str('url');
       if (!url.trim()) return { ok: false, code: 'MISSING_URL', message: 'url is required' };
-      const s = safeSnippet(() => snippetDownloadAttachment(url));
-      if (!s.ok) return s;
-      return geminiWebCdpEvalSnippet(s.snippet, { port, timeoutMs: timeoutMs ?? 30_000 });
+      return geminiWebCdpDownload({
+        port,
+        url,
+        savePath: optStr('savePath'),
+        timeoutMs: timeoutMs ?? 30_000,
+      });
     }
     case 'usage':
       return withGeminiCache('usage', cacheMeta, params, () =>
@@ -2281,6 +2920,7 @@ export async function geminiWebCdpAction(
             mode,
             model: optStr('model'),
             thinkingLevel: typeof tl === 'string' || typeof tl === 'number' ? tl : undefined,
+            tool: optStr('tool'),
           }),
         );
         if (!s.ok) return s;

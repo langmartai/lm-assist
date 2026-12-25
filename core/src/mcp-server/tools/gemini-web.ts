@@ -72,7 +72,8 @@ export const geminiWebQueryToolDef = {
       port: { type: 'number', description: 'CDP port override.' },
       convId: { type: 'string', description: 'c_<hex> or <hex> for conversation/attachments.' },
       responseId: { type: 'string', description: 'r_<hex> or <hex> for turn.' },
-      url: { type: 'string', description: 'Allowlisted Google attachment URL for download.' },
+      url: { type: 'string', description: 'Allowlisted Google attachment/CDN URL or same-origin blob:https://gemini.google.com/... URL for download.' },
+      savePath: { type: 'string', description: 'Optional absolute local file path for download; writes bytes directly to disk and returns compact metadata {ok,savedPath,bytes,contentType,width,height,sha256} (avoids 64KB base64 truncation).' },
       connector: { type: 'string', description: 'Connector display name, URL, or serverId filter (for connectors).' },
       includeTools: { type: 'boolean', description: 'Include per-tool permission list (for connectors).' },
       limit: { type: 'number', description: 'Conversation list cap.' },
@@ -169,7 +170,7 @@ export async function handleGeminiWebQuery(args: Record<string, unknown>): Promi
       return getRaw(`/gemini-web/browser/conversations/${encodeURIComponent(id)}/attachments${qs({ port, account, maxTurns: args.maxTurns })}`);
     }
     case 'download':
-      return postRaw('/gemini-web/browser/attachments/download', pickDefined(args, ['port', 'account', 'url']));
+      return postRaw('/gemini-web/browser/attachments/download', pickDefined(args, ['port', 'account', 'url', 'savePath']));
     case 'connectors':
       return getRaw(`/gemini-web/browser/connectors${qs({ port, account, connector: args.connector, includeTools: args.includeTools })}`);
     case 'turn': {

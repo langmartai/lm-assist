@@ -391,11 +391,15 @@ KVM uses \`qemu:///system\`. Strict name/path charsets guard privileged executio
 
   'gemini-web': `# Guide: Gemini Web (gemini.google.com) multi-account CDP bridge
 Each account gets its own persistent Chrome profile + CDP port (auto-allocated from \`9225\` in \`~/.lm-assist/gemini-web/accounts.json\`):
-- \`gemini_web_query({node?, action, account?, port?, convId?, responseId?, url?, limit?, cursor?, maxTurns?})\`
+- \`gemini_web_query({node?, action, account?, port?, convId?, responseId?, url?, savePath?, limit?, cursor?, maxTurns?})\`
   • \`action\`: \`accounts\` | \`overview\` | \`login-status\` | \`health-check\` | \`identify\` | \`models\` | \`conversations\` | \`conversation\` | \`attachments\` | \`download\` | \`usage\` | \`profile\` | \`gems\` | \`saved-info\` | \`scheduled-tasks\` | \`extensions\` | \`notebooks\` | \`subscription\` | \`turn\`.
 - \`gemini_web_mutate({node?, action, account?, port?, ...})\`
-  • \`action\`: \`login\` | \`set-default\` | \`remove-account\` | \`install-idle-banner\` | \`send\` (text/image/video) | \`create\` | \`rename\` | \`delete\` (destructive) | \`switch-model\` | \`select-tool\` | \`upload\` (25 MiB max) | \`process-file\` | \`rpc\`.
-- Start with \`gemini_web_query({action:"accounts"})\`. Pass \`account="<email|profile>"\` on any call to target a specific account (fails closed with \`ACCOUNT_NOT_FOUND\` if unknown). If signed out, call \`gemini_web_mutate({action:"login", profile:"<name>"})\` so the user signs in manually (never enter credentials).`,
+  • \`action\`: \`login\` | \`set-default\` | \`remove-account\` | \`install-idle-banner\` | \`send\` (text/image/video) | \`create\` | \`rename\` | \`delete\` (destructive) | \`switch-mode\` | \`switch-model\` | \`select-tool\` | \`upload\` (25 MiB max) | \`process-file\` | \`rpc\`.
+- Start with \`gemini_web_query({action:"accounts"})\`. Pass \`account="<email|profile>"\` on any call to target a specific account (fails closed with \`ACCOUNT_NOT_FOUND\` if unknown). If signed out, call \`gemini_web_mutate({action:"login", profile:"<name>"})\` so the user signs in manually (never enter credentials).
+- **Generated images (Chat mode vs Task mode) & full-res download to disk:**
+  • **Chat mode:** \`gemini_web_mutate({action:"create", mode:"chat", model:"Neon", tool:"image", prompt:"..."})\` selects \`Create image\` cleanly after mode/model switches and returns \`domMedia.imgs[].src\` (\`blob:https://gemini.google.com/...\`, full-res e.g. 864×1152+) plus \`attachments[]\`.
+  • **Task mode (\`Nano Banana · generate_image\`):** \`Create image\` is NOT in the Task-mode Upload & tools menu. Omit \`tool\` (or if \`tool:"image"\` is passed, it is skipped cleanly) and send an image-generation prompt directly with \`mode:"task"\`; Gemini invokes \`Nano Banana · generate_image\` natively and renders the full-res \`blob:\` image in \`domMedia.imgs\`.
+  • **Always pass \`savePath\` when downloading images:** \`gemini_web_query({action:"download", account, url, savePath:"C:\\\\path\\\\to\\\\out.png"})\` writes full-resolution bytes atomically to disk and returns compact metadata \`{ok, savedPath, bytes, contentType, width, height, sha256}\` (avoiding the 64 KB MCP base64 truncation ceiling). Accepts both \`blob:https://gemini.google.com/...\` from \`domMedia.imgs[].src\` and \`https://lh3.googleusercontent.com/gg/...=s0\` (redirected across \`lh3.google.com\` using CDP session cookies).`,
 
   speaking: `# Guide: speaking & naming
 Tool handle IDs (\`bl_…\`, UUIDs, \`hostId\`s, \`c_…\`) are for tool arguments, not user-facing names.
