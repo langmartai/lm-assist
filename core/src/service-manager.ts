@@ -13,6 +13,24 @@ import * as os from 'os';
 import { rotateNow } from './utils/log-rotate';
 import { readTmuxServerPid, describeTmuxServerChange, type TmuxServerChange } from './terminal/tmux-server-guard';
 import { planWindowsStart, windowsDriveHealth, describeRedirectOutcome, INTERACTIVE_TASK, type WindowsStartFacts } from './windows-session-guard';
+import {
+  callComponentAction,
+  computeBuildFingerprint,
+  detectBuildChanges,
+  fetchComponents,
+  planSmartRestart,
+  probeCoreHealth,
+  readApiToken,
+  readRuntimeFingerprint,
+  resolveLiveCoreDistDir,
+  writeRuntimeFingerprint,
+  type BuildChanges,
+  type ComponentActionResult,
+  type CoreHealthInfo,
+  type ParsedLifecycleScope,
+  type RemoteComponentView,
+  type SmartRestartPlan,
+} from './lifecycle-scope';
 
 // ─── Paths ──────────────────────────────────────────────────
 
@@ -94,6 +112,8 @@ export interface ServiceConfig {
   apiPort?: number;
   webPort?: number;
   projectPath?: string;
+  /** Optional launch mode override for Core (`'kernel'` runs `cli.js kernel --connect-hub`). */
+  mode?: 'auto' | 'kernel' | 'legacy';
 }
 
 function loadEnv(rootDir?: string): Record<string, string> {
@@ -528,8 +548,75 @@ async function startCoreViaInteractiveTask(
   return describeRedirectOutcome(healthy, livePid ? windowsSessionOfPid(livePid) : null, task);
 }
 
+function resolveLaunchSubcommand(
+  coreDir: string,
+  requestedMode?: 'auto' | 'kernel' | 'legacy',
+): 'kernel' | 'serve' {
+  const mode = requestedMode && requestedMode !== 'auto'
+    ? requestedMode
+    : (process.env.LM_ASSIST_MODE === 'kernel' ? 'kernel' : 'legacy');
+  if (mode === 'kernel' && fs.existsSync(path.join(coreDir, 'dist', 'kernel', 'index.js'))) {
+    return 'kernel';
+  }
+  return 'serve';
+}
+
+async function recordRuntimeFingerprintForEnv(
+  envKind: 'prod' | 'dev',
+  apiPort: number,
+  rootDir: string,
+  parts?: { kernel?: boolean; nonKernel?: boolean; web?: boolean },
+): Promise<void> {
+  try {
+    const health = await probeCoreHealth(apiPort);
+    if (!health) return;
+    const { coreDistDir, coreSrcDir } = resolveLiveCoreDistDir(health, rootDir);
+    const webDir = path.join(rootDir, 'web');
+    const fp = computeBuildFingerprint({ coreDistDir, coreSrcDir, webDir });
+    const coreStartedAtMs = health.uptimeMs !== null ? Date.now() - health.uptimeMs : null;
+    const existing = readRuntimeFingerprint(envKind);
+    const sameCore =
+      existing !== null &&
+      ((existing.corePid !== null && health.pid !== null && existing.corePid === health.pid) ||
+        (existing.coreStartedAtMs !== null && coreStartedAtMs !== null && Math.abs(existing.coreStartedAtMs - coreStartedAtMs) <= 10_000));
+
+    // When only a subset of the system was restarted (e.g. only non-kernel workers or Web),
+    // preserve the existing hashes for slices that were NOT restarted so pending changes are
+    // never silently masked.
+    if (parts && (!parts.kernel || !parts.nonKernel || !parts.web)) {
+      if (!sameCore || !existing) {
+        // Without a matching baseline for the still-running kernel, skip recording rather
+        // than stamping un-restarted kernel files as live.
+        return;
+      }
+      writeRuntimeFingerprint(envKind, {
+        ...existing,
+        nonKernelHash: parts.nonKernel ? fp.nonKernelHash : existing.nonKernelHash,
+        webBuildId: parts.web ? fp.webBuildId : existing.webBuildId,
+        coreHash: (parts.kernel && parts.nonKernel) ? fp.coreHash : existing.coreHash,
+        recordedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    writeRuntimeFingerprint(envKind, {
+      version: 1,
+      envKind,
+      corePid: health.pid,
+      coreStartedAtMs,
+      coreDistDir,
+      webDir,
+      kernelHash: fp.kernelHash,
+      nonKernelHash: fp.nonKernelHash,
+      coreHash: fp.coreHash,
+      webBuildId: fp.webBuildId,
+      recordedAt: new Date().toISOString(),
+    });
+  } catch { /* best effort */ }
+}
+
 export async function startCore(config?: ServiceConfig): Promise<{ success: boolean; message: string }> {
-  const { apiPort, projectPath } = getConfig(config);
+  const { apiPort, webPort, projectPath } = getConfig(config);
 
   // Already running?
   if (await checkHealth(apiPort)) {
@@ -581,11 +668,20 @@ export async function startCore(config?: ServiceConfig): Promise<{ success: bool
   forwardEnv.API_PORT = String(apiPort);
   // The HTTPS terminator (LM_HTTPS=1) proxies to the web port — make sure the core
   // process knows the actual one even when only defaults are in play.
-  if (!forwardEnv.WEB_PORT) forwardEnv.WEB_PORT = String(getConfig(config).webPort);
+  if (!forwardEnv.WEB_PORT) forwardEnv.WEB_PORT = String(webPort);
+
+  const subcommand = resolveLaunchSubcommand(getCoreDir(), config?.mode);
+  const cliArgs = subcommand === 'kernel'
+    ? [getCliJs(), 'kernel', '--port', String(apiPort), '--connect-hub']
+    : [getCliJs(), 'serve', '--port', String(apiPort), '--project', projectPath];
+  if (subcommand === 'kernel') {
+    forwardEnv.ASSIST_WEB_PORT = String(webPort);
+    forwardEnv.LM_KERNEL_CONNECT_HUB = 'true';
+  }
 
   const child = spawnDetached(
     process.execPath,
-    [getCliJs(), 'serve', '--port', String(apiPort), '--project', projectPath],
+    cliArgs,
     getCoreLog(),
     forwardEnv,
     getCoreDir(),
@@ -603,7 +699,9 @@ export async function startCore(config?: ServiceConfig): Promise<{ success: bool
       const nodePid = await findPidByPort(apiPort);
       if (nodePid) writePid(getCorePidFile(), nodePid);
     }
-    return { success: true, message: `Core API started on port ${apiPort}` };
+    await recordRuntimeFingerprintForEnv('prod', apiPort, getRepoRoot());
+    const label = subcommand === 'kernel' ? 'Core Kernel (lm-kernel)' : 'Core API';
+    return { success: true, message: `${label} started on port ${apiPort}` };
   }
   return { success: false, message: `Core API did not become healthy within 30s. Check ${getCoreLog()}` };
 }
@@ -771,6 +869,7 @@ export async function startWeb(config?: ServiceConfig): Promise<{ success: boole
       const nodePid = await findPidByPort(webPort);
       if (nodePid) writePid(getWebPidFile(), nodePid);
     }
+    await recordRuntimeFingerprintForEnv('prod', apiPort, getRepoRoot());
     return { success: true, message: `Web started on port ${webPort}` };
   }
   return { success: false, message: `Web did not start within 30s. Check ${getWebLog()}` };
@@ -910,14 +1009,43 @@ export async function status(config?: ServiceConfig): Promise<ServiceStatus> {
 
 // ─── Restart ──────────────────────────────────────────────────
 
+async function resolvePreservedCoreMode(
+  apiPort: number,
+  requested?: 'auto' | 'kernel' | 'legacy',
+): Promise<'kernel' | 'legacy' | 'auto'> {
+  if (requested && requested !== 'auto') return requested;
+  const health = await probeCoreHealth(apiPort);
+  if (health?.role === 'lm-kernel') return 'kernel';
+  return 'auto';
+}
+
+export async function restartCore(config?: ServiceConfig): Promise<{ core: { success: boolean; message: string }; tmux: TmuxServerChange }> {
+  const { apiPort } = getConfig(config);
+  const mode = await resolvePreservedCoreMode(apiPort, config?.mode);
+  const before = readTmuxServerPid();
+  await stopCore(config);
+  await sleep(2000);
+  const core = await startCore({ ...config, mode });
+  const tmux = describeTmuxServerChange(before, readTmuxServerPid());
+  return { core, tmux };
+}
+
+export async function restartWeb(config?: ServiceConfig): Promise<{ success: boolean; message: string }> {
+  await stopWeb(config);
+  await sleep(1000);
+  return startWeb(config);
+}
+
 export async function restartAll(config?: ServiceConfig): Promise<{ core: { success: boolean; message: string }; web: { success: boolean; message: string }; tmux: TmuxServerChange }> {
   // Sample the tmux server pid across the restart. On 2026-07-28 a restart on prod
   // reaped the tmux server and every Claude Code pane on the node, and still
   // reported success — nothing in this path was watching the thing that died.
+  const { apiPort } = getConfig(config);
+  const mode = await resolvePreservedCoreMode(apiPort, config?.mode);
   const before = readTmuxServerPid();
   await stopAll(config);
   await sleep(2000);
-  const started = await startAll(config);
+  const started = await startAll({ ...config, mode });
   const tmux = describeTmuxServerChange(before, readTmuxServerPid());
   return { ...started, tmux };
 }
@@ -1076,117 +1204,111 @@ export function getDevConfig(): { enabled: boolean; repoPath: string | null } {
   }
 }
 
-export async function startDevAll(devRepoPath: string): Promise<{ core: { success: boolean; message: string }; web: { success: boolean; message: string } }> {
+export async function startDevCore(devRepoPath: string, mode?: 'auto' | 'kernel' | 'legacy'): Promise<{ success: boolean; message: string }> {
   const devCoreDir = path.join(devRepoPath, 'core');
-  const devWebDir = path.join(devRepoPath, 'web');
   const devCliJs = path.join(devCoreDir, 'dist', 'cli.js');
-
-  // Start dev core
-  let coreResult: { success: boolean; message: string };
   if (await checkHealth(DEV_API_PORT)) {
-    coreResult = { success: true, message: `Dev Core API already running on port ${DEV_API_PORT}` };
-  } else if (!fs.existsSync(devCliJs)) {
-    coreResult = { success: false, message: `Dev core not built. Run: cd ${devRepoPath} && ./core.sh build (cli.js not found at ${devCliJs})` };
-  } else {
-    const forwardEnv: Record<string, string> = {};
-    const dotenv = loadEnv(devRepoPath);
-    for (const key of ['ANTHROPIC_API_KEY', 'TIER_AGENT_HUB_URL', 'TIER_AGENT_API_KEY']) {
-      const val = process.env[key] || dotenv[key];
-      if (val) forwardEnv[key] = val;
-    }
-    // Harness provider fallback, forwarded by PREFIX (see startCore).
-    for (const [key, val] of Object.entries({ ...dotenv, ...process.env })) {
-      if (key.startsWith('LM_HARNESS_') && val) forwardEnv[key] = String(val);
-    }
-    forwardEnv.API_PORT = String(DEV_API_PORT);
+    return { success: true, message: `Dev Core API already running on port ${DEV_API_PORT}` };
+  }
+  if (!fs.existsSync(devCliJs)) {
+    return { success: false, message: `Dev core not built. Run: cd ${devRepoPath} && ./core.sh build (cli.js not found at ${devCliJs})` };
+  }
+  const forwardEnv: Record<string, string> = {};
+  const dotenv = loadEnv(devRepoPath);
+  for (const key of ['ANTHROPIC_API_KEY', 'TIER_AGENT_HUB_URL', 'TIER_AGENT_API_KEY']) {
+    const val = process.env[key] || dotenv[key];
+    if (val) forwardEnv[key] = val;
+  }
+  // Harness provider fallback, forwarded by PREFIX (see startCore).
+  for (const [key, val] of Object.entries({ ...dotenv, ...process.env })) {
+    if (key.startsWith('LM_HARNESS_') && val) forwardEnv[key] = String(val);
+  }
+  forwardEnv.API_PORT = String(DEV_API_PORT);
 
-    const child = spawnDetached(
-      process.execPath,
-      [devCliJs, 'serve', '--port', String(DEV_API_PORT), '--project', os.homedir()],
-      getDevCoreLog(),
-      forwardEnv,
-      devCoreDir,
-    );
-    if (child.pid) writePid(getDevCorePidFile(), child.pid);
-
-    const healthy = await waitForHealth(DEV_API_PORT, 30_000);
-    coreResult = healthy
-      ? { success: true, message: `Dev Core API started on port ${DEV_API_PORT}` }
-      : { success: false, message: `Dev Core API did not become healthy within 30s. Check ${getDevCoreLog()}` };
+  const subcommand = resolveLaunchSubcommand(devCoreDir, mode);
+  const cliArgs = subcommand === 'kernel'
+    ? [devCliJs, 'kernel', '--port', String(DEV_API_PORT), '--connect-hub']
+    : [devCliJs, 'serve', '--port', String(DEV_API_PORT), '--project', os.homedir()];
+  if (subcommand === 'kernel') {
+    forwardEnv.ASSIST_WEB_PORT = String(DEV_WEB_PORT);
+    forwardEnv.LM_KERNEL_CONNECT_HUB = 'true';
   }
 
-  // Start dev web
-  let webResult: { success: boolean; message: string };
-  if (await checkPort(DEV_WEB_PORT)) {
-    webResult = { success: true, message: `Dev Web already running on port ${DEV_WEB_PORT}` };
-  } else {
-    const standaloneServer = path.join(devWebDir, '.next', 'standalone', 'web', 'server.js');
-    const hasStandalone = fs.existsSync(standaloneServer);
+  const child = spawnDetached(
+    process.execPath,
+    cliArgs,
+    getDevCoreLog(),
+    forwardEnv,
+    devCoreDir,
+  );
+  if (child.pid) writePid(getDevCorePidFile(), child.pid);
 
-    if (!hasStandalone && !fs.existsSync(path.join(devWebDir, '.next'))) {
-      webResult = { success: false, message: `Dev web not built. Run: cd ${devRepoPath}/web && npx next build` };
-    } else {
-      const devDotenv = loadEnv(devRepoPath);
-      const webEnv: Record<string, string> = {
-        PORT: String(DEV_WEB_PORT),
-        HOSTNAME: '0.0.0.0',
-        NEXT_PUBLIC_LOCAL_API_PORT: String(DEV_API_PORT),
-      };
-      // Forward relevant env vars
-      for (const key of ['NEXT_PUBLIC_LOCAL_API_PORT', 'GATEWAY_TYPE1_URL']) {
-        const val = process.env[key] || devDotenv[key];
-        if (val) webEnv[key] = val;
-      }
-
-      let child: ChildProcess;
-      if (hasStandalone) {
-        ensureStandaloneAssetLink(
-          path.join(devWebDir, '.next', 'static'),
-          path.join(devWebDir, '.next', 'standalone', 'web', '.next', 'static'),
-        );
-        ensureStandaloneAssetLink(
-          path.join(devWebDir, 'public'),
-          path.join(devWebDir, '.next', 'standalone', 'web', 'public'),
-        );
-        child = spawnDetached(process.execPath, [standaloneServer], getDevWebLog(), webEnv, devWebDir);
-      } else {
-        const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-        child = spawnDetached(npxCmd, ['next', 'start', '-p', String(DEV_WEB_PORT)], getDevWebLog(), webEnv, devWebDir);
-      }
-      if (child.pid) writePid(getDevWebPidFile(), child.pid);
-
-      const ready = await waitForPort(DEV_WEB_PORT, 30_000);
-      webResult = ready
-        ? { success: true, message: `Dev Web started on port ${DEV_WEB_PORT}` }
-        : { success: false, message: `Dev Web did not start within 30s. Check ${getDevWebLog()}` };
+  const healthy = await waitForHealth(DEV_API_PORT, 30_000);
+  if (healthy) {
+    if (process.platform === 'win32') {
+      const nodePid = await findPidByPort(DEV_API_PORT);
+      if (nodePid) writePid(getDevCorePidFile(), nodePid);
     }
+    await recordRuntimeFingerprintForEnv('dev', DEV_API_PORT, devRepoPath);
+    const label = subcommand === 'kernel' ? 'Dev Core Kernel (lm-kernel)' : 'Dev Core API';
+    return { success: true, message: `${label} started on port ${DEV_API_PORT}` };
   }
-
-  return { core: coreResult, web: webResult };
+  return { success: false, message: `Dev Core API did not become healthy within 30s. Check ${getDevCoreLog()}` };
 }
 
-export async function stopDevAll(): Promise<{ core: { success: boolean; message: string }; web: { success: boolean; message: string } }> {
-  // Stop dev web
-  let webStopped = false;
-  const webPid = readPid(getDevWebPidFile());
-  if (webPid && isPidAlive(webPid)) {
-    await killByPid(webPid);
-    webStopped = true;
-    await sleep(1000);
-  }
+export async function startDevWeb(devRepoPath: string): Promise<{ success: boolean; message: string }> {
+  const devWebDir = path.join(devRepoPath, 'web');
   if (await checkPort(DEV_WEB_PORT)) {
-    await killByPort(DEV_WEB_PORT);
-    webStopped = true;
-    await sleep(1000);
+    return { success: true, message: `Dev Web already running on port ${DEV_WEB_PORT}` };
   }
-  removePid(getDevWebPidFile());
-  const webResult = webStopped
-    ? (await checkPort(DEV_WEB_PORT)
-        ? { success: false, message: `Dev Web stop attempted but port ${DEV_WEB_PORT} is still in use` }
-        : { success: true, message: 'Dev Web stopped' })
-    : { success: true, message: 'Dev Web was not running' };
+  const standaloneServer = path.join(devWebDir, '.next', 'standalone', 'web', 'server.js');
+  const hasStandalone = fs.existsSync(standaloneServer);
 
-  // Stop dev core
+  if (!hasStandalone && !fs.existsSync(path.join(devWebDir, '.next'))) {
+    return { success: false, message: `Dev web not built. Run: cd ${devRepoPath}/web && npx next build` };
+  }
+  const devDotenv = loadEnv(devRepoPath);
+  const webEnv: Record<string, string> = {
+    PORT: String(DEV_WEB_PORT),
+    HOSTNAME: '0.0.0.0',
+    NEXT_PUBLIC_LOCAL_API_PORT: String(DEV_API_PORT),
+    LM_LOCAL_API_PORT: String(DEV_API_PORT),
+  };
+  for (const key of ['NEXT_PUBLIC_LOCAL_API_PORT', 'GATEWAY_TYPE1_URL']) {
+    const val = process.env[key] || devDotenv[key];
+    if (val) webEnv[key] = val;
+  }
+
+  let child: ChildProcess;
+  if (hasStandalone) {
+    ensureStandaloneAssetLink(
+      path.join(devWebDir, '.next', 'static'),
+      path.join(devWebDir, '.next', 'standalone', 'web', '.next', 'static'),
+    );
+    ensureStandaloneAssetLink(
+      path.join(devWebDir, 'public'),
+      path.join(devWebDir, '.next', 'standalone', 'web', 'public'),
+    );
+    child = spawnDetached(process.execPath, [standaloneServer], getDevWebLog(), webEnv, devWebDir);
+  } else {
+    const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+    child = spawnDetached(npxCmd, ['next', 'start', '-p', String(DEV_WEB_PORT)], getDevWebLog(), webEnv, devWebDir);
+  }
+  if (child.pid) writePid(getDevWebPidFile(), child.pid);
+
+  const ready = await waitForPort(DEV_WEB_PORT, 30_000);
+  if (ready) {
+    if (process.platform === 'win32') {
+      const nodePid = await findPidByPort(DEV_WEB_PORT);
+      if (nodePid) writePid(getDevWebPidFile(), nodePid);
+    }
+    await recordRuntimeFingerprintForEnv('dev', DEV_API_PORT, devRepoPath);
+    return { success: true, message: `Dev Web started on port ${DEV_WEB_PORT}` };
+  }
+  return { success: false, message: `Dev Web did not start within 30s. Check ${getDevWebLog()}` };
+}
+
+export async function stopDevCore(): Promise<{ success: boolean; message: string }> {
   let coreStopped = false;
   const corePid = readPid(getDevCorePidFile());
   if (corePid && isPidAlive(corePid)) {
@@ -1200,12 +1322,59 @@ export async function stopDevAll(): Promise<{ core: { success: boolean; message:
     await sleep(1000);
   }
   removePid(getDevCorePidFile());
-  const coreResult = coreStopped
+  return coreStopped
     ? (await checkPort(DEV_API_PORT)
         ? { success: false, message: `Dev Core API stop attempted but port ${DEV_API_PORT} is still in use` }
         : { success: true, message: 'Dev Core API stopped' })
     : { success: true, message: 'Dev Core API was not running' };
+}
 
+export async function stopDevWeb(): Promise<{ success: boolean; message: string }> {
+  let webStopped = false;
+  const webPid = readPid(getDevWebPidFile());
+  if (webPid && isPidAlive(webPid)) {
+    await killByPid(webPid);
+    webStopped = true;
+    await sleep(1000);
+  }
+  if (await checkPort(DEV_WEB_PORT)) {
+    await killByPort(DEV_WEB_PORT);
+    webStopped = true;
+    await sleep(1000);
+  }
+  removePid(getDevWebPidFile());
+  return webStopped
+    ? (await checkPort(DEV_WEB_PORT)
+        ? { success: false, message: `Dev Web stop attempted but port ${DEV_WEB_PORT} is still in use` }
+        : { success: true, message: 'Dev Web stopped' })
+    : { success: true, message: 'Dev Web was not running' };
+}
+
+export async function restartDevCore(devRepoPath: string, mode?: 'auto' | 'kernel' | 'legacy'): Promise<{ core: { success: boolean; message: string }; tmux: TmuxServerChange }> {
+  const resolved = await resolvePreservedCoreMode(DEV_API_PORT, mode);
+  const before = readTmuxServerPid();
+  await stopDevCore();
+  await sleep(2000);
+  const core = await startDevCore(devRepoPath, resolved);
+  const tmux = describeTmuxServerChange(before, readTmuxServerPid());
+  return { core, tmux };
+}
+
+export async function restartDevWeb(devRepoPath: string): Promise<{ success: boolean; message: string }> {
+  await stopDevWeb();
+  await sleep(1000);
+  return startDevWeb(devRepoPath);
+}
+
+export async function startDevAll(devRepoPath: string): Promise<{ core: { success: boolean; message: string }; web: { success: boolean; message: string } }> {
+  const coreResult = await startDevCore(devRepoPath);
+  const webResult = await startDevWeb(devRepoPath);
+  return { core: coreResult, web: webResult };
+}
+
+export async function stopDevAll(): Promise<{ core: { success: boolean; message: string }; web: { success: boolean; message: string } }> {
+  const webResult = await stopDevWeb();
+  const coreResult = await stopDevCore();
   return { core: coreResult, web: webResult };
 }
 
@@ -1241,4 +1410,647 @@ export function readDevLog(service: 'core' | 'web', lines: number = 100): string
   } catch {
     return `No dev log found at ${logPath}`;
   }
+}
+
+// ─── Scoped & Smart Lifecycle Entrypoints ───────────────────
+
+export interface ScopedLifecycleOptions {
+  env?: 'prod' | 'dev';
+  devRepoPath?: string;
+}
+
+export interface ScopedActionResult {
+  env: 'prod' | 'dev';
+  action: 'start' | 'stop' | 'restart';
+  mode: ParsedLifecycleScope['mode'];
+  dryRun: boolean;
+  success: boolean;
+  coreRole: string | null;
+  componentsApiAvailable: boolean;
+  reasons: string[];
+  kernel?: { action: 'started' | 'stopped' | 'restarted' | 'kept' | 'skipped'; success: boolean; message: string };
+  web?: { action: 'started' | 'stopped' | 'restarted' | 'kept' | 'skipped'; success: boolean; message: string };
+  hub?: { action: 'connected' | 'disconnected' | 'restarted' | 'skipped'; success: boolean; message: string };
+  componentResults: ComponentActionResult[];
+  plan?: SmartRestartPlan;
+  changes?: BuildChanges;
+  tmux?: TmuxServerChange;
+  notes: string[];
+}
+
+export interface ScopedStatusResult {
+  env: 'prod' | 'dev';
+  apiPort: number;
+  webPort: number;
+  core: {
+    running: boolean;
+    healthy: boolean;
+    port: number;
+    pid: number | null;
+    role: string | null;
+    version: string | null;
+    uptimeMs: number | null;
+    runningFrom: string | null;
+    mcpEnabled: boolean | null;
+  };
+  web: { running: boolean; port: number; pid: number | null };
+  driveable?: boolean;
+  driveWarning?: string | null;
+  componentsAvailable: boolean;
+  components: RemoteComponentView[];
+  componentCounts: {
+    total: number;
+    ready: number;
+    stopped: number;
+    disabled: number;
+    unhealthy: number;
+  } | null;
+  changes?: BuildChanges;
+  filter: {
+    includeKernel: boolean;
+    includeNonKernel: boolean;
+    includeWeb: boolean;
+    components: string[];
+    all: boolean;
+  };
+}
+
+interface EnvTarget {
+  env: 'prod' | 'dev';
+  apiPort: number;
+  webPort: number;
+  rootDir: string;
+  startCore: (mode?: 'auto' | 'kernel' | 'legacy') => Promise<{ success: boolean; message: string }>;
+  stopCore: () => Promise<{ success: boolean; message: string }>;
+  restartCore: (mode?: 'auto' | 'kernel' | 'legacy') => Promise<{ core: { success: boolean; message: string }; tmux: TmuxServerChange }>;
+  startWeb: () => Promise<{ success: boolean; message: string }>;
+  stopWeb: () => Promise<{ success: boolean; message: string }>;
+  restartWeb: () => Promise<{ success: boolean; message: string }>;
+}
+
+function makeEnvTarget(opts?: ScopedLifecycleOptions): EnvTarget {
+  const env = opts?.env || 'prod';
+  if (env === 'dev') {
+    const repoPath = opts?.devRepoPath || getDevConfig().repoPath || getRepoRoot();
+    return {
+      env: 'dev',
+      apiPort: DEV_API_PORT,
+      webPort: DEV_WEB_PORT,
+      rootDir: repoPath,
+      startCore: (mode) => startDevCore(repoPath, mode),
+      stopCore: () => stopDevCore(),
+      restartCore: (mode) => restartDevCore(repoPath, mode),
+      startWeb: () => startDevWeb(repoPath),
+      stopWeb: () => stopDevWeb(),
+      restartWeb: () => restartDevWeb(repoPath),
+    };
+  }
+  const cfg = getConfig();
+  return {
+    env: 'prod',
+    apiPort: cfg.apiPort,
+    webPort: cfg.webPort,
+    rootDir: getRepoRoot(),
+    startCore: (mode) => startCore({ mode }),
+    stopCore: () => stopCore(),
+    restartCore: (mode) => restartCore({ mode }),
+    startWeb: () => startWeb(),
+    stopWeb: () => stopWeb(),
+    restartWeb: () => restartWeb(),
+  };
+}
+
+async function callHubEndpoint(apiPort: number, endpoint: '/hub/connect' | '/hub/disconnect' | '/hub/reconnect'): Promise<{ success: boolean; message: string }> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${apiPort}${endpoint}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...readApiToken() },
+      body: '{}',
+      signal: AbortSignal.timeout(10_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok || json?.success === false) {
+      const msg = typeof json?.error === 'string' ? json.error : json?.error?.message || `HTTP ${res.status}`;
+      return { success: false, message: msg };
+    }
+    return { success: true, message: endpoint === '/hub/disconnect' ? 'Hub disconnected' : endpoint === '/hub/connect' ? 'Hub connected' : 'Hub reconnected' };
+  } catch (err) {
+    return { success: false, message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function isWebComponentActive(components: RemoteComponentView[]): boolean {
+  return components.some(
+    (c) => c.id === 'web-ui' && (c.state === 'ready' || c.state === 'starting' || c.state === 'unhealthy'),
+  );
+}
+
+function isRunningState(state: string): boolean {
+  return state === 'ready' || state === 'starting' || state === 'unhealthy' || state === 'draining';
+}
+
+function selectOptionalWorkers(
+  components: RemoteComponentView[],
+  opts: { mode: 'running' | 'active' | 'always-on' | 'all-optional'; excludeWebUi?: boolean },
+): string[] {
+  return components
+    .filter((c) => {
+      if (c.required || !c.enabled || !c.hasEntry) return false;
+      if (opts.excludeWebUi && c.id === 'web-ui') return false;
+      if (opts.mode === 'all-optional') return true;
+      if (opts.mode === 'always-on') return c.activation === 'always-on';
+      if (opts.mode === 'running') return isRunningState(c.state);
+      return isRunningState(c.state) || c.activation === 'always-on';
+    })
+    .map((c) => c.id);
+}
+
+async function runComponentBatch(
+  apiPort: number,
+  components: RemoteComponentView[],
+  ids: string[],
+  action: 'start' | 'stop' | 'restart' | 'rebuild',
+): Promise<ComponentActionResult[]> {
+  const results: ComponentActionResult[] = [];
+  for (const id of ids) {
+    const comp = components.find((c) => c.id === id);
+    if (!comp) {
+      results.push({ ok: false, id, action, error: `Unknown component "${id}"` });
+      continue;
+    }
+    if (comp.required && !comp.hasEntry) {
+      results.push({
+        ok: false,
+        id,
+        action,
+        error: `Component "${id}" is kernel-resident (in-process) — use the "kernel" target instead`,
+      });
+      continue;
+    }
+    results.push(await callComponentAction(apiPort, id, action));
+  }
+  return results;
+}
+
+export async function startScoped(
+  scope: ParsedLifecycleScope,
+  opts?: ScopedLifecycleOptions,
+): Promise<ScopedActionResult> {
+  const envTarget = makeEnvTarget(opts);
+  const res: ScopedActionResult = {
+    env: envTarget.env,
+    action: 'start',
+    mode: scope.mode,
+    dryRun: scope.dryRun,
+    success: true,
+    coreRole: null,
+    componentsApiAvailable: false,
+    reasons: [],
+    componentResults: [],
+    notes: [],
+  };
+
+  const health = await probeCoreHealth(envTarget.apiPort);
+  const compResp = health ? await fetchComponents(envTarget.apiPort) : { available: false, components: [] as RemoteComponentView[] };
+  res.coreRole = health?.role ?? null;
+  res.componentsApiAvailable = compResp.available;
+
+  const isDefaultOrAll = scope.mode === 'default' || scope.mode === 'all';
+  const wantKernel = isDefaultOrAll || scope.includeKernel;
+  const wantWeb = isDefaultOrAll || scope.includeWeb;
+  const wantAllNonKernel = scope.includeAllNonKernelComponents;
+  const wantExplicitComps = scope.components.length > 0;
+  const wantHub = scope.includeHub;
+
+  if (wantKernel) {
+    if (scope.dryRun) {
+      res.kernel = { action: 'started', success: true, message: `[dry-run] Would start Core (${scope.coreMode}) on port ${envTarget.apiPort}` };
+    } else {
+      const k = await envTarget.startCore(scope.coreMode);
+      res.kernel = { action: 'started', success: k.success, message: k.message };
+      if (!k.success) res.success = false;
+    }
+  }
+
+  // Re-probe components if we just started kernel
+  let activeComps = compResp;
+  if (!scope.dryRun && wantKernel && res.kernel?.success && (wantAllNonKernel || wantExplicitComps)) {
+    const postHealth = await probeCoreHealth(envTarget.apiPort);
+    res.coreRole = postHealth?.role ?? res.coreRole;
+    if (postHealth) {
+      activeComps = await fetchComponents(envTarget.apiPort);
+      res.componentsApiAvailable = activeComps.available;
+    }
+  }
+
+  const webCompActive = isWebComponentActive(activeComps.components);
+  if (wantWeb && !(wantAllNonKernel && webCompActive)) {
+    if (scope.dryRun) {
+      res.web = { action: 'started', success: true, message: `[dry-run] Would start Web on port ${envTarget.webPort}` };
+    } else {
+      const w = await envTarget.startWeb();
+      res.web = { action: 'started', success: w.success, message: w.message };
+      if (!w.success) res.success = false;
+    }
+  }
+
+  if (wantAllNonKernel || wantExplicitComps) {
+    if (!activeComps.available) {
+      if (wantExplicitComps) {
+        res.success = false;
+        res.notes.push(`Cannot start component(s) ${scope.components.join(', ')}: Core API has no /components endpoint or is not running.`);
+      } else {
+        res.notes.push('Core API has no /components endpoint (monolithic mode) — optional components are built into Core.');
+      }
+    } else {
+      const ids = wantExplicitComps
+        ? scope.components
+        : selectOptionalWorkers(activeComps.components, {
+            mode: scope.includeStopped ? 'all-optional' : 'always-on',
+            excludeWebUi: !wantWeb || !webCompActive,
+          });
+      if (ids.length === 0) {
+        res.notes.push('No stopped always-on optional components to start (on-demand workers start automatically on first request; pass --all-components to start all).');
+      } else if (scope.dryRun) {
+        res.notes.push(`[dry-run] Would start component(s): ${ids.join(', ')}`);
+      } else {
+        res.componentResults = await runComponentBatch(envTarget.apiPort, activeComps.components, ids, 'start');
+        if (res.componentResults.some((r) => !r.ok)) res.success = false;
+      }
+    }
+  }
+
+  if (wantHub) {
+    if (scope.dryRun) {
+      res.hub = { action: 'connected', success: true, message: '[dry-run] Would connect Hub client' };
+    } else {
+      const h = await callHubEndpoint(envTarget.apiPort, '/hub/connect');
+      res.hub = { action: 'connected', success: h.success, message: h.message };
+      if (!h.success) res.success = false;
+    }
+  }
+
+  return res;
+}
+
+export async function stopScoped(
+  scope: ParsedLifecycleScope,
+  opts?: ScopedLifecycleOptions,
+): Promise<ScopedActionResult> {
+  const envTarget = makeEnvTarget(opts);
+  const res: ScopedActionResult = {
+    env: envTarget.env,
+    action: 'stop',
+    mode: scope.mode,
+    dryRun: scope.dryRun,
+    success: true,
+    coreRole: null,
+    componentsApiAvailable: false,
+    reasons: [],
+    componentResults: [],
+    notes: [],
+  };
+
+  const health = await probeCoreHealth(envTarget.apiPort);
+  const compResp = health ? await fetchComponents(envTarget.apiPort) : { available: false, components: [] as RemoteComponentView[] };
+  res.coreRole = health?.role ?? null;
+  res.componentsApiAvailable = compResp.available;
+
+  const isDefaultOrAll = scope.mode === 'default' || scope.mode === 'all';
+  const wantKernel = isDefaultOrAll || scope.includeKernel;
+  const wantWeb = isDefaultOrAll || scope.includeWeb;
+  const wantAllNonKernel = scope.includeAllNonKernelComponents;
+  const wantExplicitComps = scope.components.length > 0;
+  const wantHub = scope.includeHub;
+
+  const webCompActive = isWebComponentActive(compResp.components);
+
+  if (wantAllNonKernel || wantExplicitComps) {
+    if (!compResp.available) {
+      if (wantExplicitComps) {
+        res.success = false;
+        res.notes.push(`Cannot stop component(s) ${scope.components.join(', ')}: Core API has no /components endpoint or is not running.`);
+      } else {
+        res.notes.push('Core API has no /components endpoint (monolithic mode) — leaving Core running.');
+      }
+    } else {
+      const ids = wantExplicitComps
+        ? scope.components
+        : selectOptionalWorkers(compResp.components, {
+            mode: 'running',
+            excludeWebUi: !wantWeb || !webCompActive,
+          });
+      if (ids.length === 0) {
+        res.notes.push('No running optional components to stop.');
+      } else if (scope.dryRun) {
+        res.notes.push(`[dry-run] Would stop component(s): ${ids.join(', ')}`);
+      } else {
+        res.componentResults = await runComponentBatch(envTarget.apiPort, compResp.components, ids, 'stop');
+        if (res.componentResults.some((r) => !r.ok)) res.success = false;
+      }
+    }
+  }
+
+  if (wantWeb && !(wantAllNonKernel && webCompActive)) {
+    if (scope.dryRun) {
+      res.web = { action: 'stopped', success: true, message: `[dry-run] Would stop Web on port ${envTarget.webPort}` };
+    } else {
+      const w = await envTarget.stopWeb();
+      res.web = { action: 'stopped', success: w.success, message: w.message };
+      if (!w.success) res.success = false;
+    }
+  }
+
+  if (wantHub) {
+    if (scope.dryRun) {
+      res.hub = { action: 'disconnected', success: true, message: '[dry-run] Would disconnect Hub client' };
+    } else {
+      const h = await callHubEndpoint(envTarget.apiPort, '/hub/disconnect');
+      res.hub = { action: 'disconnected', success: h.success, message: h.message };
+      if (!h.success) res.success = false;
+    }
+  }
+
+  if (wantKernel) {
+    if (scope.dryRun) {
+      res.kernel = { action: 'stopped', success: true, message: `[dry-run] Would stop Core on port ${envTarget.apiPort}` };
+    } else {
+      const k = await envTarget.stopCore();
+      res.kernel = { action: 'stopped', success: k.success, message: k.message };
+      if (!k.success) res.success = false;
+    }
+  } else if (health?.role === 'lm-kernel' && (wantAllNonKernel || wantExplicitComps || wantWeb)) {
+    res.kernel = { action: 'kept', success: true, message: 'lm-kernel kept running (Hub/MCP preserved)' };
+  }
+
+  return res;
+}
+
+export async function restartScoped(
+  scope: ParsedLifecycleScope,
+  opts?: ScopedLifecycleOptions,
+): Promise<ScopedActionResult> {
+  const envTarget = makeEnvTarget(opts);
+  const res: ScopedActionResult = {
+    env: envTarget.env,
+    action: 'restart',
+    mode: scope.mode,
+    dryRun: scope.dryRun,
+    success: true,
+    coreRole: null,
+    componentsApiAvailable: false,
+    reasons: [],
+    componentResults: [],
+    notes: [],
+  };
+
+  const health = await probeCoreHealth(envTarget.apiPort);
+  const coreRunning = await checkPort(envTarget.apiPort);
+  const coreHealthy = !!health?.ok;
+  const webRunning = await checkPort(envTarget.webPort);
+  const compResp = health ? await fetchComponents(envTarget.apiPort) : { available: false, components: [] as RemoteComponentView[] };
+  res.coreRole = health?.role ?? null;
+  res.componentsApiAvailable = compResp.available;
+
+  const isSmart = scope.mode === 'default' || scope.mode === 'smart';
+  const compAction: 'restart' | 'rebuild' = scope.rebuild ? 'rebuild' : 'restart';
+
+  if (isSmart) {
+    const { coreDistDir, coreSrcDir } = resolveLiveCoreDistDir(health, envTarget.rootDir);
+    const webDir = path.join(envTarget.rootDir, 'web');
+    const currentFp = computeBuildFingerprint({ coreDistDir, coreSrcDir, webDir });
+    const baseline = readRuntimeFingerprint(envTarget.env);
+    const coreStartedAtMs = health && health.uptimeMs !== null ? Date.now() - health.uptimeMs : null;
+    const changes = detectBuildChanges(currentFp, baseline, {
+      corePid: health?.pid ?? null,
+      coreStartedAtMs,
+    });
+    const plan = planSmartRestart({
+      coreRunning,
+      coreHealthy,
+      coreRole: health?.role ?? null,
+      componentsApiAvailable: compResp.available,
+      components: compResp.components,
+      webRunning,
+      kernelChanged: changes.kernelChanged,
+      nonKernelChanged: changes.nonKernelChanged,
+      webChanged: changes.webChanged,
+      includeStopped: scope.includeStopped,
+    });
+    res.changes = changes;
+    res.plan = plan;
+    res.reasons = [...plan.reasons];
+
+    if (plan.restartKernel) {
+      if (scope.dryRun) {
+        res.kernel = { action: 'restarted', success: true, message: `[dry-run] Would restart Core (${health?.role || scope.coreMode}) on port ${envTarget.apiPort}` };
+      } else {
+        const k = await envTarget.restartCore(scope.coreMode);
+        res.kernel = { action: 'restarted', success: k.core.success, message: k.core.message };
+        res.tmux = k.tmux;
+        if (!k.core.success || (k.tmux && !k.tmux.ok)) res.success = false;
+      }
+    } else if (plan.skipKernelReason) {
+      res.kernel = { action: 'kept', success: true, message: plan.skipKernelReason };
+    }
+
+    if (plan.restartComponents.length > 0) {
+      if (scope.dryRun) {
+        res.notes.push(`[dry-run] Would ${compAction} component(s): ${plan.restartComponents.join(', ')}`);
+      } else if (compResp.available) {
+        res.componentResults = await runComponentBatch(envTarget.apiPort, compResp.components, plan.restartComponents, compAction);
+        if (res.componentResults.some((r) => !r.ok)) res.success = false;
+      }
+    }
+
+    if (plan.restartWeb) {
+      if (scope.dryRun) {
+        res.web = { action: 'restarted', success: true, message: `[dry-run] Would restart Web on port ${envTarget.webPort}` };
+      } else {
+        const w = await envTarget.restartWeb();
+        res.web = { action: 'restarted', success: w.success, message: w.message };
+        if (!w.success) res.success = false;
+      }
+    } else if (plan.startWeb) {
+      if (scope.dryRun) {
+        res.web = { action: 'started', success: true, message: `[dry-run] Would start Web on port ${envTarget.webPort}` };
+      } else {
+        const w = await envTarget.startWeb();
+        res.web = { action: 'started', success: w.success, message: w.message };
+        if (!w.success) res.success = false;
+      }
+    } else if (webRunning) {
+      res.web = { action: 'kept', success: true, message: 'Web UI kept running' };
+    }
+
+    if (!scope.dryRun && res.success) {
+      await recordRuntimeFingerprintForEnv(envTarget.env, envTarget.apiPort, envTarget.rootDir, {
+        kernel: plan.restartKernel,
+        nonKernel: plan.restartKernel || (plan.restartComponents.length > 0 && changes.nonKernelChanged === true),
+        web: plan.restartWeb || plan.startWeb || plan.restartComponents.includes('web-ui'),
+      });
+    }
+    return res;
+  }
+
+  // Explicit scoped restart
+  const wantKernel = scope.mode === 'all' || scope.includeKernel;
+  const wantWeb = scope.mode === 'all' || scope.includeWeb;
+  const wantAllNonKernel = scope.includeAllNonKernelComponents;
+  const wantExplicitComps = scope.components.length > 0;
+  const wantHub = scope.includeHub;
+  const webCompActive = isWebComponentActive(compResp.components);
+
+  if (wantKernel) {
+    if (scope.dryRun) {
+      res.kernel = { action: 'restarted', success: true, message: `[dry-run] Would restart Core (${health?.role || scope.coreMode}) on port ${envTarget.apiPort}` };
+    } else {
+      const k = await envTarget.restartCore(scope.coreMode);
+      res.kernel = { action: 'restarted', success: k.core.success, message: k.core.message };
+      res.tmux = k.tmux;
+      if (!k.core.success || (k.tmux && !k.tmux.ok)) res.success = false;
+    }
+  } else if (health?.role === 'lm-kernel') {
+    res.kernel = { action: 'kept', success: true, message: 'lm-kernel kept running (Hub/MCP preserved)' };
+  }
+
+  if (!wantKernel && (wantAllNonKernel || wantExplicitComps)) {
+    if (!compResp.available) {
+      if (wantExplicitComps) {
+        res.success = false;
+        res.notes.push(`Cannot ${compAction} component(s) ${scope.components.join(', ')}: Core API has no /components endpoint or is not running.`);
+      } else {
+        res.notes.push('Core API has no /components endpoint (monolithic mode) — skipping optional component workers.');
+      }
+    } else {
+      const ids = wantExplicitComps
+        ? scope.components
+        : selectOptionalWorkers(compResp.components, {
+            mode: scope.includeStopped ? 'all-optional' : 'active',
+            excludeWebUi: !wantWeb || !webCompActive,
+          });
+      if (ids.length === 0) {
+        res.notes.push('No active optional components to restart (on-demand workers load fresh code on next request; pass --all-components to restart all).');
+      } else if (scope.dryRun) {
+        res.notes.push(`[dry-run] Would ${compAction} component(s): ${ids.join(', ')}`);
+      } else {
+        res.componentResults = await runComponentBatch(envTarget.apiPort, compResp.components, ids, compAction);
+        if (res.componentResults.some((r) => !r.ok)) res.success = false;
+      }
+    }
+  }
+
+  if (wantWeb && !(wantAllNonKernel && webCompActive)) {
+    if (scope.dryRun) {
+      res.web = { action: 'restarted', success: true, message: `[dry-run] Would restart Web on port ${envTarget.webPort}` };
+    } else {
+      const w = await envTarget.restartWeb();
+      res.web = { action: 'restarted', success: w.success, message: w.message };
+      if (!w.success) res.success = false;
+    }
+  }
+
+  if (wantHub) {
+    if (scope.dryRun) {
+      res.hub = { action: 'restarted', success: true, message: '[dry-run] Would reconnect Hub client' };
+    } else {
+      const h = await callHubEndpoint(envTarget.apiPort, '/hub/reconnect');
+      res.hub = { action: 'restarted', success: h.success, message: h.message };
+      if (!h.success) res.success = false;
+    }
+  }
+
+  if (!scope.dryRun && res.success) {
+    await recordRuntimeFingerprintForEnv(envTarget.env, envTarget.apiPort, envTarget.rootDir, {
+      kernel: wantKernel,
+      nonKernel: wantKernel || (wantAllNonKernel && res.componentResults.every((r) => r.ok)),
+      web: wantWeb,
+    });
+  }
+  return res;
+}
+
+export async function statusScoped(
+  scope: ParsedLifecycleScope,
+  opts?: ScopedLifecycleOptions,
+): Promise<ScopedStatusResult> {
+  const envTarget = makeEnvTarget(opts);
+  const coreRunning = await checkPort(envTarget.apiPort);
+  const health = coreRunning ? await probeCoreHealth(envTarget.apiPort) : null;
+  const coreHealthy = !!health?.ok;
+  const corePidFile = envTarget.env === 'dev' ? getDevCorePidFile() : getCorePidFile();
+  const webPidFile = envTarget.env === 'dev' ? getDevWebPidFile() : getWebPidFile();
+  const livePid = coreRunning ? await pidOnPort(envTarget.apiPort) : null;
+  const corePid = health?.pid ?? livePid ?? readPid(corePidFile);
+  const webRunning = await checkPort(envTarget.webPort);
+  const webPid = webRunning ? (await pidOnPort(envTarget.webPort)) ?? readPid(webPidFile) : readPid(webPidFile);
+
+  const compResp = coreHealthy ? await fetchComponents(envTarget.apiPort) : { available: false, components: [] as RemoteComponentView[] };
+
+  let changes: BuildChanges | undefined;
+  if (coreHealthy) {
+    try {
+      const { coreDistDir, coreSrcDir } = resolveLiveCoreDistDir(health, envTarget.rootDir);
+      const webDir = path.join(envTarget.rootDir, 'web');
+      const fp = computeBuildFingerprint({ coreDistDir, coreSrcDir, webDir });
+      const baseline = readRuntimeFingerprint(envTarget.env);
+      const coreStartedAtMs = health?.uptimeMs !== null && health?.uptimeMs !== undefined
+        ? Date.now() - health.uptimeMs
+        : null;
+      changes = detectBuildChanges(fp, baseline, {
+        corePid: health?.pid ?? null,
+        coreStartedAtMs,
+      });
+    } catch { /* non-fatal */ }
+  }
+
+  let driveable: boolean | undefined;
+  let driveWarning: string | null | undefined;
+  if (envTarget.env === 'prod') {
+    const base = windowsStartFacts();
+    const drive = windowsDriveHealth({ ...base, mySessionId: livePid ? windowsSessionOfPid(livePid) : null });
+    if (!drive.driveable) {
+      driveable = false;
+      driveWarning = drive.reason;
+    }
+  }
+
+  const all = scope.mode === 'default' || scope.mode === 'all' || scope.mode === 'smart';
+  return {
+    env: envTarget.env,
+    apiPort: envTarget.apiPort,
+    webPort: envTarget.webPort,
+    core: {
+      running: coreRunning,
+      healthy: coreHealthy,
+      port: envTarget.apiPort,
+      pid: corePid,
+      role: health?.role ?? null,
+      version: health?.version ?? null,
+      uptimeMs: health?.uptimeMs ?? null,
+      runningFrom: health?.runningFrom ?? null,
+      mcpEnabled: health?.mcpEnabled ?? null,
+    },
+    web: { running: webRunning, port: envTarget.webPort, pid: webPid },
+    ...(driveable === false ? { driveable, driveWarning } : {}),
+    componentsAvailable: compResp.available,
+    components: compResp.components,
+    componentCounts: compResp.counts
+      ? {
+          total: compResp.counts.total,
+          ready: compResp.counts.ready,
+          stopped: compResp.counts.stopped,
+          disabled: compResp.counts.disabled,
+          unhealthy: compResp.counts.unhealthy,
+        }
+      : health?.components ?? null,
+    changes,
+    filter: {
+      includeKernel: all || scope.includeKernel,
+      includeNonKernel: all || scope.includeAllNonKernelComponents,
+      includeWeb: all || scope.includeWeb,
+      components: scope.components,
+      all,
+    },
+  };
 }

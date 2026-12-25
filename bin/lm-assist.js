@@ -4,15 +4,15 @@
  * LM Assist CLI — Cross-platform service manager
  *
  * Usage:
- *   lm-assist start           Start API and Web services
- *   lm-assist stop            Stop all services
- *   lm-assist restart         Restart services
- *   lm-assist status          Show service status
- *   lm-assist logs [core|web] View service logs
- *   lm-assist version         Show version info
- *   lm-assist storage         Show storage usage
- *   lm-assist log             Show recent hook and MCP logs
- *   lm-assist setup --key KEY Connect to cloud with API key
+ *   lm-assist start [target]    Start services (all|kernel|non-kernel|components|web|<component-id>)
+ *   lm-assist stop [target]     Stop services (non-kernel keeps lm-kernel alive)
+ *   lm-assist restart [target]  Smart restart (default) or scoped restart
+ *   lm-assist status [target]   Show service & component status (--json supported)
+ *   lm-assist logs [core|web]   View service logs
+ *   lm-assist version           Show version info
+ *   lm-assist storage           Show storage usage
+ *   lm-assist log               Show recent hook and MCP logs
+ *   lm-assist setup --key KEY   Connect to cloud with API key
  */
 
 const path = require('path');
@@ -110,12 +110,29 @@ function isNpmGreater(installed, latest) {
   return false;
 }
 
+// Lazy-load lifecycle-scope helpers (prefer this bin's own build over global fallback)
+let lsMod;
+function loadLifecycleScope() {
+  if (lsMod) return lsMod;
+  const own = path.join(path.dirname(path.dirname(__filename)), 'core', 'dist', 'lifecycle-scope.js');
+  const fallback = path.join(projectRoot, 'core', 'dist', 'lifecycle-scope.js');
+  lsMod = require(fs.existsSync(own) ? own : fallback);
+  return lsMod;
+}
+
 // Get command from argv
 const command = process.argv[2] || 'help';
 const args = process.argv.slice(3);
 
 // Test hatch: require() with LM_ASSIST_NO_RUN=1 exports helpers and skips CLI execution.
-if (process.env.LM_ASSIST_NO_RUN === '1') { module.exports = { isNpmGreater, missingProfileHelpers }; return; }
+if (process.env.LM_ASSIST_NO_RUN === '1') {
+  module.exports = {
+    isNpmGreater,
+    missingProfileHelpers,
+    parseLifecycleArgs: (...a) => loadLifecycleScope().parseLifecycleArgs(...a),
+  };
+  return;
+}
 
 const validCommands = ['start', 'stop', 'restart', 'status', 'logs', 'upgrade', 'version', 'storage', 'log', 'setup', 'login', 'logout', 'colab', 'mcp', 'token', 'doctor', 'help'];
 
@@ -126,11 +143,19 @@ lm-assist - LM Assistant CLI
 Usage: lm-assist <command> [options]
 
 Commands:
-  start              Start API and Web services (set LM_HTTPS=1 — env or .env —
-                     to add the HTTPS terminator: mic/voice over LAN)
-  stop               Stop all services
-  restart            Restart services
-  status             Show service status and component locations
+  start [target]     Start services (default: all). Targets: all|kernel|non-kernel|
+                     components|web|hub|<component-id>. Options: --prod|--dev,
+                     --all-components, --mode kernel|legacy, --dry-run, --json.
+                     (Set LM_HTTPS=1 — env or .env — for the HTTPS terminator.)
+  stop [target]      Stop services (default: all). Stopping non-kernel/components/web
+                     keeps lm-kernel (Hub/MCP) alive. Options: --prod|--dev, --dry-run.
+  restart [target]   Smart restart by default: keeps lm-kernel running when only
+                     non-kernel workers or Web UI changed (content-hash fingerprint).
+                     Targets: smart|non-kernel|components|web|kernel|hub|all|<id>.
+                     Options: --rebuild, --all-components, --dry-run, --prod|--dev, --json.
+  status [target]    Show service status and Kernel vs Non-Kernel component table
+                     (optional target filter: all|kernel|non-kernel|components|web|<id>,
+                     --prod|--dev, --json).
   logs [core|web]    View service logs (last 100 lines, --dev for dev logs)
   log [context|mcp]  View hook and MCP logs (default: both)
   version            Show installed, latest, and plugin versions
@@ -180,8 +205,18 @@ Examples:
   lm-assist mcp add --profile basic --stdio
   lm-assist mcp remove --profile basic
   lm-assist start
-  lm-assist stop
+  lm-assist start non-kernel
+  lm-assist stop non-kernel
+  lm-assist restart                          # smart (preserves lm-kernel if unchanged)
+  lm-assist restart --dry-run                # preview smart restart plan
+  lm-assist restart non-kernel               # hot-restart active workers + Web only
+  lm-assist restart scheduler-mission        # hot-restart a single component worker
+  lm-assist restart kernel                   # force lm-kernel restart
+  lm-assist restart all                      # force full restart (kernel + web)
   lm-assist status
+  lm-assist status non-kernel
+  lm-assist status scheduler-mission
+  lm-assist status --json
   lm-assist version
   lm-assist storage
   lm-assist log
@@ -1554,115 +1589,301 @@ function printComponents(svc) {
   }
 }
 
+function printScopedActionResult(label, res) {
+  console.log(`  ${label}:`);
+  if (res.reasons && res.reasons.length > 0) {
+    for (const r of res.reasons) {
+      console.log(`    Plan: ${r}`);
+    }
+  }
+  if (res.kernel) {
+    const tag = res.kernel.action === 'kept' ? 'Kept' : res.kernel.success ? 'OK' : 'FAILED';
+    console.log(`    Kernel/API: ${res.kernel.message} [${tag}]`);
+  }
+  if (res.componentResults && res.componentResults.length > 0) {
+    for (const cr of res.componentResults) {
+      if (cr.ok) {
+        const gen = cr.component && cr.component.generation != null
+          ? ` (gen ${cr.component.generation}${cr.component.pid ? `, PID ${cr.component.pid}` : ''})`
+          : (cr.rebuild && cr.rebuild.newGeneration != null ? ` (rebuilt, gen ${cr.rebuild.newGeneration})` : '');
+        const st = cr.component ? cr.component.state : (cr.rebuild && cr.rebuild.swapped ? 'swapped' : 'ok');
+        console.log(`    Component ${cr.id}: ${st}${gen}`);
+      } else {
+        console.error(`    Component ${cr.id}: FAILED — ${cr.error || 'unknown error'}`);
+      }
+    }
+  }
+  if (res.web) {
+    const tag = res.web.action === 'kept' ? 'Kept' : res.web.success ? 'OK' : 'FAILED';
+    console.log(`    Web: ${res.web.message} [${tag}]`);
+  }
+  if (res.hub) {
+    console.log(`    Hub: ${res.hub.message}`);
+  }
+  if (res.notes && res.notes.length > 0) {
+    for (const n of res.notes) {
+      console.log(`    Note: ${n}`);
+    }
+  }
+  if (res.tmux && !res.tmux.ok) {
+    console.error(`    ${res.tmux.message}`);
+  } else if (res.tmux && res.tmux.before !== null) {
+    console.log(`    ${res.tmux.message}`);
+  }
+}
+
+function printScopedStatusResult(label, s, ls) {
+  const roleTag = s.core.role === 'lm-kernel' ? ' [lm-kernel]' : s.core.role ? ` [${s.core.role}]` : '';
+  const verTag = s.core.version ? ` v${s.core.version}` : '';
+  const upTag = s.core.uptimeMs != null ? ` up ${ls.formatDurationCompact(s.core.uptimeMs)}` : '';
+  const apiStatus = s.core.healthy ? 'Running' : s.core.running ? 'Unhealthy' : 'Stopped';
+  const webStatus = s.web.running ? 'Running' : 'Stopped';
+
+  console.log(`  ${label}:`);
+  if (s.filter.all || s.filter.includeKernel) {
+    console.log(`    API (port ${s.core.port}):  ${apiStatus}${roleTag}${verTag}${upTag}${s.core.pid ? ` (PID ${s.core.pid})` : ''}`);
+    if (s.driveable === false) console.log(`    ⚠ NOT DRIVEABLE: ${s.driveWarning}`);
+  }
+  if (s.filter.all || s.filter.includeWeb) {
+    console.log(`    Web (port ${s.web.port}):  ${webStatus}${s.web.pid ? ` (PID ${s.web.pid})` : ''}`);
+  }
+  if (s.changes && (s.changes.kernelChanged || s.changes.nonKernelChanged || s.changes.webChanged)) {
+    const dirty = [];
+    if (s.changes.kernelChanged) dirty.push('kernel');
+    if (s.changes.nonKernelChanged) dirty.push('non-kernel');
+    if (s.changes.webChanged) dirty.push('web');
+    console.log(`    Pending changes (${s.changes.source}): ${dirty.join(', ')} — run "lm-assist restart" to apply`);
+  }
+
+  if (s.componentsAvailable && s.components.length > 0) {
+    if (s.filter.components && s.filter.components.length > 0) {
+      for (const id of s.filter.components) {
+        const comp = s.components.find((c) => c.id === id);
+        if (!comp) {
+          console.log(`    Component "${id}": not found`);
+        } else {
+          for (const line of ls.formatSingleComponentDetail(comp, '    ')) console.log(line);
+        }
+      }
+    } else {
+      if (s.componentCounts) {
+        const c = s.componentCounts;
+        console.log(`    Components:       ${c.ready} ready, ${c.stopped} stopped, ${c.disabled} disabled, ${c.unhealthy} unhealthy (total ${c.total})`);
+      }
+      const modeFilter = s.filter.all
+        ? 'all'
+        : s.filter.includeKernel && !s.filter.includeNonKernel
+          ? 'kernel'
+          : s.filter.includeNonKernel && !s.filter.includeKernel
+            ? 'non-kernel'
+            : null;
+      if (modeFilter) {
+        for (const line of ls.formatComponentsSection(s.components, modeFilter, '    ')) {
+          console.log(line);
+        }
+      }
+    }
+  } else if (s.filter.components && s.filter.components.length > 0) {
+    console.log(`    Components:       /components API unavailable (monolithic Core or not running)`);
+  }
+}
+
 async function main() {
   const svc = loadSm();
   const devCfg = getDevConfig();
 
+  const resolveEnvs = (envFilter) => {
+    if (envFilter === 'prod') return ['prod'];
+    if (envFilter === 'dev') return ['dev'];
+    const list = ['prod'];
+    if (devCfg.enabled && devCfg.repoPath) list.push('dev');
+    return list;
+  };
+
   switch (command) {
     case 'start': {
-      console.log('Starting lm-assist services...\n');
-      // Always start prod
-      const result = await svc.startAll();
-      console.log('  Prod:');
-      console.log(`    API: ${result.core.message}`);
-      console.log(`    Web: ${result.web.message}`);
-      // If dev mode enabled, also start dev
-      if (devCfg.enabled && devCfg.repoPath) {
-        console.log('');
-        const devResult = await svc.startDevAll(devCfg.repoPath);
-        console.log('  Dev:');
-        console.log(`    API: ${devResult.core.message}`);
-        console.log(`    Web: ${devResult.web.message}`);
-        if (!devResult.core.success || !devResult.web.success) {
+      const ls = loadLifecycleScope();
+      const scope = ls.parseLifecycleArgs(args);
+      if (!scope.ok) {
+        console.error(`Error: ${scope.error}`);
+        console.error('Usage: lm-assist start [all|kernel|non-kernel|components|web|hub|<component-id>] [--prod|--dev] [--all-components] [--mode kernel|legacy] [--dry-run] [--json]');
+        process.exitCode = 1;
+        break;
+      }
+      if (typeof svc.startScoped !== 'function') {
+        if (scope.mode !== 'default' && scope.mode !== 'all') {
+          console.error('Error: installed service-manager predates scoped start — run a full upgrade/sync.');
           process.exitCode = 1;
+          break;
+        }
+        console.log('Starting lm-assist services...\n');
+        const result = await svc.startAll();
+        console.log('  Prod:');
+        console.log(`    API: ${result.core.message}`);
+        console.log(`    Web: ${result.web.message}`);
+        if (result.core.success && result.web.success) printComponents(svc);
+        else process.exitCode = 1;
+        break;
+      }
+
+      const envs = resolveEnvs(scope.envFilter);
+      const results = [];
+      if (!scope.json) console.log(scope.dryRun ? 'Dry-run: start lm-assist services...\n' : 'Starting lm-assist services...\n');
+      for (const env of envs) {
+        const r = await svc.startScoped(scope, { env, devRepoPath: devCfg.repoPath || undefined });
+        results.push(r);
+        if (!r.success) process.exitCode = 1;
+        if (!scope.json) {
+          printScopedActionResult(env === 'dev' ? 'Dev' : 'Prod', r);
+          if (envs.length > 1 && env !== envs[envs.length - 1]) console.log('');
         }
       }
-      if (result.core.success && result.web.success) {
+      if (scope.json) {
+        console.log(JSON.stringify(results.length === 1 ? results[0] : { results }, null, 2));
+      } else if (!process.exitCode && !scope.dryRun && (scope.mode === 'default' || scope.mode === 'all')) {
         printComponents(svc);
-      } else {
-        process.exitCode = 1;
       }
       break;
     }
 
     case 'stop': {
-      console.log('Stopping lm-assist services...\n');
-      // Stop dev first if enabled
-      if (devCfg.enabled) {
-        const devResult = await svc.stopDevAll();
-        console.log('  Dev:');
-        console.log(`    API: ${devResult.core.message}`);
-        console.log(`    Web: ${devResult.web.message}`);
-        console.log('');
+      const ls = loadLifecycleScope();
+      const scope = ls.parseLifecycleArgs(args);
+      if (!scope.ok) {
+        console.error(`Error: ${scope.error}`);
+        console.error('Usage: lm-assist stop [all|kernel|non-kernel|components|web|hub|<component-id>] [--prod|--dev] [--dry-run] [--json]');
+        process.exitCode = 1;
+        break;
       }
-      // Then stop prod
-      const result = await svc.stopAll();
-      console.log('  Prod:');
-      console.log(`    API: ${result.core.message}`);
-      console.log(`    Web: ${result.web.message}`);
+      if (typeof svc.stopScoped !== 'function') {
+        if (scope.mode !== 'default' && scope.mode !== 'all') {
+          console.error('Error: installed service-manager predates scoped stop — run a full upgrade/sync.');
+          process.exitCode = 1;
+          break;
+        }
+        console.log('Stopping lm-assist services...\n');
+        const result = await svc.stopAll();
+        console.log('  Prod:');
+        console.log(`    API: ${result.core.message}`);
+        console.log(`    Web: ${result.web.message}`);
+        break;
+      }
+
+      const envs = resolveEnvs(scope.envFilter).reverse(); // stop dev before prod
+      const results = [];
+      if (!scope.json) console.log(scope.dryRun ? 'Dry-run: stop lm-assist services...\n' : 'Stopping lm-assist services...\n');
+      for (const env of envs) {
+        const r = await svc.stopScoped(scope, { env, devRepoPath: devCfg.repoPath || undefined });
+        results.push(r);
+        if (!r.success) process.exitCode = 1;
+        if (!scope.json) {
+          printScopedActionResult(env === 'dev' ? 'Dev' : 'Prod', r);
+          if (envs.length > 1 && env !== envs[envs.length - 1]) console.log('');
+        }
+      }
+      if (scope.json) {
+        console.log(JSON.stringify(results.length === 1 ? results[0] : { results }, null, 2));
+      }
       break;
     }
 
     case 'restart': {
-      console.log('Restarting lm-assist services...\n');
-      // Stop dev first if enabled
-      if (devCfg.enabled) {
-        await svc.stopDevAll();
-      }
-      // Stop + start prod
-      const result = await svc.restartAll();
-      console.log('  Prod:');
-      console.log(`    API: ${result.core.message}`);
-      console.log(`    Web: ${result.web.message}`);
-      // A restart that reaped the tmux server killed every Claude Code pane on
-      // this host. That must never again be reported as a clean restart.
-      if (result.tmux && !result.tmux.ok) {
-        console.error('');
-        console.error(`    ${result.tmux.message}`);
+      const ls = loadLifecycleScope();
+      const scope = ls.parseLifecycleArgs(args);
+      if (!scope.ok) {
+        console.error(`Error: ${scope.error}`);
+        console.error('Usage: lm-assist restart [smart|non-kernel|components|web|kernel|hub|all|<component-id>] [--rebuild] [--all-components] [--dry-run] [--prod|--dev] [--json]');
         process.exitCode = 1;
-      } else if (result.tmux && result.tmux.before !== null) {
-        console.log(`    ${result.tmux.message}`);
+        break;
       }
-      // Restart dev if enabled
-      if (devCfg.enabled && devCfg.repoPath) {
-        console.log('');
-        const devResult = await svc.startDevAll(devCfg.repoPath);
-        console.log('  Dev:');
-        console.log(`    API: ${devResult.core.message}`);
-        console.log(`    Web: ${devResult.web.message}`);
-        if (!devResult.core.success || !devResult.web.success) {
+      if (typeof svc.restartScoped !== 'function') {
+        if (scope.mode !== 'default' && scope.mode !== 'all' && scope.mode !== 'smart') {
+          console.error('Error: installed service-manager predates scoped restart — run a full upgrade/sync.');
           process.exitCode = 1;
+          break;
+        }
+        console.log('Restarting lm-assist services...\n');
+        const result = await svc.restartAll();
+        console.log('  Prod:');
+        console.log(`    API: ${result.core.message}`);
+        console.log(`    Web: ${result.web.message}`);
+        if (result.tmux && !result.tmux.ok) {
+          console.error(`\n    ${result.tmux.message}`);
+          process.exitCode = 1;
+        } else if (result.tmux && result.tmux.before !== null) {
+          console.log(`    ${result.tmux.message}`);
+        }
+        if (result.core.success && result.web.success) printComponents(svc);
+        else process.exitCode = 1;
+        break;
+      }
+
+      const envs = resolveEnvs(scope.envFilter);
+      const results = [];
+      if (!scope.json) {
+        const prefix = scope.dryRun ? 'Dry-run: ' : '';
+        const modeLabel = (scope.mode === 'default' || scope.mode === 'smart') ? ' (smart)' : ` (${scope.mode})`;
+        console.log(`${prefix}Restarting lm-assist services${modeLabel}...\n`);
+      }
+      for (const env of envs) {
+        const r = await svc.restartScoped(scope, { env, devRepoPath: devCfg.repoPath || undefined });
+        results.push(r);
+        if (!r.success) process.exitCode = 1;
+        if (!scope.json) {
+          printScopedActionResult(env === 'dev' ? 'Dev' : 'Prod', r);
+          if (envs.length > 1 && env !== envs[envs.length - 1]) console.log('');
         }
       }
-      if (result.core.success && result.web.success) {
+      if (scope.json) {
+        console.log(JSON.stringify(results.length === 1 ? results[0] : { results }, null, 2));
+      } else if (!process.exitCode && !scope.dryRun && (scope.mode === 'all' || scope.mode === 'kernel')) {
         printComponents(svc);
-      } else {
-        process.exitCode = 1;
       }
       break;
     }
 
     case 'status': {
-      const s = await svc.status();
-      console.log('lm-assist Status\n');
-      const apiStatus = s.core.healthy ? 'Running' : s.core.running ? 'Unhealthy' : 'Stopped';
-      const webStatus = s.web.running ? 'Running' : 'Stopped';
-      console.log('  Prod:');
-      console.log(`    API (port ${s.core.port}):  ${apiStatus}${s.core.pid ? ` (PID ${s.core.pid})` : ''}`);
-      // A Core that cannot drive still reports Running/Healthy — say so here, or
-      // the degradation stays invisible for as long as the process lives.
-      if (s.driveable === false) console.log(`    ⚠ NOT DRIVEABLE: ${s.driveWarning}`);
-      console.log(`    Web (port ${s.web.port}):  ${webStatus}${s.web.pid ? ` (PID ${s.web.pid})` : ''}`);
-      // Show dev status if enabled
-      if (devCfg.enabled && typeof svc.devStatus === 'function') {
-        const ds = await svc.devStatus();
-        const devApiStatus = ds.core.healthy ? 'Running' : ds.core.running ? 'Unhealthy' : 'Stopped';
-        const devWebStatus = ds.web.running ? 'Running' : 'Stopped';
-        console.log('  Dev:');
-        console.log(`    API (port ${ds.core.port}):  ${devApiStatus}${ds.core.pid ? ` (PID ${ds.core.pid})` : ''}`);
-        console.log(`    Web (port ${ds.web.port}):  ${devWebStatus}${ds.web.pid ? ` (PID ${ds.web.pid})` : ''}`);
+      const ls = loadLifecycleScope();
+      const scope = ls.parseLifecycleArgs(args);
+      if (!scope.ok) {
+        console.error(`Error: ${scope.error}`);
+        console.error('Usage: lm-assist status [all|kernel|non-kernel|components|web|<component-id>] [--prod|--dev] [--json]');
+        process.exitCode = 1;
+        break;
       }
-      printComponents(svc);
+      if (typeof svc.statusScoped !== 'function') {
+        const s = await svc.status();
+        if (scope.json) {
+          console.log(JSON.stringify(s, null, 2));
+          break;
+        }
+        console.log('lm-assist Status\n');
+        const apiStatus = s.core.healthy ? 'Running' : s.core.running ? 'Unhealthy' : 'Stopped';
+        const webStatus = s.web.running ? 'Running' : 'Stopped';
+        console.log('  Prod:');
+        console.log(`    API (port ${s.core.port}):  ${apiStatus}${s.core.pid ? ` (PID ${s.core.pid})` : ''}`);
+        if (s.driveable === false) console.log(`    ⚠ NOT DRIVEABLE: ${s.driveWarning}`);
+        console.log(`    Web (port ${s.web.port}):  ${webStatus}${s.web.pid ? ` (PID ${s.web.pid})` : ''}`);
+        printComponents(svc);
+        break;
+      }
+
+      const envs = resolveEnvs(scope.envFilter);
+      const results = [];
+      if (!scope.json) console.log('lm-assist Status\n');
+      for (const env of envs) {
+        const s = await svc.statusScoped(scope, { env, devRepoPath: devCfg.repoPath || undefined });
+        results.push(s);
+        if (!scope.json) {
+          printScopedStatusResult(env === 'dev' ? 'Dev' : 'Prod', s, ls);
+          if (envs.length > 1 && env !== envs[envs.length - 1]) console.log('');
+        }
+      }
+      if (scope.json) {
+        console.log(JSON.stringify(results.length === 1 ? results[0] : { results }, null, 2));
+      } else if (scope.mode === 'default' || scope.mode === 'all') {
+        printComponents(svc);
+      }
       break;
     }
 

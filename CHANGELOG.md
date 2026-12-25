@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Added smart and scoped `start` / `stop` / `restart` / `status` across `lm-assist` and `core.sh`.** Added self-contained `core/src/lifecycle-scope.ts` (zero imports from `./components` or `./kernel` so it builds cleanly on both microkernel and monolithic hosts), extended `core/src/service-manager.ts` (`restartCore`, `restartWeb`, dev single-service helpers, `startScoped`, `stopScoped`, `restartScoped`, `statusScoped`), updated `bin/lm-assist.js`, and updated `core.sh` (with CLI bridge calls to `core/dist/lifecycle-scope.js`). Supports `smart` (default for `restart`: content-hash build fingerprints in `~/.cache/lm-assist/runtime-fingerprint-{prod,dev}.json` keep `lm-kernel` / Hub / MCP alive when only non-kernel workers or Web UI changed), `non-kernel`, `components`, `kernel`/`core`, `web`, `hub`, `all`, and individual `<component-id>` targets, plus `--dry-run`, `--rebuild`, `--all-components`, `--mode kernel|legacy`, `--prod`/`--dev`, and `--json`, with grouped Kernel vs Non-Kernel status tables and graceful fallback when `/components` is unavailable. Added 8 single-case unit tests (`core/src/__tests__/lifecycle-scope-*.test.ts`) and updated `docs/install-and-modes.md` and `README.md`.
+
 ### Changed
 - **Redesigned `/gemini-tasks` Web UI to match the Claude Tasks (`/tasks`) design system.** Replaced neutral Tailwind styling in `web/src/components/gemini-tasks/{GeminiTasksPage,TaskCreateModal,TaskDetailDrawer}.tsx` with the shared warm-dark CSS variables and `.tasks-layout`, `.tasks-filter-panel`, monospace summary box, radio groups, 4-column side-by-side `.kanban-board` / `.kanban-card` (Ready Pending, Blocked, Active, Completed / Ended), `.task-list-row` List view, Graph & Sessions views, and mobile `.kanban-fab-bar`.
 

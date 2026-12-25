@@ -224,9 +224,11 @@ npm install --ignore-scripts && npm run build
 
 **CLI commands:**
 ```bash
-lm-assist start                       # Start Core (:3100) + Web UI (:3848)
-lm-assist stop                        # Stop all services
-lm-assist status                      # Health check + process info
+lm-assist start [target]              # Start all (default) or kernel|non-kernel|components|web|<id>
+lm-assist stop [target]               # Stop all (default) or non-kernel (keeps lm-kernel alive)
+lm-assist restart [target]            # Smart restart (preserves lm-kernel if unchanged) or scoped
+lm-assist restart --dry-run           # Preview smart restart plan without changing services
+lm-assist status [target] [--json]    # Health check + Kernel vs Non-Kernel component status
 lm-assist doctor                      # Environment & connectivity diagnostics
 lm-assist upgrade                     # Upgrade to the latest release
 lm-assist mcp antigravity status      # Check Antigravity IDE / agy MCP status

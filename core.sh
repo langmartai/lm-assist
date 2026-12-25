@@ -541,11 +541,78 @@ clean_data() {
 }
 
 # ============================================================================
+# Microkernel / Scoped Lifecycle Helpers
+# ============================================================================
+
+LIFECYCLE_HELPER="$CORE_DIR/dist/lifecycle-scope.js"
+
+# Probe running Core role (`lm-kernel` or `monolith`, empty if down)
+probe_core_role() {
+    local ap="${1:-$API_PORT}"
+    local health
+    health=$(curl -s --max-time 3 "http://127.0.0.1:$ap/health" 2>/dev/null) || return 0
+    [ -z "$health" ] && return 0
+    node -e "try{const j=JSON.parse(process.argv[1]);console.log(j.role||(j.data&&j.data.role)||'monolith')}catch{}" "$health" 2>/dev/null || true
+}
+
+ensure_lifecycle_helper() {
+    if [ ! -f "$LIFECYCLE_HELPER" ]; then
+        echo -e "${YELLOW}Building core (lifecycle-scope helper missing)...${NC}"
+        build_project || return 1
+    fi
+    return 0
+}
+
+record_dev_fingerprint() {
+    [ -f "$LIFECYCLE_HELPER" ] || return 0
+    node "$LIFECYCLE_HELPER" record-fingerprint --port "$API_PORT" --web-port "$WEB_PORT" --root "$PROJECT_ROOT" --env dev >/dev/null 2>&1 || true
+}
+
+_print_component_action_output() {
+    local json="$1"
+    node -e "
+      try {
+        const d = JSON.parse(process.argv[1]);
+        if (!d.available) { console.log('  Note: ' + (d.message || 'Core has no /components endpoint (monolithic mode)')); process.exit(0); }
+        const list = d.results || [];
+        if (list.length === 0) { console.log('  (no matching optional components)'); process.exit(0); }
+        for (const r of list) {
+          if (r.ok) {
+            const gen = r.component && r.component.generation != null ? ' (gen ' + r.component.generation + (r.component.pid ? ', PID ' + r.component.pid : '') + ')' : (r.rebuild && r.rebuild.newGeneration != null ? ' (rebuilt, gen ' + r.rebuild.newGeneration + ')' : '');
+            const st = r.component ? r.component.state : (r.rebuild && r.rebuild.swapped ? 'swapped' : 'ok');
+            console.log('  Component ' + r.id + ': ' + st + gen);
+          } else {
+            console.error('  Component ' + r.id + ': FAILED — ' + (r.error || 'unknown error'));
+          }
+        }
+      } catch (e) { console.error(e.message); }
+    " "$json"
+}
+
+run_components_action() {
+    local action="$1"
+    shift
+    ensure_lifecycle_helper || return 1
+    if ! check_port "$API_PORT"; then
+        echo -e "${YELLOW}Core API is not running on port $API_PORT — cannot ${action} component(s)${NC}"
+        return 1
+    fi
+    local out rc=0
+    out=$(node "$LIFECYCLE_HELPER" component-action --port "$API_PORT" --action "$action" "$@") || rc=$?
+    _print_component_action_output "$out"
+    if [ "$rc" -eq 2 ]; then
+        return 2
+    fi
+    return "$rc"
+}
+
+# ============================================================================
 # Core API Server Functions
 # ============================================================================
 
-# Function to start Core API server
+# Function to start Core API server (optional mode: auto|kernel|legacy)
 start_core() {
+    local requested_mode="${1:-${LM_ASSIST_MODE:-auto}}"
     echo -e "${BLUE}Starting Core API Server...${NC}"
 
     if check_port $API_PORT; then
@@ -580,23 +647,35 @@ start_core() {
     # (worktree offsets shift it). LM_HTTPS itself inherits through `env` when exported.
     env_vars="$env_vars WEB_PORT=$WEB_PORT"
 
-    nohup env $env_vars node dist/cli.js serve --port $API_PORT --project "$HOME" > "$CORE_LOG" 2>&1 &
+    local launch_label="Core API"
+    if [ "$requested_mode" = "kernel" ] && [ -f "$CORE_DIR/dist/kernel/index.js" ]; then
+        local hub_flag=""
+        if is_hub_configured; then
+            hub_flag="--connect-hub"
+        fi
+        env_vars="$env_vars ASSIST_WEB_PORT=$WEB_PORT"
+        launch_label="Core Kernel (lm-kernel)"
+        nohup env $env_vars node dist/cli.js kernel --port $API_PORT $hub_flag > "$CORE_LOG" 2>&1 &
+    else
+        nohup env $env_vars node dist/cli.js serve --port $API_PORT --project "$HOME" > "$CORE_LOG" 2>&1 &
+    fi
 
     local pid=$!
     echo "$pid" > "$CORE_PID_FILE"
 
     # Wait for server to start
     echo -n "Waiting for server to start"
-    for i in {1..10}; do
+    for i in {1..15}; do
         sleep 1
         echo -n "."
         if check_api_health; then
             echo ""
-            echo -e "${GREEN}Core API started on port $API_PORT (PID: $pid)${NC}"
+            echo -e "${GREEN}${launch_label} started on port $API_PORT (PID: $pid)${NC}"
             echo -e "${CYAN}   URL: http://localhost:$API_PORT${NC}"
             if [ -n "${LM_HTTPS:-}" ]; then
                 echo -e "${CYAN}   HTTPS: https://$HOST_IP:${LM_HTTPS_PORT:-$((WEB_PORT + 1))} (voice-capable; accept the self-signed cert once per device)${NC}"
             fi
+            record_dev_fingerprint
             return 0
         fi
     done
@@ -650,12 +729,20 @@ stop_core() {
     fi
 }
 
-# Function to restart Core API server
+# Function to restart Core API server (preserves lm-kernel mode if currently running)
 restart_core() {
-    echo -e "${BLUE}Restarting Core API...${NC}"
+    local requested_mode="${1:-auto}"
+    if [ "$requested_mode" = "auto" ]; then
+        local prev_role
+        prev_role=$(probe_core_role "$API_PORT")
+        if [ "$prev_role" = "lm-kernel" ]; then
+            requested_mode="kernel"
+        fi
+    fi
+    echo -e "${BLUE}Restarting Core API${NC}$([ "$requested_mode" = "kernel" ] && echo " (preserving lm-kernel mode)")..."
     stop_core
     sleep 2
-    start_core
+    start_core "$requested_mode"
 
     # Auto-reconnect hub client if configured
     if is_hub_configured && check_api_health; then
@@ -759,6 +846,7 @@ start_web() {
             echo ""
             echo -e "${GREEN}Web started on port $WEB_PORT (PID: $pid)${NC}"
             echo -e "${CYAN}   URL: http://localhost:$WEB_PORT${NC}"
+            record_dev_fingerprint
             return 0
         fi
     done
@@ -1015,12 +1103,171 @@ stop_all() {
     echo -e "${GREEN}All services stopped${NC}"
 }
 
-# Function to restart all services
+# Function to restart all services (forced full restart, preserves lm-kernel mode)
 restart_all() {
-    echo -e "${BLUE}Restarting all services...${NC}"
-    stop_all
+    local requested_mode="${1:-auto}"
+    if [ "$requested_mode" = "auto" ]; then
+        local prev_role
+        prev_role=$(probe_core_role "$API_PORT")
+        if [ "$prev_role" = "lm-kernel" ]; then
+            requested_mode="kernel"
+        fi
+    fi
+    echo -e "${BLUE}Restarting all services${NC}$([ "$requested_mode" = "kernel" ] && echo " (preserving lm-kernel mode)")..."
+    stop_web
+    echo ""
+    stop_core
     sleep 2
-    start_all
+    echo ""
+    start_core "$requested_mode"
+    echo ""
+    start_web
+    echo ""
+    echo -e "${GREEN}All services restarted${NC}"
+}
+
+# ============================================================================
+# Non-Kernel / Component / Smart Restart Functions
+# ============================================================================
+
+start_non_kernel() {
+    local include_stopped="${1:-0}"
+    echo -e "${BLUE}Starting non-kernel layer (keeping lm-kernel intact)...${NC}"
+    if check_port "$API_PORT"; then
+        if [ "$include_stopped" = "1" ]; then
+            run_components_action start --all-optional --exclude-web-ui || [ $? -eq 2 ] || true
+        else
+            run_components_action start --always-on --exclude-web-ui || [ $? -eq 2 ] || true
+        fi
+    fi
+    echo ""
+    start_web
+}
+
+stop_non_kernel() {
+    echo -e "${BLUE}Stopping non-kernel layer (keeping lm-kernel alive)...${NC}"
+    if check_port "$API_PORT"; then
+        run_components_action stop --running --exclude-web-ui || [ $? -eq 2 ] || true
+    fi
+    echo ""
+    stop_web
+    local role
+    role=$(probe_core_role "$API_PORT")
+    if [ "$role" = "lm-kernel" ]; then
+        echo -e "${GREEN}lm-kernel kept running on port $API_PORT (Hub/MCP preserved)${NC}"
+    fi
+}
+
+restart_non_kernel() {
+    local include_stopped="${1:-0}"
+    local comp_action="${2:-restart}"
+    local dry_run="${3:-0}"
+    echo -e "${BLUE}Restarting non-kernel layer (keeping lm-kernel alive)...${NC}"
+    if [ "$dry_run" = "0" ]; then
+        local build_status
+        build_status=$(check_build_status)
+        if [ "$build_status" = "outdated" ]; then
+            echo -e "${YELLOW}Core source changed — building core before hot-restarting workers...${NC}"
+            build_project || return 1
+        fi
+        local web_status
+        web_status=$(check_web_build_status)
+        if [ "$web_status" = "outdated" ]; then
+            echo -e "${YELLOW}Web source changed — building web before restart...${NC}"
+            build_web || return 1
+        fi
+    fi
+
+    if [ "$dry_run" = "1" ]; then
+        echo -e "${CYAN}[dry-run] Would ${comp_action} active optional workers (keeping lm-kernel alive) and restart Web on port $WEB_PORT${NC}"
+        return 0
+    fi
+
+    local comp_rc=0
+    if check_port "$API_PORT"; then
+        if [ "$include_stopped" = "1" ]; then
+            run_components_action "$comp_action" --all-optional --exclude-web-ui || comp_rc=$?
+        else
+            run_components_action "$comp_action" --active --exclude-web-ui || comp_rc=$?
+        fi
+    fi
+    echo ""
+    restart_web
+    local web_rc=$?
+    if [ "$comp_rc" -ne 0 ] && [ "$comp_rc" -ne 2 ]; then
+        return 1
+    fi
+    return "$web_rc"
+}
+
+smart_restart() {
+    local dry_run="${1:-0}"
+    local include_stopped="${2:-0}"
+    local comp_action="${3:-restart}"
+
+    echo -e "${BLUE}Smart restart (dev port $API_PORT / web $WEB_PORT)...${NC}"
+    if [ "$dry_run" = "0" ]; then
+        local build_status
+        build_status=$(check_build_status)
+        if [ "$build_status" = "not-built" ] || [ "$build_status" = "outdated" ]; then
+            echo -e "${YELLOW}Core build is ${build_status} — building first...${NC}"
+            build_project || return 1
+        fi
+        local web_status
+        web_status=$(check_web_build_status)
+        if [ "$web_status" = "outdated" ]; then
+            echo -e "${YELLOW}Web build is outdated — building first...${NC}"
+            build_web || return 1
+        fi
+    fi
+
+    ensure_lifecycle_helper || return 1
+    local extra_flags=()
+    check_port "$WEB_PORT" && extra_flags+=(--web-running)
+    [ "$include_stopped" = "1" ] && extra_flags+=(--include-stopped)
+
+    local plan_json
+    plan_json=$(node "$LIFECYCLE_HELPER" plan --port "$API_PORT" --web-port "$WEB_PORT" --root "$PROJECT_ROOT" --env dev "${extra_flags[@]}") || return 1
+
+    node -e "
+      const d = JSON.parse(process.argv[1]);
+      const p = d.plan;
+      console.log('  Mode: ' + p.mode + (d.changes ? ' (change source: ' + d.changes.source + ')' : ''));
+      for (const r of (p.reasons || [])) console.log('  Plan: ' + r);
+      if (p.skipKernelReason) console.log('  Kernel: KEPT (' + p.skipKernelReason + ')');
+      if (p.restartComponents && p.restartComponents.length) console.log('  Components: ' + p.restartComponents.join(', '));
+    " "$plan_json"
+
+    if [ "$dry_run" = "1" ]; then
+        echo -e "${CYAN}[dry-run] No services were modified.${NC}"
+        return 0
+    fi
+
+    local do_kernel do_comps do_restart_web do_start_web
+    do_kernel=$(echo "$plan_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.plan.restartKernel?'1':'0')")
+    do_comps=$(echo "$plan_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log((d.plan.restartComponents||[]).join(','))")
+    do_restart_web=$(echo "$plan_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.plan.restartWeb?'1':'0')")
+    do_start_web=$(echo "$plan_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.plan.startWeb?'1':'0')")
+
+    local rc=0
+    if [ "$do_kernel" = "1" ]; then
+        echo ""
+        restart_core || rc=1
+    fi
+    if [ -n "$do_comps" ]; then
+        echo ""
+        run_components_action "$comp_action" --ids "$do_comps" || rc=1
+    fi
+    if [ "$do_restart_web" = "1" ]; then
+        echo ""
+        restart_web || rc=1
+    elif [ "$do_start_web" = "1" ]; then
+        echo ""
+        start_web || rc=1
+    fi
+
+    [ "$rc" -eq 0 ] && [ "$do_kernel" = "1" ] && record_dev_fingerprint
+    return "$rc"
 }
 
 # ============================================================================
@@ -1053,7 +1300,11 @@ _print_env_status() {
         local ok=$(echo "$health" | jq -r '.success // false' 2>/dev/null)
         if [ "$ok" = "true" ]; then
             local version=$(echo "$health" | jq -r '.data.version // "unknown"' 2>/dev/null)
-            echo -e "${GREEN}Running & Healthy${NC} (v$version)"
+            local role=$(echo "$health" | jq -r '.role // .data.role // "monolith"' 2>/dev/null)
+            local uptime=$(echo "$health" | jq -r '.data.uptime // ""' 2>/dev/null)
+            local up_tag=""
+            [ -n "$uptime" ] && up_tag=", up ${uptime}s"
+            echo -e "${GREEN}Running & Healthy${NC} [${CYAN}${role}${NC}] (v$version${up_tag})"
         else
             echo -e "${YELLOW}Running (Unhealthy)${NC}"
         fi
@@ -1098,6 +1349,17 @@ _print_env_status() {
         fi
     fi
 
+    # Components breakdown (microkernel mode)
+    if [ "$api_up" = true ] && [ -f "$LIFECYCLE_HELPER" ]; then
+        local comp_filter="${4:-all}"
+        local comp_out comp_rc=0
+        comp_out=$(node "$LIFECYCLE_HELPER" components-status --port "$ap" --filter "$comp_filter" 2>/dev/null) || comp_rc=$?
+        if [ "$comp_rc" -eq 0 ] && [ -n "$comp_out" ]; then
+            echo -e "  Components:"
+            echo "$comp_out"
+        fi
+    fi
+
     # URLs
     if [ "$api_up" = true ] || [ "$web_up" = true ]; then
         echo -e "  URLs:"
@@ -1107,8 +1369,35 @@ _print_env_status() {
     echo ""
 }
 
-# Function to check status of all services
+# Function to check status of all services (optional filter: all|kernel|non-kernel|components|web|<id>, --json)
 check_status() {
+    local filter="all"
+    local as_json=0
+    local env_filter="auto"
+    for arg in "$@"; do
+        case "$arg" in
+            --json) as_json=1 ;;
+            --dev) env_filter="dev" ;;
+            --prod) env_filter="prod" ;;
+            core|api|kernel|--kernel|--core) filter="kernel" ;;
+            non-kernel|nonkernel|workers|apps|--non-kernel|--no-kernel) filter="non-kernel" ;;
+            components|component|--components) filter="components" ;;
+            web|ui|--web|--ui) filter="web" ;;
+            all|full|--all|--full) filter="all" ;;
+            *) [ -n "$arg" ] && filter="$arg" ;;
+        esac
+    done
+
+    local PROD_API_PORT=$((3100 + WT_PORT_OFFSET))
+    local PROD_WEB_PORT=$((3848 + WT_PORT_OFFSET))
+
+    if [ "$as_json" = "1" ] && [ -f "$LIFECYCLE_HELPER" ]; then
+        local target_port="$API_PORT"
+        [ "$env_filter" = "prod" ] && target_port="$PROD_API_PORT"
+        node "$LIFECYCLE_HELPER" components-status --port "$target_port" --filter "$filter" --json
+        return $?
+    fi
+
     show_header
     echo -e "${BLUE}Checking service status...${NC}"
     echo ""
@@ -1135,17 +1424,17 @@ check_status() {
     esac
     echo ""
 
-    # Determine prod ports (3100/3848 + worktree offset)
-    local PROD_API_PORT=$((3100 + WT_PORT_OFFSET))
-    local PROD_WEB_PORT=$((3848 + WT_PORT_OFFSET))
-
     # === DEV ===
-    echo -e "${BLUE}=== DEV ===${NC} (./core.sh)"
-    _print_env_status "DEV" "$API_PORT" "$WEB_PORT"
+    if [ "$env_filter" = "auto" ] || [ "$env_filter" = "dev" ]; then
+        echo -e "${BLUE}=== DEV ===${NC} (./core.sh)"
+        _print_env_status "DEV" "$API_PORT" "$WEB_PORT" "$filter"
+    fi
 
     # === PROD ===
-    echo -e "${BLUE}=== PROD ===${NC} (lm-assist start)"
-    _print_env_status "PROD" "$PROD_API_PORT" "$PROD_WEB_PORT"
+    if [ "$env_filter" = "auto" ] || [ "$env_filter" = "prod" ]; then
+        echo -e "${BLUE}=== PROD ===${NC} (lm-assist start)"
+        _print_env_status "PROD" "$PROD_API_PORT" "$PROD_WEB_PORT" "$filter"
+    fi
 
     # Node.js / npm
     echo -n "Node.js:                   "
@@ -1310,9 +1599,13 @@ show_menu() {
     echo "  3) Stop All Services"
     echo ""
     echo -e "${CYAN}Core API:${NC}"
-    echo "  4) Start Core API"
-    echo "  5) Stop Core API"
-    echo "  6) Restart Core API"
+    echo "  4) Start Core API / Kernel"
+    echo "  5) Stop Core API / Kernel"
+    echo "  6) Restart Core API / Kernel"
+    echo ""
+    echo -e "${CYAN}Microkernel / Non-Kernel:${NC}"
+    echo "  14) Smart Restart (keep lm-kernel if unchanged)"
+    echo "  15) Restart Non-Kernel (active workers + Web)"
     echo ""
     echo -e "${CYAN}Web:${NC}"
     echo "  7) Start Web"
@@ -1377,6 +1670,12 @@ handle_menu() {
         13)
             test_api
             ;;
+        14)
+            smart_restart
+            ;;
+        15)
+            restart_non_kernel
+            ;;
         0)
             echo -e "${GREEN}Goodbye!${NC}"
             exit 0
@@ -1407,70 +1706,172 @@ main_loop() {
 # CLI Interface
 # ============================================================================
 
+# Helper to parse scoped lifecycle flags/targets for start/stop/restart
+_dispatch_scoped_lifecycle() {
+    local action="$1"
+    shift
+    local target=""
+    local comp_ids=()
+    local dry_run=0
+    local rebuild=0
+    local include_stopped=0
+    local core_mode="auto"
+
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run) dry_run=1 ;;
+            --rebuild) rebuild=1 ;;
+            --all-components|--include-stopped) include_stopped=1 ;;
+            --mode=*) core_mode="${arg#--mode=}" ;;
+            --smart|--auto|smart|auto) target="smart" ;;
+            --all|--full|all|full) target="all" ;;
+            --non-kernel|--no-kernel|non-kernel|nonkernel|workers|apps) target="non-kernel" ;;
+            --components|components|component) target="components" ;;
+            --kernel|--core|kernel|core|api) target="kernel" ;;
+            --web|--ui|web|ui) target="web" ;;
+            --hub|hub) target="hub" ;;
+            --only=*)
+                local vals="${arg#--only=}"
+                IFS=',' read -ra _parts <<< "$vals"
+                for p in "${_parts[@]}"; do
+                    case "$p" in
+                        non-kernel|nonkernel|workers|apps) target="non-kernel" ;;
+                        components|component) target="components" ;;
+                        kernel|core|api) target="kernel" ;;
+                        web|ui) target="web" ;;
+                        all|full) target="all" ;;
+                        hub) target="hub" ;;
+                        *) comp_ids+=("$p") ;;
+                    esac
+                done
+                ;;
+            -*)
+                echo -e "${RED}Unknown option: $arg${NC}"
+                return 1
+                ;;
+            *)
+                IFS=',' read -ra _parts <<< "$arg"
+                for p in "${_parts[@]}"; do
+                    [ -n "$p" ] && comp_ids+=("$p")
+                done
+                ;;
+        esac
+    done
+
+    local comp_action="restart"
+    [ "$action" = "start" ] && comp_action="start"
+    [ "$action" = "stop" ] && comp_action="stop"
+    [ "$action" = "restart" ] && [ "$rebuild" = "1" ] && comp_action="rebuild"
+
+    if [ "${#comp_ids[@]}" -gt 0 ]; then
+        local joined
+        joined=$(IFS=','; echo "${comp_ids[*]}")
+        if [ "$dry_run" = "1" ]; then
+            echo -e "${CYAN}[dry-run] Would ${comp_action} component(s): ${joined}${NC}"
+            return 0
+        fi
+        run_components_action "$comp_action" --ids "$joined"
+        return $?
+    fi
+
+    case "$action:$target" in
+        start:|start:all)
+            if [ "$dry_run" = "1" ]; then
+                echo -e "${CYAN}[dry-run] Would start Core ($core_mode) and Web${NC}"
+            elif [ "$core_mode" != "auto" ]; then
+                start_core "$core_mode" && echo "" && start_web
+            else
+                start_all
+            fi
+            ;;
+        start:kernel)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would start Core ($core_mode)${NC}" || start_core "$core_mode"
+            ;;
+        start:non-kernel)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would start non-kernel layer and Web${NC}" || start_non_kernel "$include_stopped"
+            ;;
+        start:components)
+            if [ "$dry_run" = "1" ]; then
+                echo -e "${CYAN}[dry-run] Would start optional components${NC}"
+            elif [ "$include_stopped" = "1" ]; then
+                run_components_action start --all-optional --exclude-web-ui
+            else
+                run_components_action start --always-on --exclude-web-ui
+            fi
+            ;;
+        start:web)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would start Web${NC}" || start_web
+            ;;
+        start:hub)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would connect Hub${NC}" || start_hub
+            ;;
+
+        stop:|stop:all)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would stop Web and Core${NC}" || stop_all
+            ;;
+        stop:kernel)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would stop Core${NC}" || stop_core
+            ;;
+        stop:non-kernel)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would stop running optional workers and Web (keeping lm-kernel)${NC}" || stop_non_kernel
+            ;;
+        stop:components)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would stop running optional components${NC}" || run_components_action stop --running --exclude-web-ui
+            ;;
+        stop:web)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would stop Web${NC}" || stop_web
+            ;;
+        stop:hub)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would disconnect Hub${NC}" || stop_hub
+            ;;
+
+        restart:|restart:smart)
+            smart_restart "$dry_run" "$include_stopped" "$comp_action"
+            ;;
+        restart:all)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would force full restart of Core ($core_mode) and Web${NC}" || restart_all "$core_mode"
+            ;;
+        restart:kernel)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would restart Core ($core_mode)${NC}" || restart_core "$core_mode"
+            ;;
+        restart:non-kernel)
+            restart_non_kernel "$include_stopped" "$comp_action" "$dry_run"
+            ;;
+        restart:components)
+            if [ "$dry_run" = "1" ]; then
+                echo -e "${CYAN}[dry-run] Would ${comp_action} active optional components${NC}"
+            elif [ "$include_stopped" = "1" ]; then
+                run_components_action "$comp_action" --all-optional --exclude-web-ui
+            else
+                run_components_action "$comp_action" --active --exclude-web-ui
+            fi
+            ;;
+        restart:web)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would restart Web${NC}" || restart_web
+            ;;
+        restart:hub)
+            [ "$dry_run" = "1" ] && echo -e "${CYAN}[dry-run] Would restart Hub${NC}" || restart_hub
+            ;;
+        *)
+            echo -e "${RED}Unsupported target '${target}' for ${action}${NC}"
+            return 1
+            ;;
+    esac
+}
+
 # Handle command line arguments
 case "${1:-}" in
     start)
-        case "${2:-}" in
-            core|api)
-                start_core
-                ;;
-            web)
-                start_web
-                ;;
-            hub)
-                start_hub
-                ;;
-            all)
-                start_all
-                ;;
-            *)
-                # Default: start all services
-                start_all
-                ;;
-        esac
+        _dispatch_scoped_lifecycle start "${@:2}"
         ;;
     stop)
-        case "${2:-}" in
-            core|api)
-                stop_core
-                ;;
-            web)
-                stop_web
-                ;;
-            hub)
-                stop_hub
-                ;;
-            all)
-                stop_all
-                ;;
-            *)
-                # Default: stop all services
-                stop_all
-                ;;
-        esac
+        _dispatch_scoped_lifecycle stop "${@:2}"
         ;;
     restart)
-        case "${2:-}" in
-            core|api)
-                restart_core
-                ;;
-            web)
-                restart_web
-                ;;
-            hub)
-                restart_hub
-                ;;
-            all)
-                restart_all
-                ;;
-            *)
-                # Default: restart all services
-                restart_all
-                ;;
-        esac
+        _dispatch_scoped_lifecycle restart "${@:2}"
         ;;
     status)
-        check_status
+        check_status "${@:2}"
         ;;
     build)
         build_project
@@ -1593,10 +1994,10 @@ case "${1:-}" in
         echo "Usage: $0 [command] [service] [options]"
         echo ""
         echo "Commands:"
-        echo "  start [service]   Start a service (default: all)"
-        echo "  stop [service]    Stop a service (default: all)"
-        echo "  restart [service] Restart a service (default: all)"
-        echo "  status            Show all service status (dev + prod)"
+        echo "  start [target]    Start service(s) (default: all)"
+        echo "  stop [target]     Stop service(s) (default: all; non-kernel keeps lm-kernel alive)"
+        echo "  restart [target]  Smart restart (default) or scoped restart"
+        echo "  status [filter]   Show service status + microkernel components (--dev|--prod|--json)"
         echo "  build             Build Core (TypeScript)"
         echo "  pack              Build a prebuilt prod tarball (lm-assist-<ver>.tgz) for deploy/upgrade"
         echo "  deploy [--allow-dirty]  Pack THIS checkout and install it locally, then verify"
@@ -1611,11 +2012,21 @@ case "${1:-}" in
         echo "  hub [command]     Hub client management"
         echo "  help              Show this help"
         echo ""
-        echo "Services:"
-        echo "  core (or api)  Core API Server (port $API_PORT)"
+        echo "Targets / Services:"
+        echo "  smart          Auto-detect kernel vs non-kernel/web changes (default for restart)"
+        echo "  non-kernel     Optional component workers + Web UI (preserves lm-kernel)"
+        echo "  components     Optional component workers only (preserves lm-kernel & Web)"
+        echo "  kernel (core)  Core API / lm-kernel Server (port $API_PORT)"
         echo "  web            Web Server (port $WEB_PORT)"
         echo "  hub            Hub Client (auto-starts with Core API)"
-        echo "  all            All services (default)"
+        echo "  all            All services (kernel + web; default for start/stop)"
+        echo "  <component-id> Specific optional component (e.g. scheduler-mission)"
+        echo ""
+        echo "Lifecycle flags:"
+        echo "  --dry-run         Preview smart/scoped restart actions without modifying services"
+        echo "  --rebuild         Use /components/:id/rebuild before hot-swapping workers"
+        echo "  --all-components  Include stopped optional components"
+        echo "  --mode=kernel|legacy  Select launch mode for start/restart kernel"
         echo ""
         echo "Port allocation:"
         echo "  Dev  (./core.sh):        API=$API_PORT, Web=$WEB_PORT"
@@ -1624,11 +2035,19 @@ case "${1:-}" in
         echo "Examples:"
         echo "  $0                     Interactive menu"
         echo "  $0 start               Start all services"
-        echo "  $0 start core          Start Core API only"
+        echo "  $0 start non-kernel    Start always-on optional workers + Web"
+        echo "  $0 start core          Start Core API / Kernel only"
         echo "  $0 start web           Start Web only"
+        echo "  $0 stop non-kernel     Stop optional workers + Web (keep lm-kernel alive)"
         echo "  $0 stop                Stop all services"
-        echo "  $0 restart core        Restart Core API"
-        echo "  $0 status              Check status of all services"
+        echo "  $0 restart             Smart restart (preserves lm-kernel if unchanged)"
+        echo "  $0 restart --dry-run   Preview smart restart plan"
+        echo "  $0 restart non-kernel  Hot-restart active workers + Web (keep lm-kernel)"
+        echo "  $0 restart scheduler-mission  Hot-restart one optional component"
+        echo "  $0 restart kernel      Force Core / lm-kernel restart"
+        echo "  $0 restart all         Force full restart (Core + Web)"
+        echo "  $0 status              Check status of all services + components"
+        echo "  $0 status non-kernel   Show optional components only"
         echo "  $0 build               Build Core TypeScript"
         echo "  $0 cleandata           Delete all lm-assist data (double confirm)"
         echo "  $0 cleandata -y        Delete all lm-assist data (auto-confirm)"

@@ -60,6 +60,42 @@ Where `<npm-root>` = e.g. `~/.nvm/versions/node/v20.19.6/lib/node_modules` and `
 
 Log file: `~/.cache/lm-assist/upgrade.log`
 
+### Scoped & Smart Service Management (`start` / `stop` / `restart` / `status`)
+
+Both `lm-assist` (prod CLI, ports `3100`/`3848`) and `./core.sh` (dev repo CLI, ports `3200`/`3948`) support microkernel-aware scoped lifecycle management while falling back gracefully on monolithic hosts (where `/components` returns `404`):
+
+| Target | Aliases / Flags | Effect |
+|---|---|---|
+| *(default on `restart`)* | `smart`, `--smart`, `--auto` | Compares content-hash build fingerprints (`kernelHash`, `nonKernelHash`, `webBuildId`) in `~/.cache/lm-assist/runtime-fingerprint-{prod,dev}.json` (falling back to src/dist mtime). Keeps `lm-kernel` running (Hub WS & MCP preserved) whenever kernel files are unchanged. |
+| `non-kernel` | `nonkernel`, `workers`, `apps`, `--non-kernel`, `--no-kernel` | Optional component workers + Web UI only. Leaves `lm-kernel` untouched. |
+| `components` | `component`, `--components` | Optional component workers only (neither `lm-kernel` nor Web UI). |
+| `kernel` | `core`, `api`, `--kernel`, `--core` | Core / `lm-kernel` process only. Preserves `lm-kernel` launch mode if already running as `lm-kernel`. |
+| `web` | `ui`, `--web`, `--ui` | Next.js Web UI only. |
+| `hub` | `--hub` | Hub WebSocket client connect/disconnect/reconnect. |
+| `all` | `full`, `--all`, `--full` | Kernel + Web UI (default for `start`/`stop`; forced full restart on `restart all`). |
+| `<component-id>` | `--component <id>`, `--only <t1,t2>` | Specific optional component(s) via `/components/:id/{start,stop,restart,rebuild}` (e.g., `scheduler-mission`, `browser-bridges`). |
+
+Useful flags: `--dry-run` (preview smart/scoped plan without mutating services), `--rebuild` (run `/components/:id/rebuild` before hot-swap), `--all-components` / `--include-stopped` (include stopped optional workers), `--mode kernel|legacy` (choose Core launch mode), `--prod` / `--dev`, and `--json`.
+
+```bash
+lm-assist restart                          # Smart restart (keeps lm-kernel alive if unchanged)
+lm-assist restart --dry-run                # Preview smart restart plan
+lm-assist restart non-kernel               # Hot-restart active workers + Web only
+lm-assist restart scheduler-mission        # Hot-restart a single optional component
+lm-assist restart kernel                   # Force lm-kernel restart
+lm-assist restart all                      # Force full restart (kernel + Web)
+lm-assist start non-kernel                 # Start always-on workers + Web
+lm-assist stop non-kernel                  # Stop running workers + Web (keep lm-kernel)
+lm-assist status                           # Health + Kernel vs Non-Kernel component table
+lm-assist status non-kernel                # Show optional workers only
+lm-assist status scheduler-mission         # Show single component details
+lm-assist status --json                    # Machine-readable status JSON
+
+./core.sh restart                          # Smart restart on dev ports (builds outdated src first)
+./core.sh restart non-kernel --dry-run     # Preview dev non-kernel restart
+./core.sh status                           # Dev + Prod status with component tables
+```
+
 ### Bootstrapping from the repo on a fresh host (dev + prod)
 
 **One-command (recommended), per OS** — both run `scripts/preflight.js` first (Node>=20.9, git/npm, chokidar pin) then a prod install (CLI + services :3100/:3848); add `--dev`/`-Dev` for the dev ports (3200/3948):
