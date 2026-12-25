@@ -17,6 +17,13 @@ Illustrated walkthrough: [`examples/gemini-tasks/`](../examples/gemini-tasks/REA
 |---|---|---|
 | ![Gemini Tasks Kanban board](./screenshots/gemini-tasks-board-masked.png) | ![Gemini Tasks dependency graph](./screenshots/gemini-tasks-graph-masked.png) | ![Gemini Tasks detail drawer](./screenshots/gemini-tasks-detail-masked.png) |
 
+## Agent Skills
+
+Two ready-to-use Antigravity / Claude Code skills live under [`skills/`](../skills/README.md) (auto-discovered via `.agents/skills.json` and `.claude-plugin/plugin.json`):
+
+- [`gemini-task-decompose`](../skills/gemini-task-decompose/SKILL.md) — decompose implementation goals into dependency-ordered `gt_…` tasks with enforced `subtasks[]` DAGs, validated locally via `scripts/validate-task-plan.mjs`.
+- [`gemini-task-orchestrate`](../skills/gemini-task-orchestrate/SKILL.md) — pre-flight check queue, rolling `5h`/`weekly` quotas, and `@Lm Assist` connectors; dry-run, kick off, or arm `gemini-task-scheduler`; monitor progress and recover stuck tasks (includes `scripts/check-gemini-tasks.mjs`).
+
 ## Core Guarantees
 
 1. **Read-all, write-own-only isolation:**

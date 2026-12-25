@@ -9,6 +9,7 @@ from elsewhere); this page is the navigation layer.
 
 - [../examples/gemini-mcp-connector-install/](../examples/gemini-mcp-connector-install/README.md) — **Gemini Web MCP connector install guide**: step-by-step illustrated walkthrough for adding `https://mcp.langmart.ai/mcp/gemini` in Gemini Web
 - [../examples/gemini-tasks/](../examples/gemini-tasks/README.md) — **Cross-Gemini & Antigravity Execution Tasks walkthrough**: illustrated guide to the Kanban board, 5h/weekly quota routing, dependency DAG, enforced sub-tasks & AI self-decomposition, and MCP/scheduler workflows
+- [../skills/](../skills/README.md) — **Agent Skills**: reusable Antigravity & Claude Code runbooks and scripts (`gemini-task-decompose`, `gemini-task-orchestrate`, `llm-event-emit`)
 - [../examples/](../examples/README.md) — per-use-case walkthroughs with screenshots: MCP connector install, claude.ai browser auth, conversation search, Gmail/WhatsApp/LinkedIn connectors
 - [how-it-works.md](./how-it-works.md) — how the pieces fit: Core API, Web UI, MCP server, hooks, statusline
 - [install-and-modes.md](./install-and-modes.md) — install paths, dev vs prod modes, which port is serving

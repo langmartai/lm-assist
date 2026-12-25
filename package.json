@@ -45,6 +45,8 @@
     ".claude-plugin",
     ".mcp.json",
     "commands",
+    "skills",
+    ".agents",
     "hooks",
     "install.sh",
     "install.ps1",
