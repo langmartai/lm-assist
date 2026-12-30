@@ -209,6 +209,7 @@ mod('gemini-tasks.ts', 'gemini-tasks', [
 mod('ui-pages.ts', 'ui', [
   'ui_pages', 'ui_pages_control', 'ui_enable', 'ui_register', 'ui_list',
   'ui_grants', 'ui_grant_release', 'ui_unregister', 'ui_screenshot',
+  'ui_multi_time_url', 'ui_entry_links', 'ui_entry_link_revoke',
   'ui_one_time_url', 'ui_local_url',
 ]);
 

@@ -170,6 +170,125 @@ export function createUiPagesRoutes(_ctx: RouteContext, deps?: UiPagesRouteDeps)
       },
     },
     {
+      // Internal Core/MCP surface only — NEVER granted to panes.
+      // Default internet no-OAuth access mode: mints a bounded, revocable multi-use
+      // ui-gateway entry URL (mte_...) bypassing OAuth/OIDC login.
+      method: 'POST',
+      pattern: /^\/ui-pages\/multi-time-url$/,
+      handler: async (req: ParsedRequest) => {
+        const b = req.body || {};
+        const uiId = String(b.uiId || '').trim();
+        if (!uiId) return { success: false, httpStatus: 400, error: 'uiId required' };
+        const bad = uiIdError(uiId);
+        if (bad) return { success: false, httpStatus: 400, error: bad };
+        try {
+          const q = navQueryFromObject(b.params);
+          if (!q.ok) return { success: false, httpStatus: 400, error: q.reason };
+          const returnTo = q.qs ? `/?${q.qs}` : '/';
+
+          const payload: Record<string, unknown> = { returnTo };
+          if (typeof b.ttlSec === 'number' && Number.isFinite(b.ttlSec)) {
+            payload.ttlSec = Math.trunc(b.ttlSec);
+          }
+          if (typeof b.sessionTtlSec === 'number' && Number.isFinite(b.sessionTtlSec)) {
+            payload.sessionTtlSec = Math.trunc(b.sessionTtlSec);
+          }
+          if (typeof b.maxUses === 'number' && Number.isFinite(b.maxUses)) {
+            payload.maxUses = Math.trunc(b.maxUses);
+          }
+          if (b.grantOverride !== undefined) {
+            if (!Array.isArray(b.grantOverride) || b.grantOverride.length === 0) {
+              return { success: false, httpStatus: 400, error: 'grantOverride must be a non-empty array of grant rules' };
+            }
+            payload.grantOverride = b.grantOverride;
+          }
+
+          const ref = resolveUiRef(uiId);
+          const r = await callGateway('POST', `/registry/uis/${encodeURIComponent(ref)}/multi-time-entry`, payload);
+          if (r.status >= 300) {
+            const errObj = r.data as { error?: unknown; code?: unknown; message?: unknown } | null;
+            const errMsg =
+              typeof errObj?.error === 'string'
+                ? errObj.error
+                : typeof errObj?.message === 'string'
+                  ? errObj.message
+                  : `gateway refused (${r.status})`;
+            return {
+              success: false,
+              httpStatus: r.status,
+              error: errMsg,
+            };
+          }
+          const d = (r.data || {}) as {
+            linkId?: unknown;
+            url?: unknown;
+            expiresAt?: unknown;
+            ttlSec?: unknown;
+            sessionTtlSec?: unknown;
+            maxUses?: unknown;
+          };
+          if (typeof d.url !== 'string' || !d.url) {
+            return { success: false, httpStatus: 502, error: 'gateway returned no multi-time entry URL' };
+          }
+          return {
+            success: true,
+            data: {
+              linkId: typeof d.linkId === 'string' ? d.linkId : null,
+              url: d.url,
+              expiresAt: typeof d.expiresAt === 'string' ? d.expiresAt : null,
+              ttlSec: typeof d.ttlSec === 'number' ? d.ttlSec : null,
+              sessionTtlSec: typeof d.sessionTtlSec === 'number' ? d.sessionTtlSec : null,
+              maxUses: typeof d.maxUses === 'number' ? d.maxUses : null,
+              singleUse: false,
+            },
+          };
+        } catch (e) {
+          return { success: false, error: e instanceof Error ? e.message : String(e) };
+        }
+      },
+    },
+    {
+      // Internal Core/MCP surface only — NEVER granted to panes.
+      method: 'GET',
+      pattern: /^\/ui-pages\/entry-links\/(?<uiId>[a-z0-9-]+)$/,
+      handler: async (req: ParsedRequest) => {
+        const uiId = String(req.params.uiId || '').trim();
+        const bad = uiIdError(uiId);
+        if (bad) return { success: false, httpStatus: 400, error: bad };
+        try {
+          const ref = resolveUiRef(uiId);
+          const r = await callGateway('GET', `/registry/uis/${encodeURIComponent(ref)}/entry-links`);
+          if (r.status >= 300) {
+            return { success: false, httpStatus: r.status, error: `gateway refused (${r.status})` };
+          }
+          return { success: true, data: r.data };
+        } catch (e) {
+          return { success: false, error: e instanceof Error ? e.message : String(e) };
+        }
+      },
+    },
+    {
+      // Internal Core/MCP surface only — NEVER granted to panes.
+      method: 'DELETE',
+      pattern: /^\/ui-pages\/entry-links\/(?<uiId>[a-z0-9-]+)\/(?<linkId>[A-Za-z0-9_-]+)$/,
+      handler: async (req: ParsedRequest) => {
+        const uiId = String(req.params.uiId || '').trim();
+        const linkId = String(req.params.linkId || '').trim();
+        const bad = uiIdError(uiId);
+        if (bad || !linkId) return { success: false, httpStatus: 400, error: bad || 'linkId required' };
+        try {
+          const ref = resolveUiRef(uiId);
+          const r = await callGateway('DELETE', `/registry/uis/${encodeURIComponent(ref)}/entry-links/${encodeURIComponent(linkId)}`);
+          if (r.status >= 300) {
+            return { success: false, httpStatus: r.status, error: `gateway refused (${r.status})` };
+          }
+          return { success: true, data: r.data };
+        } catch (e) {
+          return { success: false, error: e instanceof Error ? e.message : String(e) };
+        }
+      },
+    },
+    {
       method: 'POST',
       pattern: /^\/ui-pages\/control$/,
       handler: async (req: ParsedRequest) => {

@@ -102,7 +102,7 @@ export const PROFILE_DEFINITIONS: Record<string, ProfileDefinition> = {
       'list_projects (sessions + local git/GitHub repos), antigravity local session reader/search, workspace ' +
       '(shell_exec, fs_write/edit/grep, git_query/mutate, http_probe, web_check), gemini-web (gemini_web_query/mutate), ' +
       'gemini-tasks (shared auto-tracked execution task system & dependency DAG across Gemini & Antigravity), backlog, files/transfer, ' +
-      'pluggable Universal UIs (ui_register, ui_pages, ui_pages_control, ui_list, ui_enable, ui_grants, ui_grant_release, ui_unregister, ui_screenshot, ui_one_time_url, ui_local_url), ' +
+      'pluggable Universal UIs (ui_register, ui_pages, ui_pages_control, ui_list, ui_enable, ui_grants, ui_grant_release, ui_unregister, ui_screenshot, ui_multi_time_url, ui_entry_links, ui_entry_link_revoke, ui_one_time_url, ui_local_url), ' +
       'fleet, clusters, data, ' +
       'generic terminals (terminal_list/capture/send/open_tab, windows_terminal_launch), machine-access, ' +
       'GitHub, Colab (CLI + Web CDP), desktop, elevated, VM (Hyper-V/KVM), Docker containers. ' +

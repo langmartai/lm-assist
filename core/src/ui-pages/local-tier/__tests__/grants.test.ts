@@ -312,9 +312,12 @@ const PANE_CALLS: Record<string, { must: Array<[string, string]>; mustNot: Array
   'assist-manage': {
     must: [['GET', '/ui-pages'], ['GET', '/ui-pages/registry'], ['GET', '/ui-pages/grants/assist-missions'],
       ['POST', '/ui-pages/enable'], ['POST', '/ui-pages/control'], ['DELETE', '/ui-pages/registry/some-ui']],
-    // 🔴 The two that mattered: registering a pane is registering a GRANT, and /local-url mints
-    // an entry token for an arbitrary uiId — a pane that can call it can open any sibling.
+    // 🔴 The two that mattered: registering a pane is registering a GRANT, and /local-url,
+    // /one-time-url, /multi-time-url, and /entry-links mint or manage entry tokens for arbitrary
+    // uiIds — a pane that can call them can open any sibling.
     mustNot: [['POST', '/ui-pages/register'], ['POST', '/ui-pages/local-url'],
+      ['POST', '/ui-pages/one-time-url'], ['POST', '/ui-pages/multi-time-url'],
+      ['GET', '/ui-pages/entry-links/assist-home'], ['DELETE', '/ui-pages/entry-links/assist-home/lnk_1'],
       ['POST', '/ui-pages/grants/release'], ['POST', '/ui-pages/screenshot']],
   },
   'assist-mcp-tools': {

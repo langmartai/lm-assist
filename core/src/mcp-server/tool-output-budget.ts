@@ -486,10 +486,10 @@ export const NOT_MEASURED: Record<string, string> = Object.fromEntries([
   // local lmui serving processes; every echo is a few fixed lines. ui_screenshot
   // UPLOADS a local image file to the platform — its RESULT is a one-line text
   // ack, NOT an image block, so the image-token accounting above never applies.
-  ...['ui_grants',
-  ].map((n) => [n, 'read-only but needs a uiId; one UI\'s scope catalog + grant list from the gateway']),
-  ...['ui_register', 'ui_unregister', 'ui_enable', 'ui_grant_release', 'ui_one_time_url',
-  ].map((n) => [n, 'write: mutates a pluggable-UI registration/grant or mints a one-time entry URL on the platform gateway']),
+  ...['ui_grants', 'ui_entry_links',
+  ].map((n) => [n, 'read-only but needs a uiId; one UI\'s scope catalog, grant list, or active multi-time entry links from the gateway']),
+  ...['ui_register', 'ui_unregister', 'ui_enable', 'ui_grant_release', 'ui_multi_time_url', 'ui_entry_link_revoke', 'ui_one_time_url',
+  ].map((n) => [n, 'write: mutates a pluggable-UI registration/grant or mints/revokes an entry URL on the platform gateway']),
   ...['ui_pages_control', 'ui_local_url',
   ].map((n) => [n, 'write: starts/stops a local lmui server process, its boot-respawn policy, or mints a LAN entry token']),
   ...['ui_screenshot',

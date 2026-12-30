@@ -94,7 +94,7 @@ export const GEMINI_BLURBS: Readonly<Record<string, string>> = {
   'access-paths': 'local shell / ssh / connector node / GUI — pick best, fail over, revisit',
   github: 'multi-account GitHub reads/mutations, clone, file/put, commit-push, PRs',
   files: 'fs_drives/list/stat/read, cross-node file transfer, port forwards',
-  'ui-access': 'build/register Universal UIs (ui_register, ui_pages, ui_one_time_url, ui_local_url) across Owner OIDC, One-Time & Multi-Time URLs + preview_files',
+  'ui-access': 'build/register Universal UIs (ui_register, ui_pages, ui_multi_time_url default, ui_entry_links, ui_entry_link_revoke, ui_one_time_url, ui_local_url) across Multi-Time (default), One-Time & Owner OIDC + preview_files',
   terminals: 'generic terminals (terminal_list/capture/send/open_tab, windows_terminal_launch)',
   elevated: 'Windows elevated worker (elevated_status/exec/grant/revoke)',
   desktop: 'cross-platform desktop GUI control (X11/Windows screenshots, zoom, OCR, input)',
@@ -364,20 +364,19 @@ AVAILABILITY SIGNALS: \`list_nodes\` (online right now), the per-result origin f
 - \`open_port_forward({targetGatewayId, targetPort, localPort?})\` / \`list_port_forwards\` / \`port_forward_stats\` / \`close_port_forward({forwardId})\` — node-to-node TCP tunnel (direct LAN when same-cluster, automatic hub relay fallback).
 GOTCHA: \`fs_read\` REFUSES credential/secret paths (\`.ssh\`, \`.aws\`, \`.env\`, tokens/keys, lm-assist keys) by design.`,
 
-  'ui-access': `# Guide: Universal UI access modes (Owner, One-Time & Multi-Time URL-based) + file preview
+  'ui-access': `# Guide: Universal UI access modes (Multi-Time default, One-Time & Owner) + file preview
 Authoritative implementation guides: \`docs/ui-access-modes-implementation-guide.md\` (lm-assist) and \`LangMartDesign/docs/UI-ACCESS-MODES-IMPLEMENTATION-GUIDE.md\` (ui-gateway).
 
 ### 1. Universal UI MCP Tools & Three Access Modes (\`https://ui-<ownerSlug>-<uiId>.langmart.ai\`)
 - **Lifecycle tools:** \`ui_register({ uiId, grant, name?, scope?, category?, sortOrder? })\` (registers on gateway & auto-wires this node), \`ui_pages\` / \`ui_list\` (local + gateway status), \`ui_pages_control({ uiId, action })\` (\`start|stop|autostart-on|autostart-off|respawn-dead\`), \`ui_enable({ uiId, enabled })\`, \`ui_grants\` / \`ui_grant_release\`, \`ui_screenshot\`, \`ui_unregister\`.
-1. **Owner Access UI (shipped):** Register with \`ui_register\`, serve locally, and open the returned URL with standard OIDC login on \`ui.langmart.ai\` (7-day app-origin cookie, declared \`exact:true\` grants in \`ui-apps/<uiId>/lmui.config.json\` + optional runtime \`/access/request\`). Every pane API path must pass BOTH \`lmui.config.json\` AND the narrow \`ALLOWED_API_PREFIXES\` allowlist in \`core/src/hub-client/api-relay-handler.ts\`.
-2. **One-Time Access UI — single-use no-OAuth URL (shipped):** Call \`ui_one_time_url({ uiId, params?, ttlSec?, sessionTtlSec?, grantOverride? })\` (wraps internal \`POST /ui-pages/one-time-url\` → \`POST /registry/uis/:uiId/one-time-entry\` using the node's \`sk-...\` key server-side) to mint an opaque \`ote_...\` URL (\`ttlSec\` 30–900s, \`sessionTtlSec\` 60–3600s).
-   - **Hard security invariants:** \`scope: "lm-assist"\` (\`hub-relay\`) ONLY (platform/model/\`assist-web\`/\`langmart\` refused 403); \`grantOverride ⊆ ui.grant\` pinned in \`claims.pinnedGrant\`; \`scopeKeys: {}\`; host-only cookie pinned to \`uiKey\` in \`loadSession\`; \`/access/*\` & \`/go/:ui\` blocked 403; atomic code deletion before session creation; zero Guest conflict.
-3. **Multi-Time Access UI — reusable scoped URL:**
-   - **LAN today:** Call \`ui_local_url({ uiId, params? })\` (wraps \`POST /ui-pages/local-url\`) to mint a 10-min multi-use \`?lt=<token>\` URL (\`http://<LAN-IP>:<localUiPort>/ui/<uiId>/?lt=...\`) with zero OAuth/hub dependency.
-   - **Internet blueprint:** \`POST /registry/uis/:uiId/multi-time-entry\` + Postgres \`ui_gateway_entry_links\` (hashed \`mte_...\` token, \`maxUses\` 2–50, revocable via \`DELETE /registry/uis/:uiId/entry-links/:linkId\`, \`HEAD\` prefetch-safe, inheriting all One-Time session lockdowns via \`oneTimeEntry: true\`).
+1. **Multi-Time Access UI — reusable no-OAuth internet URL (DEFAULT, shipped):** Call \`ui_multi_time_url({ uiId, params?, maxUses?, ttlSec?, sessionTtlSec?, grantOverride? })\` (wraps internal \`POST /ui-pages/multi-time-url\` → \`POST /registry/uis/:uiId/multi-time-entry\` using the node's \`sk-...\` key server-side) to mint a bounded, revocable \`mte_...\` URL (\`maxUses\` 2–50 default 10, \`ttlSec\` 60–86400s default 3600s, \`sessionTtlSec\` 60–3600s default 1800s). Manage links with \`ui_entry_links({ uiId })\` and \`ui_entry_link_revoke({ uiId, linkId })\`. Survives chat-app \`HEAD\` prefetchers and opens across multiple tabs/devices with zero OAuth login.
+   - **Hard security invariants:** \`scope: "lm-assist"\` (\`hub-relay\`) ONLY (platform/model/\`assist-web\`/\`langmart\` refused 403); hashed \`sha256(mte_...)\` in Postgres \`ui_gateway_entry_links\`; \`grantOverride ⊆ ui.grant\` pinned in \`claims.pinnedGrant\`; \`scopeKeys: {}\`; host-only cookie pinned to \`uiKey\` in \`loadSession\`; \`/access/*\` & \`/go/:ui\` blocked 403; atomic \`use_count < max_uses\` redemption; zero Guest conflict.
+   - **LAN alternative:** Call \`ui_local_url({ uiId, params? })\` (\`POST /ui-pages/local-url\`) to mint a 10-min multi-use LAN \`?lt=<token>\` URL (\`http://<LAN-IP>:<localUiPort>/ui/<uiId>/?lt=...\`) with zero hub/OAuth dependency.
+2. **One-Time Access UI — strict single-use no-OAuth URL (shipped):** Call \`ui_one_time_url({ uiId, params?, ttlSec?, sessionTtlSec?, grantOverride? })\` (wraps internal \`POST /ui-pages/one-time-url\` → \`POST /registry/uis/:uiId/one-time-entry\`) to mint an opaque \`ote_...\` URL (\`ttlSec\` 30–900s, \`sessionTtlSec\` 60–3600s) atomically deleted on first click with the same security invariants.
+3. **Owner Access UI (shipped):** Register with \`ui_register\`, serve locally, and open the returned URL with standard OIDC login on \`ui.langmart.ai\` (7-day app-origin cookie, declared \`exact:true\` grants in \`ui-apps/<uiId>/lmui.config.json\` + optional runtime \`/access/request\`). Every pane API path must pass BOTH \`lmui.config.json\` AND the narrow \`ALLOWED_API_PREFIXES\` allowlist in \`core/src/hub-client/api-relay-handler.ts\`.
 
 ### 2. Zero-Leak Remote File Preview Tools (\`preview_files\` / \`preview_consume_handoff\`)
-- \`preview_files({ paths|items, title?, aiIntent?, origin?, oneTimeAccess?: true, ttlSec?, entryTtlSec?, stripMetadata?: true })\` — mints a whitelist-only preview set on \`assist-file-preview\` (zero directory browsing, zero filenames/paths exposed, EXIF/XMP/IPTC stripped by default) and returns \`oneTimeUrl\` (primary single-use no-OAuth link), OAuth fallback \`url\`, and optional LAN \`localUrl\`.
+- \`preview_files({ paths|items, title?, aiIntent?, origin?, accessMode?: "multi-time"|"one-time"|"owner", maxUses?: 10, ttlSec?, entryTtlSec?, stripMetadata?: true })\` — mints a whitelist-only preview set on \`assist-file-preview\` (zero directory browsing, zero filenames/paths exposed, EXIF/XMP/IPTC stripped by default). Defaults to \`accessMode: "multi-time"\` returning \`multiTimeUrl\` (bounded reusable no-OAuth link, auto-falling back to \`oneTimeUrl\` / OAuth \`url\` if a gateway lacks \`/multi-time-entry\`), OAuth fallback \`url\`, and optional LAN \`localUrl\`.
 - \`preview_consume_handoff({ code: "fpc_...", includeAnnotatedOverlay?, includeOriginal? })\` — atomically consumes a single-use \`fpc_...\` handoff code from the preview UI and returns the user prompt, normalized \`[0, 1]\` annotations, saved comments, and native multimodal image blocks.
 
 ### 3. Build & Deploy Checklist for New Universal UI Panes
@@ -717,6 +716,7 @@ const GEMINI_TOPIC_TOOLS: Readonly<Record<string, readonly string[]>> = {
   'ui-access': [
     'ui_register', 'ui_pages', 'ui_pages_control', 'ui_list', 'ui_enable',
     'ui_grants', 'ui_grant_release', 'ui_unregister', 'ui_screenshot',
+    'ui_multi_time_url', 'ui_entry_links', 'ui_entry_link_revoke',
     'ui_one_time_url', 'ui_local_url',
     'preview_files', 'preview_consume_handoff',
   ],

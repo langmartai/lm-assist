@@ -12,7 +12,7 @@ Every Universal UI pane runs on its **own isolated app origin** (`https://ui-<ow
 |---|---|---|---|---|---|---|
 | **1. Owner Access UI** | Standard OAuth/OIDC sign-in on `ui.langmart.ai` | Owner's signed-in browsers (Desktop / iPad / Mobile) | `lm-assist`, `assist-web`, `langmart` (admin), `user` | Declared `ui.grant` + optional runtime `/access/request` | 7-day app-origin cookie | **Shipped** |
 | **2. One-Time Access UI (URL-based)** | Single-use opaque `ote_...` code via `POST /registry/uis/:uiId/one-time-entry` → `/auth/app-callback` | Any browser/device with **no OAuth login** (1 click, 1 browser) | `hub-relay` owner scopes only (`lm-assist`); platform/model/product/admin **refused 403** | Strict subset of `ui.grant` via `grantOverride` (e.g., 1 `setId`), pinned in `claims.pinnedGrant` | Short-lived host-only cookie (`60s–3600s`), `scopeKeys: {}`, `/access/*` & `/go/:ui` blocked 403 | **Shipped** (`LangMartDesign@9246d2660`, `lm-assist@8bb2127e`) |
-| **3. Multi-Time Access UI (URL-based)** | Reusable scoped entry URL (`mte_...` or LAN `?lt=`) redeemable up to `maxUses` times or until `expiresAt` / revocation | Multiple tabs/devices (e.g., Phone + iPad + Desktop, link-preview-safe) with **no OAuth login** | `hub-relay` owner scopes only (`lm-assist`); **never** platform/model/product/admin | Strict subset of `ui.grant` via `grantOverride` (pinned per resource), **read/narrow-write only** | Short-lived host-only cookie (`60s–3600s`), `scopeKeys: {}`, `/access/*` & `/go/:ui` blocked 403 | **LAN `?lt=` Shipped · Internet `multi-time-entry` Blueprint (§4)** |
+| **3. Multi-Time Access UI (URL-based — DEFAULT)** | Reusable scoped entry URL (`mte_...` or LAN `?lt=`) redeemable up to `maxUses` times or until `expiresAt` / revocation | Multiple tabs/devices (e.g., Phone + iPad + Desktop, link-preview-safe) with **no OAuth login** | `hub-relay` owner scopes only (`lm-assist`); **never** platform/model/product/admin | Strict subset of `ui.grant` via `grantOverride` (pinned per resource), **read/narrow-write only** | Short-lived host-only cookie (`60s–3600s`), `scopeKeys: {}`, `/access/*` & `/go/:ui` blocked 403 | **Shipped (Default)** (`mte_...` internet + LAN `?lt=`) |
 
 ### Core Security Invariants (All 3 Modes)
 1. **API keys never reach the browser**: The node's `sk-...` platform key lives only in `~/.lm-assist/hub.json` and is used strictly server-to-server for management calls (`/registry/uis/*`).
@@ -229,10 +229,11 @@ To support multi-use internet URLs safely without weakening `one-time-entry`, ex
   - **Bot/Prefetch safety**: Ignore `HEAD` requests on `/auth/app-callback` (return `204` or `405` without incrementing `use_count`).
   - Mint host-only cookie with `scopeKeys: {}` and `claims: { oneTimeEntry: true, multiTimeEntry: true, entryLinkId: row.id, pinnedGrant: row.pinned_grant, uiKey }`. Setting `oneTimeEntry: true` automatically inherits **every** lockdown guard (`loadSession` `hostUiKey` pinning, `/access/*` & `/go/:ui` 403 block, `pinnedGrant`-only view tokens, zero platform/model API access).
 
-#### 2. `lm-assist` Core & MCP Wiring
-- Add internal-only Core route `POST /ui-pages/multi-time-url` (mirrors `/ui-pages/one-time-url`, forwarding `maxUses`, `ttlSec`, `sessionTtlSec`, `grantOverride` to `POST /registry/uis/:uiId/multi-time-entry`) and `DELETE /ui-pages/entry-links/:uiId/:linkId`.
-- Add `accessMode?: 'owner' | 'one-time' | 'multi-time'` (default `'one-time'`) and optional `maxUses` to MCP tools that mint preview/demo URLs (e.g., `preview_files`), keeping single-resource `grantOverride` pinning mandatory for both `'one-time'` and `'multi-time'`.
-- Add `POST /ui-pages/multi-time-url` to the `mustNot` list in `core/src/ui-pages/local-tier/__tests__/grants.test.ts` so no pane can ever mint its own multi-use URLs.
+#### 2. `lm-assist` Core & MCP Wiring (Shipped Default)
+- Internal-only Core routes `POST /ui-pages/multi-time-url`, `GET /ui-pages/entry-links/:uiId`, and `DELETE /ui-pages/entry-links/:uiId/:linkId` forward to `ui-gateway` (`/registry/uis/:uiId/multi-time-entry` & `/entry-links`), keeping the node's `sk-...` key strictly server-side.
+- Exposed as MCP tools `ui_multi_time_url` (default), `ui_entry_links`, and `ui_entry_link_revoke` across both `admin` and `gemini` profiles.
+- `preview_files` defaults to `accessMode: "multi-time"` (`maxUses: 10`, `entryTtlSec: 3600`) with single-set `grantOverride` pinning and graceful fallback to `one-time` → OAuth `url` if an older gateway returns `404`.
+- `POST /ui-pages/multi-time-url`, `POST /ui-pages/one-time-url`, `GET /ui-pages/entry-links/*`, and `DELETE /ui-pages/entry-links/*` are all asserted in `mustNot` in `core/src/ui-pages/local-tier/__tests__/grants.test.ts` so no pane can ever mint or manage entry URLs.
 
 ---
 

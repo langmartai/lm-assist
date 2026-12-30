@@ -21,6 +21,10 @@ import {
 
 export const FILE_PREVIEW_UI_ID = 'assist-file-preview';
 export const DEFAULT_ONE_TIME_ENTRY_TTL_SEC = 300;
+export const DEFAULT_MULTI_TIME_ENTRY_TTL_SEC = 3600;
+export const DEFAULT_MULTI_TIME_MAX_USES = 10;
+
+export type PreviewAccessMode = 'multi-time' | 'one-time' | 'owner';
 
 export interface PreviewGrantRule {
   service: 'node';
@@ -47,15 +51,19 @@ export const previewFilesToolDef = {
   description:
     'Create a temporary, whitelist-only, zero-leak remote preview link (via Universal UI ' +
     '`assist-file-preview` on ui.langmart.ai) for SPECIFIC selected local files (photos/images ' +
-    'today; architecture ready for markdown/text). By default (`oneTimeAccess: true`), mints a ' +
-    'single-use, no-OAuth entry URL pinned strictly to this exact preview setId (zero access to ' +
-    'other sets, other UIs, other node routes, or platform/model-call APIs). Never exposes full ' +
+    'today; architecture ready for markdown/text). By default (`accessMode: "multi-time"`), mints ' +
+    'a bounded, revocable, multi-use no-OAuth internet entry URL (`mte_...`, default 10 uses / 1h) ' +
+    'pinned strictly to this exact preview setId (works across multiple tabs/devices and survives ' +
+    'chat-app HEAD prefetchers; zero access to other sets, other UIs, other node routes, or ' +
+    'platform/model-call APIs; automatically falls back to single-use `one-time` or OAuth `url` ' +
+    'if an older gateway lacks `/multi-time-entry`). Pass `accessMode: "one-time"` for strict ' +
+    'single-click access or `accessMode: "owner"` for standard OAuth only. Never exposes full ' +
     'directories, sibling files, original filenames, or disk paths to the browser — `path -> itemId` ' +
     'stays in-memory on the target node Core with TTL expiry, and callers may supply optional opaque ' +
     '`label` aliases (defaulting to "Image 1" / "Item 1"). Refuses credential/secret paths and strips ' +
-    'embedded JPEG/PNG/WebP EXIF/XMP/IPTC metadata by default. Returns `oneTimeUrl` (primary ' +
-    'single-use link), `url` (standard OAuth fallback), optional LAN `localUrl`, expiry time, and ' +
-    'sanitized manifest. Read-only.',
+    'embedded JPEG/PNG/WebP EXIF/XMP/IPTC metadata by default. Returns `multiTimeUrl` (default ' +
+    'primary link) or `oneTimeUrl`, `url` (standard OAuth fallback), optional LAN `localUrl`, ' +
+    'expiry time, and sanitized manifest. Read-only.',
   annotations: { readOnlyHint: true },
   inputSchema: {
     type: 'object' as const,
@@ -85,13 +93,22 @@ export const previewFilesToolDef = {
         type: 'number',
         description: 'Optional lifetime in seconds (60–86400, default 1800 = 30 min).',
       },
+      accessMode: {
+        type: 'string',
+        enum: ['multi-time', 'one-time', 'owner'],
+        description: 'Internet access mode: "multi-time" (default, reusable bounded no-OAuth mte_... link), "one-time" (single-use ote_... link), or "owner" (OAuth only).',
+      },
+      maxUses: {
+        type: 'number',
+        description: 'Optional maximum redemptions for "multi-time" mode (gateway clamps 2–50, default 10).',
+      },
       oneTimeAccess: {
         type: 'boolean',
-        description: 'Mint a single-use, no-OAuth entry URL pinned strictly to this preview set (default true).',
+        description: 'Legacy flag: when `accessMode` is omitted, `false` selects "owner" and explicit `true` selects "one-time". Default behavior without either flag is "multi-time".',
       },
       entryTtlSec: {
         type: 'number',
-        description: 'Optional TTL in seconds for the single-use entry URL (clamped by ui-gateway to 30–900, default 300).',
+        description: 'Optional TTL in seconds for the entry URL (multi-time: 60–86400, default 3600; one-time: 30–900, default 300).',
       },
       allowedKinds: {
         type: 'array',
@@ -206,8 +223,18 @@ interface OneTimeUrlResponse {
   singleUse?: boolean;
 }
 
+interface MultiTimeUrlResponse {
+  linkId?: string | null;
+  url?: string;
+  expiresAt?: string | null;
+  ttlSec?: number | null;
+  maxUses?: number | null;
+  singleUse?: boolean;
+}
+
 export interface PreviewFilesDeps {
   postPreviewSet?: (body: Record<string, unknown>) => Promise<PreviewSetResponse>;
+  postMultiTimeUrl?: (body: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>;
   postOneTimeUrl?: (body: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>;
   resolveCallerOrigin?: () => Promise<UiOriginInput | null>;
 }
@@ -241,6 +268,13 @@ async function defaultResolveCallerOrigin(): Promise<UiOriginInput | null> {
   }
 }
 
+function defaultPostMultiTimeUrl(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  return workerPostRaw('/ui-pages/multi-time-url', body).then((res) => {
+    const httpStatus = typeof res.httpStatus === 'number' ? res.httpStatus : res.success === false ? 500 : 200;
+    return { status: httpStatus, body: res };
+  });
+}
+
 function defaultPostOneTimeUrl(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
   return workerPostRaw('/ui-pages/one-time-url', body).then((res) => {
     const httpStatus = typeof res.httpStatus === 'number' ? res.httpStatus : res.success === false ? 500 : 200;
@@ -252,9 +286,18 @@ function isGateway404(status: number, errMsg: string): boolean {
   return status === 404 || /\b404\b/.test(errMsg) || /not\s+found/i.test(errMsg);
 }
 
+function resolvePreviewAccessMode(args: Record<string, unknown>): PreviewAccessMode {
+  const raw = typeof args.accessMode === 'string' ? args.accessMode.trim().toLowerCase() : '';
+  if (raw === 'multi-time' || raw === 'one-time' || raw === 'owner') return raw;
+  if (args.oneTimeAccess === false) return 'owner';
+  if (args.oneTimeAccess === true) return 'one-time';
+  return 'multi-time';
+}
+
 export function createPreviewFilesHandler(deps?: PreviewFilesDeps) {
   const postPreviewSet =
     deps?.postPreviewSet ?? ((body: Record<string, unknown>) => workerPost<PreviewSetResponse>('/file-preview/sets', body));
+  const postMultiTimeUrl = deps?.postMultiTimeUrl ?? defaultPostMultiTimeUrl;
   const postOneTimeUrl = deps?.postOneTimeUrl ?? defaultPostOneTimeUrl;
   const resolveCallerOrigin = deps?.resolveCallerOrigin ?? defaultResolveCallerOrigin;
 
@@ -304,33 +347,95 @@ export function createPreviewFilesHandler(deps?: PreviewFilesDeps) {
         body.origin = merged;
       }
 
-      const oneTimeAccess = args.oneTimeAccess !== false;
+      const accessMode = resolvePreviewAccessMode(args);
+      const maxUses =
+        typeof args.maxUses === 'number' && Number.isFinite(args.maxUses)
+          ? Math.trunc(args.maxUses)
+          : DEFAULT_MULTI_TIME_MAX_USES;
       const entryTtlSec =
         typeof args.entryTtlSec === 'number' && Number.isFinite(args.entryTtlSec)
           ? Math.trunc(args.entryTtlSec)
-          : DEFAULT_ONE_TIME_ENTRY_TTL_SEC;
+          : accessMode === 'multi-time'
+            ? DEFAULT_MULTI_TIME_ENTRY_TTL_SEC
+            : DEFAULT_ONE_TIME_ENTRY_TTL_SEC;
 
       const d = await postPreviewSet(body);
+      const grantOverride = buildFilePreviewGrantOverride(d.setId);
+
+      let multiTimeUrl: string | null = null;
+      let multiTimeLinkId: string | null = null;
+      let multiTimeExpiresAt: string | null = null;
+      let multiTimeTtlSec: number | null = null;
+      let multiTimeMaxUses: number | null = null;
+      let multiTimeNote: string | null = null;
 
       let oneTimeUrl: string | null = null;
       let oneTimeExpiresAt: string | null = null;
       let oneTimeTtlSec: number | null = null;
       let oneTimeNote: string | null = null;
 
-      if (oneTimeAccess) {
+      let tryOneTime = accessMode === 'one-time';
+
+      if (accessMode === 'multi-time') {
+        try {
+          const mt = await postMultiTimeUrl({
+            uiId: d.uiId || FILE_PREVIEW_UI_ID,
+            params: { set: d.setId },
+            ttlSec: entryTtlSec,
+            maxUses,
+            grantOverride,
+          });
+          const mtBody = mt.body || {};
+          const mtData = (mtBody.data && typeof mtBody.data === 'object' ? mtBody.data : {}) as MultiTimeUrlResponse;
+          if (mt.status < 300 && mtBody.success !== false && typeof mtData.url === 'string' && mtData.url) {
+            multiTimeUrl = mtData.url;
+            multiTimeLinkId = typeof mtData.linkId === 'string' ? mtData.linkId : null;
+            multiTimeExpiresAt = typeof mtData.expiresAt === 'string' ? mtData.expiresAt : null;
+            multiTimeTtlSec = typeof mtData.ttlSec === 'number' ? mtData.ttlSec : entryTtlSec;
+            multiTimeMaxUses = typeof mtData.maxUses === 'number' ? mtData.maxUses : maxUses;
+          } else {
+            const rawErr =
+              typeof mtBody.error === 'string'
+                ? mtBody.error
+                : mtBody.error && typeof mtBody.error === 'object' && typeof (mtBody.error as { message?: unknown }).message === 'string'
+                  ? (mtBody.error as { message: string }).message
+                  : `status ${mt.status}`;
+            if (isGateway404(mt.status, rawErr)) {
+              multiTimeNote = 'ui-gateway does not yet support /multi-time-entry (404) — falling back to one-time entry';
+              tryOneTime = true;
+            } else {
+              multiTimeNote = `multi-time entry unavailable (${rawErr}) — falling back to standard OAuth url`;
+            }
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (isGateway404(0, msg)) {
+            multiTimeNote = 'ui-gateway does not yet support /multi-time-entry (404) — falling back to one-time entry';
+            tryOneTime = true;
+          } else {
+            multiTimeNote = `multi-time entry unavailable (${msg}) — falling back to standard OAuth url`;
+          }
+        }
+      }
+
+      if (tryOneTime) {
+        const otTtlInput =
+          accessMode === 'one-time'
+            ? entryTtlSec
+            : Math.min(entryTtlSec, DEFAULT_ONE_TIME_ENTRY_TTL_SEC);
         try {
           const ot = await postOneTimeUrl({
             uiId: d.uiId || FILE_PREVIEW_UI_ID,
             params: { set: d.setId },
-            ttlSec: entryTtlSec,
-            grantOverride: buildFilePreviewGrantOverride(d.setId),
+            ttlSec: otTtlInput,
+            grantOverride,
           });
           const otBody = ot.body || {};
           const otData = (otBody.data && typeof otBody.data === 'object' ? otBody.data : {}) as OneTimeUrlResponse;
           if (ot.status < 300 && otBody.success !== false && typeof otData.url === 'string' && otData.url) {
             oneTimeUrl = otData.url;
             oneTimeExpiresAt = typeof otData.expiresAt === 'string' ? otData.expiresAt : null;
-            oneTimeTtlSec = typeof otData.ttlSec === 'number' ? otData.ttlSec : entryTtlSec;
+            oneTimeTtlSec = typeof otData.ttlSec === 'number' ? otData.ttlSec : otTtlInput;
           } else {
             const rawErr =
               typeof otBody.error === 'string'
@@ -364,6 +469,18 @@ export function createPreviewFilesHandler(deps?: PreviewFilesDeps) {
         if (d.origin.aiIntent) {
           lines.push(`aiIntent: ${d.origin.aiIntent}`);
         }
+      }
+      if (multiTimeUrl) {
+        const mtParts = [
+          'multi-use, no OAuth login',
+          multiTimeMaxUses != null ? `maxUses=${multiTimeMaxUses}` : null,
+          multiTimeLinkId ? `linkId=${multiTimeLinkId}` : null,
+          multiTimeExpiresAt ? `expires ${multiTimeExpiresAt}` : null,
+          multiTimeTtlSec ? `${multiTimeTtlSec}s` : null,
+        ].filter(Boolean).join(' · ');
+        lines.push(`multiTimeUrl: ${multiTimeUrl} (${mtParts})`);
+      } else if (multiTimeNote) {
+        lines.push(`multiTimeUrl: (${multiTimeNote})`);
       }
       if (oneTimeUrl) {
         const otMeta = oneTimeExpiresAt ? `, expires ${oneTimeExpiresAt}` : '';

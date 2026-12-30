@@ -155,14 +155,74 @@ export const uiScreenshotToolDef = {
   },
 };
 
+export const uiMultiTimeUrlToolDef = {
+  name: 'ui_multi_time_url',
+  description:
+    'DEFAULT internet no-OAuth access mode: mint a bounded, revocable multi-use internet entry ' +
+    'URL (mte_...) for one of your registered lm-assist pluggable UIs (works across multiple ' +
+    'tabs/devices and survives chat-app HEAD prefetchers with zero OAuth login). Enforces the ' +
+    'exact same security lockdowns as ui_one_time_url: scope "lm-assist" only, pinned grantOverride ' +
+    '(subset of declared grant), empty scopeKeys, host-only cookie pinned to uiKey, and /access/* ' +
+    '+ /go/:ui blocked 403. Returns linkId (for revocation via ui_entry_link_revoke), url, maxUses, ' +
+    'and expiry. WRITE.',
+  inputSchema: {
+    type: 'object' as const,
+    properties: {
+      uiId: { type: 'string', description: 'The registered lm-assist UI id.' },
+      params: {
+        type: 'object',
+        description: 'Optional deep-link query params (reserved keys lt/embed/theme/code/token/returnTo are dropped).',
+      },
+      maxUses: { type: 'number', description: 'Maximum redemptions allowed (gateway clamps 2–50, default 10).' },
+      ttlSec: { type: 'number', description: 'Entry-link lifetime in seconds (gateway clamps 60–86400, default 3600).' },
+      sessionTtlSec: { type: 'number', description: 'Redeemed session lifetime in seconds (gateway clamps 60–3600, default 1800).' },
+      grantOverride: {
+        type: 'array',
+        description: 'Optional narrower subset of declared grant rules to pin into every redeemed session.',
+      },
+    },
+    required: ['uiId'],
+  },
+};
+
+export const uiEntryLinksToolDef = {
+  name: 'ui_entry_links',
+  description:
+    'List active and recent multi-time entry links (linkId, useCount/maxUses, expiresAt, revokedAt, ' +
+    'never raw tokens) for one of your registered pluggable UIs. Read-only.',
+  annotations: { readOnlyHint: true },
+  inputSchema: {
+    type: 'object' as const,
+    properties: {
+      uiId: { type: 'string', description: 'The registered UI id.' },
+    },
+    required: ['uiId'],
+  },
+};
+
+export const uiEntryLinkRevokeToolDef = {
+  name: 'ui_entry_link_revoke',
+  description:
+    'Immediately revoke a multi-time entry link by linkId (from ui_multi_time_url / ui_entry_links) ' +
+    'so further redemptions fail closed with 410. WRITE.',
+  inputSchema: {
+    type: 'object' as const,
+    properties: {
+      uiId: { type: 'string', description: 'The registered UI id.' },
+      linkId: { type: 'string', description: 'The entry link handle (lnk_...) to revoke.' },
+    },
+    required: ['uiId', 'linkId'],
+  },
+};
+
 export const uiOneTimeUrlToolDef = {
   name: 'ui_one_time_url',
   description:
     'Mint a single-use, no-OAuth internet entry URL (ote_...) for one of your registered ' +
-    'lm-assist pluggable UIs (Mode 2: One-Time Access UI). The gateway locks the redeemed ' +
-    'session to scope "lm-assist" only, pins grantOverride (if provided, must be a subset of ' +
-    'the UI\'s declared grant), blocks /access/* and /go/:ui, and atomically deletes the entry ' +
-    'code on first use. WRITE.',
+    'lm-assist pluggable UIs (strict single-click alternative to the default ui_multi_time_url). ' +
+    'The gateway locks the redeemed session to scope "lm-assist" only, pins grantOverride (if ' +
+    'provided, must be a subset of the UI\'s declared grant), blocks /access/* and /go/:ui, and ' +
+    'atomically deletes the entry code on first use. WRITE.',
   inputSchema: {
     type: 'object' as const,
     properties: {
@@ -186,7 +246,7 @@ export const uiLocalUrlToolDef = {
   name: 'ui_local_url',
   description:
     'Mint a reusable 10-minute LAN entry URL (http://<lan-ip>:<localUiPort>/ui/<uiId>/?lt=...) ' +
-    'for a pluggable UI currently served on this node (Mode 3 LAN Multi-Time Access UI, zero ' +
+    'for a pluggable UI currently served on this node (LAN-only multi-time access, zero ' +
     'OAuth/hub dependency). WRITE.',
   inputSchema: {
     type: 'object' as const,
@@ -204,6 +264,7 @@ export const uiLocalUrlToolDef = {
 export const UI_PAGES_TOOL_DEFS = [
   uiPagesToolDef, uiPagesControlToolDef, uiEnableToolDef, uiRegisterToolDef, uiListToolDef,
   uiGrantsToolDef, uiGrantReleaseToolDef, uiUnregisterToolDef, uiScreenshotToolDef,
+  uiMultiTimeUrlToolDef, uiEntryLinksToolDef, uiEntryLinkRevokeToolDef,
   uiOneTimeUrlToolDef, uiLocalUrlToolDef,
 ] as const;
 
@@ -380,6 +441,85 @@ async function handleUiLocalUrl(args: Record<string, unknown>): Promise<McpToolR
   }
 }
 
+async function handleUiMultiTimeUrl(args: Record<string, unknown>): Promise<McpToolResult> {
+  try {
+    const body: Record<string, unknown> = { uiId: String(args.uiId || '').trim() };
+    if (args.params && typeof args.params === 'object' && !Array.isArray(args.params)) {
+      body.params = args.params;
+    }
+    if (typeof args.maxUses === 'number' && Number.isFinite(args.maxUses)) {
+      body.maxUses = Math.trunc(args.maxUses);
+    }
+    if (typeof args.ttlSec === 'number' && Number.isFinite(args.ttlSec)) {
+      body.ttlSec = Math.trunc(args.ttlSec);
+    }
+    if (typeof args.sessionTtlSec === 'number' && Number.isFinite(args.sessionTtlSec)) {
+      body.sessionTtlSec = Math.trunc(args.sessionTtlSec);
+    }
+    if (args.grantOverride !== undefined) {
+      body.grantOverride = args.grantOverride;
+    }
+    const d = await workerPost<{
+      linkId: string | null;
+      url: string;
+      expiresAt: string | null;
+      ttlSec: number | null;
+      sessionTtlSec: number | null;
+      maxUses: number | null;
+      singleUse: boolean;
+    }>('/ui-pages/multi-time-url', body);
+    const meta = [
+      d.linkId ? `linkId=${d.linkId}` : null,
+      d.maxUses != null ? `maxUses=${d.maxUses}` : null,
+      d.ttlSec != null ? `ttl=${d.ttlSec}s` : null,
+      d.expiresAt ? `expiresAt=${d.expiresAt}` : null,
+      'singleUse=false',
+    ].filter(Boolean).join(' · ');
+    return ok(`Multi-time URL for ${body.uiId} (${meta}):\n${d.url}`);
+  } catch (e) {
+    return err(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function handleUiEntryLinks(args: Record<string, unknown>): Promise<McpToolResult> {
+  try {
+    const uiId = String(args.uiId || '').trim();
+    const d = await workerGet<{
+      uiId?: string;
+      uiKey?: string;
+      links?: Array<{
+        linkId: string;
+        returnTo: string;
+        useCount: number;
+        maxUses: number;
+        expiresAt: string;
+        revokedAt: string | null;
+        active: boolean;
+      }>;
+    }>(`/ui-pages/entry-links/${encodeURIComponent(uiId)}`);
+    const links = d.links || [];
+    if (!links.length) return ok(`No multi-time entry links for ${uiId}.`);
+    const lines = links.map(
+      (l) =>
+        `  ${l.linkId}  [${l.active ? 'active' : l.revokedAt ? 'revoked' : 'inactive'}]  uses ${l.useCount}/${l.maxUses}  returnTo=${l.returnTo}  expiresAt=${l.expiresAt}`,
+    );
+    return ok(`Entry links for ${uiId} (${links.length}):\n${lines.join('\n')}`);
+  } catch (e) {
+    return err(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function handleUiEntryLinkRevoke(args: Record<string, unknown>): Promise<McpToolResult> {
+  try {
+    const uiId = String(args.uiId || '').trim();
+    const linkId = String(args.linkId || '').trim();
+    await workerDelete(`/ui-pages/entry-links/${encodeURIComponent(uiId)}/${encodeURIComponent(linkId)}`);
+    return ok(`Revoked entry link ${linkId} for ${uiId}.`);
+  } catch (e) {
+    return err(e instanceof Error ? e.message : String(e));
+  }
+}
+
 export const UI_PAGES_HANDLERS: Record<string, (args: Record<string, unknown>) => Promise<McpToolResult>> = {
   ui_pages: handleUiPages,
   ui_enable: handleUiEnable,
@@ -390,6 +530,9 @@ export const UI_PAGES_HANDLERS: Record<string, (args: Record<string, unknown>) =
   ui_grant_release: handleUiGrantRelease,
   ui_unregister: handleUiUnregister,
   ui_screenshot: handleUiScreenshot,
+  ui_multi_time_url: handleUiMultiTimeUrl,
+  ui_entry_links: handleUiEntryLinks,
+  ui_entry_link_revoke: handleUiEntryLinkRevoke,
   ui_one_time_url: handleUiOneTimeUrl,
   ui_local_url: handleUiLocalUrl,
 };

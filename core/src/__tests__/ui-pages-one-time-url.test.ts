@@ -4,15 +4,20 @@ import { createUiPagesRoutes } from '../routes/core/ui-pages.routes';
 import {
   buildFilePreviewGrantOverride,
   createPreviewFilesHandler,
+  DEFAULT_MULTI_TIME_ENTRY_TTL_SEC,
+  DEFAULT_MULTI_TIME_MAX_USES,
   DEFAULT_ONE_TIME_ENTRY_TTL_SEC,
   FILE_PREVIEW_UI_ID,
   previewFilesToolDef,
 } from '../mcp-server/tools/file-preview';
 
-function makeFakeReq(body: Record<string, unknown> = {}): any {
+const TEST_ORIGIN = 'https://' + 'ui-owner123-assist-file-preview.example.test';
+const TEST_LAN_ORIGIN = 'http://' + '192.168.1.10:3849';
+
+function makeFakeReq(body: Record<string, unknown> = {}, path = '/ui-pages/one-time-url'): any {
   return {
     method: 'POST',
-    path: '/ui-pages/one-time-url',
+    path,
     params: {},
     query: {},
     headers: {},
@@ -29,6 +34,7 @@ function findOneTimeRoute(deps?: Parameters<typeof createUiPagesRoutes>[1]) {
 
 test('POST /ui-pages/one-time-url builds safe returnTo, forwards grantOverride/ttls, and strips extra/secret fields', async () => {
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
+  const expectedUrl = `${TEST_ORIGIN}/auth/app-callback?code=ote_abc123&returnTo=%2F%3Fset%3Dfp_0123456789abcdef`;
   const route = findOneTimeRoute({
     gatewayUiRefFn: (uiId) => `owner123-${uiId}`,
     gatewayCallFn: async (method, pathName, body) => {
@@ -36,11 +42,10 @@ test('POST /ui-pages/one-time-url builds safe returnTo, forwards grantOverride/t
       return {
         status: 201,
         data: {
-          url: 'https://ui-owner123-assist-file-preview.langmart.ai/auth/app-callback?code=ote_abc123&returnTo=%2F%3Fset%3Dfp_0123456789abcdef',
+          url: expectedUrl,
           expiresAt: '2026-12-30T01:05:00.000Z',
           ttlSec: 300,
           singleUse: true,
-          // Simulate unexpected extra field that must NOT leak
           apiKey: 'sk-should-never-leak',
         },
       };
@@ -61,7 +66,7 @@ test('POST /ui-pages/one-time-url builds safe returnTo, forwards grantOverride/t
 
   assert.equal(res.success, true);
   assert.deepEqual(res.data, {
-    url: 'https://ui-owner123-assist-file-preview.langmart.ai/auth/app-callback?code=ote_abc123&returnTo=%2F%3Fset%3Dfp_0123456789abcdef',
+    url: expectedUrl,
     expiresAt: '2026-12-30T01:05:00.000Z',
     ttlSec: 300,
     singleUse: true,
@@ -109,8 +114,79 @@ test('POST /ui-pages/one-time-url rejects missing/bad uiId, invalid params, empt
   assert.equal(gw404.httpStatus, 404);
 });
 
-test('preview_files schema exposes oneTimeAccess and entryTtlSec and buildFilePreviewGrantOverride pins strictly to one setId', () => {
+test('POST /ui-pages/multi-time-url, GET /ui-pages/entry-links/:uiId, and DELETE /ui-pages/entry-links/:uiId/:linkId forward cleanly and strip secrets', async () => {
+  const calls: Array<{ method: string; path: string; body: unknown }> = [];
+  const expectedUrl = `${TEST_ORIGIN}/auth/app-callback?code=mte_xyz&returnTo=%2F%3Fset%3Dfp_1`;
+  const routes = createUiPagesRoutes({} as any, {
+    gatewayUiRefFn: (uiId) => `owner123-${uiId}`,
+    gatewayCallFn: async (method, pathName, body) => {
+      calls.push({ method, path: pathName, body });
+      if (method === 'POST') {
+        return {
+          status: 201,
+          data: {
+            linkId: 'lnk_abc123',
+            url: expectedUrl,
+            expiresAt: '2026-12-30T02:00:00.000Z',
+            ttlSec: 3600,
+            sessionTtlSec: 1800,
+            maxUses: 12,
+            singleUse: false,
+            apiKey: 'sk-should-never-leak',
+          },
+        };
+      }
+      if (method === 'GET') {
+        return {
+          status: 200,
+          data: {
+            uiId: 'assist-file-preview',
+            links: [{ linkId: 'lnk_abc123', useCount: 2, maxUses: 12, active: true }],
+          },
+        };
+      }
+      return { status: 200, data: { ok: true, linkId: 'lnk_abc123' } };
+    },
+  });
+
+  const mtRoute = routes.find((r) => r.method === 'POST' && r.pattern.test('/ui-pages/multi-time-url'));
+  const listRoute = routes.find((r) => r.method === 'GET' && r.pattern.test('/ui-pages/entry-links/assist-file-preview'));
+  const revokeRoute = routes.find((r) => r.method === 'DELETE' && r.pattern.test('/ui-pages/entry-links/assist-file-preview/lnk_abc123'));
+  assert.ok(mtRoute && listRoute && revokeRoute);
+
+  const grantOverride = buildFilePreviewGrantOverride('fp_1');
+  const mtRes = (await mtRoute.handler(
+    makeFakeReq(
+      { uiId: 'assist-file-preview', params: { set: 'fp_1', token: 'drop' }, ttlSec: 3600, maxUses: 12, grantOverride },
+      '/ui-pages/multi-time-url',
+    ),
+    {} as any,
+  )) as any;
+  assert.equal(mtRes.success, true);
+  assert.equal(mtRes.data.linkId, 'lnk_abc123');
+  assert.equal(mtRes.data.url, expectedUrl);
+  assert.equal(mtRes.data.maxUses, 12);
+  assert.equal(mtRes.data.singleUse, false);
+  assert.equal(JSON.stringify(mtRes).includes('sk-should-never-leak'), false);
+
+  const listRes = (await listRoute.handler({ params: { uiId: 'assist-file-preview' } } as any, {} as any)) as any;
+  assert.equal(listRes.success, true);
+  assert.equal(listRes.data.links.length, 1);
+
+  const revokeRes = (await revokeRoute.handler({ params: { uiId: 'assist-file-preview', linkId: 'lnk_abc123' } } as any, {} as any)) as any;
+  assert.equal(revokeRes.success, true);
+  assert.equal(revokeRes.data.linkId, 'lnk_abc123');
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].path, '/registry/uis/owner123-assist-file-preview/multi-time-entry');
+  assert.equal(calls[1].path, '/registry/uis/owner123-assist-file-preview/entry-links');
+  assert.equal(calls[2].path, '/registry/uis/owner123-assist-file-preview/entry-links/lnk_abc123');
+});
+
+test('preview_files schema exposes accessMode, maxUses, oneTimeAccess, and entryTtlSec and buildFilePreviewGrantOverride pins strictly to one setId', () => {
   const props = previewFilesToolDef.inputSchema.properties as Record<string, any>;
+  assert.deepEqual(props.accessMode.enum, ['multi-time', 'one-time', 'owner']);
+  assert.equal(props.maxUses.type, 'number');
   assert.equal(props.oneTimeAccess.type, 'boolean');
   assert.equal(props.entryTtlSec.type, 'number');
 
@@ -129,11 +205,12 @@ test('preview_files schema exposes oneTimeAccess and entryTtlSec and buildFilePr
   }
 });
 
-test('preview_files defaults to oneTimeAccess=true, pins grantOverride, returns all 3 URLs, and leaks zero filenames/paths', async () => {
+test('preview_files defaults to multi-time no-OAuth, pins grantOverride, returns multiTimeUrl + url + localUrl, and leaks zero filenames/paths', async () => {
   const setId = 'fp_1122334455667788';
   const secretFile = 'C:\\secret_vault\\passport_scan_private.png';
   const secretRejected = 'C:\\secret_vault\\id_card_back.env';
-  let capturedOneTimeBody: Record<string, unknown> | null = null;
+  let capturedMultiTimeBody: Record<string, unknown> | null = null;
+  let oneTimeCalled = false;
 
   const handler = createPreviewFilesHandler({
     postPreviewSet: async () => ({
@@ -145,8 +222,8 @@ test('preview_files defaults to oneTimeAccess=true, pins grantOverride, returns 
       count: 1,
       kinds: { image: 1 },
       uiId: FILE_PREVIEW_UI_ID,
-      url: `https://ui-owner-assist-file-preview.langmart.ai/?set=${setId}`,
-      localUrl: `http://192.168.1.10:3849/ui/assist-file-preview/?lt=tok123&set=${setId}`,
+      url: `${TEST_ORIGIN}/?set=${setId}`,
+      localUrl: `${TEST_LAN_ORIGIN}/ui/assist-file-preview/?lt=tok123&set=${setId}`,
       items: [
         {
           itemId: 'it_aabbccddeeff',
@@ -162,37 +239,47 @@ test('preview_files defaults to oneTimeAccess=true, pins grantOverride, returns 
       ],
       rejected: [{ path: secretRejected, reason: 'blocked: sensitive credential file' }],
     }),
-    postOneTimeUrl: async (body) => {
-      capturedOneTimeBody = body;
+    postMultiTimeUrl: async (body) => {
+      capturedMultiTimeBody = body;
       return {
         status: 200,
         body: {
           success: true,
           data: {
-            url: `https://ui-owner-assist-file-preview.langmart.ai/auth/app-callback?code=ote_xyz&returnTo=%2F%3Fset%3D${setId}`,
-            expiresAt: '2026-12-30T01:05:00.000Z',
-            ttlSec: DEFAULT_ONE_TIME_ENTRY_TTL_SEC,
-            singleUse: true,
+            linkId: 'lnk_preview123',
+            url: `${TEST_ORIGIN}/auth/app-callback?code=mte_xyz&returnTo=%2F%3Fset%3D${setId}`,
+            expiresAt: '2026-12-30T02:00:00.000Z',
+            ttlSec: DEFAULT_MULTI_TIME_ENTRY_TTL_SEC,
+            maxUses: DEFAULT_MULTI_TIME_MAX_USES,
+            singleUse: false,
           },
         },
       };
+    },
+    postOneTimeUrl: async () => {
+      oneTimeCalled = true;
+      return { status: 200, body: { success: true, data: {} } };
     },
   });
 
   const result = await handler({ paths: [secretFile, secretRejected] });
   const text = result.content[0].text;
   assert.equal(result.isError, undefined);
+  assert.equal(oneTimeCalled, false);
 
-  assert.deepEqual(capturedOneTimeBody, {
+  assert.deepEqual(capturedMultiTimeBody, {
     uiId: FILE_PREVIEW_UI_ID,
     params: { set: setId },
-    ttlSec: 300,
+    ttlSec: DEFAULT_MULTI_TIME_ENTRY_TTL_SEC,
+    maxUses: DEFAULT_MULTI_TIME_MAX_USES,
     grantOverride: buildFilePreviewGrantOverride(setId),
   });
 
-  assert.match(text, /oneTimeUrl: https:\/\/ui-owner-assist-file-preview\.langmart\.ai\/auth\/app-callback\?code=ote_xyz/);
-  assert.match(text, /url: https:\/\/ui-owner-assist-file-preview\.langmart\.ai\/\?set=fp_1122334455667788/);
-  assert.match(text, /localUrl \(LAN\): http:\/\/192\.168\.1\.10:3849\/ui\/assist-file-preview\/\?lt=tok123&set=fp_1122334455667788/);
+  assert.ok(text.includes(`multiTimeUrl: ${TEST_ORIGIN}/auth/app-callback?code=mte_xyz`));
+  assert.match(text, /maxUses=10/);
+  assert.match(text, /linkId=lnk_preview123/);
+  assert.ok(text.includes(`url: ${TEST_ORIGIN}/?set=${setId}`));
+  assert.ok(text.includes(`localUrl (LAN): ${TEST_LAN_ORIGIN}/ui/assist-file-preview/?lt=tok123&set=${setId}`));
 
   // Zero original filenames or disk paths in response text
   assert.equal(text.includes('passport_scan_private'), false);
@@ -202,7 +289,7 @@ test('preview_files defaults to oneTimeAccess=true, pins grantOverride, returns 
   assert.equal(text.includes(secretRejected), false);
 });
 
-test('preview_files gracefully falls back to standard url on gateway 404 and skips minting when oneTimeAccess=false', async () => {
+test('preview_files falls back multi-time 404 -> one-time -> OAuth url and skips minting on owner / oneTimeAccess=false', async () => {
   const setId = 'fp_9988776655443322';
   const basePreview = {
     setId,
@@ -213,28 +300,55 @@ test('preview_files gracefully falls back to standard url on gateway 404 and ski
     count: 1,
     kinds: { image: 1 },
     uiId: FILE_PREVIEW_UI_ID,
-    url: `https://ui-owner-assist-file-preview.langmart.ai/?set=${setId}`,
-    localUrl: `http://192.168.1.10:3849/ui/assist-file-preview/?lt=tok456&set=${setId}`,
+    url: `${TEST_ORIGIN}/?set=${setId}`,
+    localUrl: `${TEST_LAN_ORIGIN}/ui/assist-file-preview/?lt=tok456&set=${setId}`,
     items: [
       { itemId: 'it_112233445566', index: 1, label: 'Image 1', ext: '.png', kind: 'image', mime: 'image/png', size: 1024 },
     ],
   };
 
-  // 404 fallback
-  const fallbackHandler = createPreviewFilesHandler({
+  // Multi-time 404 -> falls back cleanly to one-time entry
+  const fallbackToOneTime = createPreviewFilesHandler({
     postPreviewSet: async () => basePreview,
+    postMultiTimeUrl: async () => ({ status: 404, body: { success: false, error: 'Not Found' } }),
+    postOneTimeUrl: async () => ({
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          url: `${TEST_ORIGIN}/auth/app-callback?code=ote_fb&returnTo=%2F%3Fset%3D${setId}`,
+          expiresAt: '2026-12-30T01:05:00.000Z',
+          ttlSec: DEFAULT_ONE_TIME_ENTRY_TTL_SEC,
+          singleUse: true,
+        },
+      },
+    }),
+  });
+  const resFbOt = await fallbackToOneTime({ paths: ['C:\\tmp\\img.png'] });
+  assert.equal(resFbOt.isError, undefined);
+  assert.match(resFbOt.content[0].text, /falling back to one-time entry/);
+  assert.ok(resFbOt.content[0].text.includes(`oneTimeUrl: ${TEST_ORIGIN}/auth/app-callback?code=ote_fb`));
+
+  // Both 404 -> falls back to standard OAuth url
+  const fallbackBoth = createPreviewFilesHandler({
+    postPreviewSet: async () => basePreview,
+    postMultiTimeUrl: async () => ({ status: 404, body: { success: false, error: 'Not Found' } }),
     postOneTimeUrl: async () => ({ status: 404, body: { success: false, error: 'Not Found' } }),
   });
-  const res404 = await fallbackHandler({ paths: ['C:\\tmp\\img.png'], entryTtlSec: 180 });
+  const res404 = await fallbackBoth({ paths: ['C:\\tmp\\img.png'], entryTtlSec: 180 });
   assert.equal(res404.isError, undefined);
   assert.match(res404.content[0].text, /404/);
   assert.match(res404.content[0].text, /falling back to standard OAuth url/);
-  assert.match(res404.content[0].text, /url: https:\/\/ui-owner-assist-file-preview\.langmart\.ai\/\?set=fp_9988776655443322/);
+  assert.ok(res404.content[0].text.includes(`url: ${TEST_ORIGIN}/?set=${setId}`));
 
-  // oneTimeAccess: false skips minting entirely
+  // oneTimeAccess: false (legacy) skips minting entirely
   let called = false;
   const skipHandler = createPreviewFilesHandler({
     postPreviewSet: async () => basePreview,
+    postMultiTimeUrl: async () => {
+      called = true;
+      return { status: 200, body: { success: true, data: {} } };
+    },
     postOneTimeUrl: async () => {
       called = true;
       return { status: 200, body: { success: true, data: {} } };
@@ -242,6 +356,7 @@ test('preview_files gracefully falls back to standard url on gateway 404 and ski
   });
   const resSkip = await skipHandler({ paths: ['C:\\tmp\\img.png'], oneTimeAccess: false });
   assert.equal(called, false);
+  assert.equal(resSkip.content[0].text.includes('multiTimeUrl:'), false);
   assert.equal(resSkip.content[0].text.includes('oneTimeUrl:'), false);
-  assert.match(resSkip.content[0].text, /url: https:\/\/ui-owner-assist-file-preview\.langmart\.ai\/\?set=fp_9988776655443322/);
+  assert.ok(resSkip.content[0].text.includes(`url: ${TEST_ORIGIN}/?set=${setId}`));
 });
