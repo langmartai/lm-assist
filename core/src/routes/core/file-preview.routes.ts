@@ -28,6 +28,7 @@ import {
   type FilePreviewKind,
   type PreviewItemInput,
 } from '../../file-preview/store';
+import type { UiOriginInput } from '../../ui-pages/origin';
 import {
   PreviewHandoffStore,
   getPreviewHandoffStore,
@@ -182,6 +183,13 @@ export function createFilePreviewRoutes(_ctx: RouteContext, deps: FilePreviewRou
             ? (b.allowedKinds.map(String) as FilePreviewKind[])
             : undefined;
           const stripMetadata = typeof b.stripMetadata === 'boolean' ? b.stripMetadata : undefined;
+          let origin: UiOriginInput | undefined;
+          if (b.origin && typeof b.origin === 'object' && !Array.isArray(b.origin)) {
+            origin = { ...(b.origin as UiOriginInput) };
+          }
+          if (typeof b.aiIntent === 'string' && b.aiIntent.trim()) {
+            origin = origin ? { ...origin, aiIntent: origin.aiIntent ?? b.aiIntent } : { aiIntent: b.aiIntent };
+          }
 
           const { set, rejected } = await getStore().createSet({
             paths,
@@ -190,6 +198,7 @@ export function createFilePreviewRoutes(_ctx: RouteContext, deps: FilePreviewRou
             ttlSec,
             allowedKinds,
             stripMetadata,
+            ...(origin ? { origin } : {}),
           });
           const { url, localUrl } = await getUrls(set.setId);
           return {
@@ -210,9 +219,18 @@ export function createFilePreviewRoutes(_ctx: RouteContext, deps: FilePreviewRou
     {
       method: 'GET',
       pattern: /^\/file-preview\/sets$/,
-      handler: async () => {
+      handler: async (req: ParsedRequest) => {
         try {
-          return { success: true, data: { sets: getStore().listSets() } };
+          const q = req.query || {};
+          const conversationKey = typeof q.conversationKey === 'string' && q.conversationKey.trim() ? q.conversationKey.trim() : undefined;
+          const taskId = typeof q.taskId === 'string' && q.taskId.trim() ? q.taskId.trim() : undefined;
+          const surface = typeof q.surface === 'string' && q.surface.trim() ? q.surface.trim() : undefined;
+          const includeExpired = q.includeExpired === '1' || q.includeExpired === 'true';
+          const sets =
+            conversationKey || taskId || surface || includeExpired
+              ? getStore().listSetsByOrigin({ conversationKey, taskId, surface, includeExpired })
+              : getStore().listSets();
+          return { success: true, data: { sets } };
         } catch (e) {
           return handleError(e);
         }

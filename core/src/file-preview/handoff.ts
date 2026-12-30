@@ -378,6 +378,7 @@ export class PreviewHandoffStore {
       consumed: false,
     };
     this.active.set(code, record);
+    previewStore.updateOriginStatus(set.setId, 'handoff_ready');
 
     return {
       code,
@@ -433,6 +434,7 @@ export class PreviewHandoffStore {
     rec.consumed = true;
     this.active.delete(code);
     this.tombstones.set(code, { reason: 'CODE_CONSUMED', expireAtMs: now + CONSUMED_TOMBSTONE_RETENTION_MS });
+    previewStore.updateOriginStatus(rec.setId, 'consumed_by_ai');
 
     // Now safe to perform async disk reads and overlay rendering
     const includeAnnotatedOverlay = opts.includeAnnotatedOverlay !== false;

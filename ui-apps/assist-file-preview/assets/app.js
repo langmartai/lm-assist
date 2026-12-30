@@ -25,6 +25,8 @@
   var ANN_COLORS = ['#ff3b30', '#0a84ff', '#30d158', '#ff9f0a', '#bf5af2', '#64d2ff'];
 
   // DOM refs
+  var elOriginBar = document.getElementById('origin-bar');
+  var elReceiptBanner = document.getElementById('receipt-banner');
   var elTitle = document.getElementById('set-title');
   var elMeta = document.getElementById('set-meta');
   var elExpiry = document.getElementById('set-expiry');
@@ -91,6 +93,10 @@
   var elVChatSubmit = document.getElementById('v-chat-submit');
 
   var elHandoffModal = document.getElementById('handoff-modal');
+  var elHoTitle = document.getElementById('ho-title');
+  var elHoNote = document.getElementById('ho-note');
+  var elHoReceipt = document.getElementById('ho-receipt');
+  var elHoBackChat = document.getElementById('ho-back-chat');
   var elHoClose = document.getElementById('ho-close');
   var elHoTtl = document.getElementById('ho-ttl');
   var elHoItems = document.getElementById('ho-items');
@@ -99,6 +105,7 @@
   var elHoCopied = document.getElementById('ho-copied');
 
   var elBatchModal = document.getElementById('batch-chat-modal');
+  var elBcTitle = document.getElementById('bc-title');
   var elBcClose = document.getElementById('bc-close');
   var elBcCount = document.getElementById('bc-count');
   var elBcThumbs = document.getElementById('bc-thumbs');
@@ -108,6 +115,8 @@
 
   // State
   var currentSet = null;
+  var originHeaderCtrl = null;
+  var setExpired = false;
   var activeKind = 'all';
   var visibleItems = [];
   var activeIdx = -1;
@@ -283,6 +292,9 @@
       if (Array.isArray(data.comments)) commentsByItem.set(itemId, data.comments);
       if (Array.isArray(data.annotations)) annotationsByItem.set(itemId, data.annotations);
       setSaveStatus('saved', 'Saved');
+      if (originHeaderCtrl && currentSet && currentSet.origin && currentSet.origin.handoffStatus === 'waiting_for_user') {
+        originHeaderCtrl.updateStatus('draft_saved');
+      }
       if (activeIdx >= 0 && visibleItems[activeIdx] && visibleItems[activeIdx].itemId === itemId) {
         refreshCommentsUI(itemId);
         renderGalleryBadges();
@@ -1031,10 +1043,44 @@
     elBcInput.focus();
   }
 
+  // ── Origin provenance & lifecycle UI (lmui-kit) ───────────────────────
+
+  function getKit() {
+    return window.lmuiKit || null;
+  }
+
+  function syncOriginUI(set) {
+    var kit = getKit();
+    if (originHeaderCtrl) {
+      originHeaderCtrl.destroy();
+      originHeaderCtrl = null;
+    }
+    var origin = set && set.origin ? set.origin : null;
+    if (kit && origin && elOriginBar) {
+      originHeaderCtrl = kit.renderConversationHeader(elOriginBar, origin, {
+        expiresAt: set.expiresAt,
+      });
+      if (elReceiptBanner) {
+        if (origin.handoffStatus === 'consumed_by_ai' || origin.handoffStatus === 'expired') {
+          kit.renderReceiptBanner(elReceiptBanner, origin.handoffStatus, origin);
+        } else {
+          elReceiptBanner.hidden = true;
+        }
+      }
+      if (elBcTitle) {
+        elBcTitle.textContent = 'Send Selected to ' + kit.formatHandoffTarget(origin);
+      }
+    } else {
+      if (elOriginBar) elOriginBar.hidden = true;
+      if (elReceiptBanner) elReceiptBanner.hidden = true;
+      if (elBcTitle) elBcTitle.textContent = 'Send Selected to AI';
+    }
+  }
+
   // ── Handoff API submission & modal ─────────────────────────────────────
 
   function submitHandoff(prompt, itemIds, submitBtn) {
-    if (!setId || !itemIds.length) return;
+    if (!setId || !itemIds.length || setExpired) return;
     var payloadItems = itemIds.map(function (id) {
       var anns = getAnns(id).map(function (a) {
         var out = { index: a.index, kind: a.kind };
@@ -1072,16 +1118,45 @@
       });
     }).then(function (data) {
       elBatchModal.hidden = true;
+      if (currentSet && currentSet.origin) {
+        currentSet.origin.handoffStatus = 'handoff_ready';
+      }
+      if (originHeaderCtrl) {
+        originHeaderCtrl.updateStatus('handoff_ready');
+      }
       showHandoffModal(data);
     }).catch(function (err) {
       alert('Failed to create handoff code: ' + (err.message || 'Unknown error'));
     }).finally(function () {
-      submitBtn.disabled = false;
+      if (!setExpired) submitBtn.disabled = false;
       submitBtn.textContent = origLabel;
     });
   }
 
   function showHandoffModal(data) {
+    var kit = getKit();
+    var origin = currentSet && currentSet.origin ? currentSet.origin : null;
+
+    if (elHoTitle) {
+      elHoTitle.textContent = kit && origin ? kit.formatHandoffHeading(origin) : 'AI Handoff Ready';
+    }
+    if (elHoNote) {
+      elHoNote.textContent = kit && origin
+        ? 'Paste this into ' + kit.formatHandoffTarget(origin) + '. The one-time code contains zero filenames or paths.'
+        : 'Paste this into your AI chat (Gemini / Antigravity / Claude). The code works once and contains zero filenames or paths.';
+    }
+    if (elHoBackChat) {
+      var backHref = kit && origin ? kit.safeReturnUrl(origin.returnUrl) : '';
+      if (backHref) {
+        elHoBackChat.href = backHref;
+        elHoBackChat.hidden = false;
+      } else {
+        elHoBackChat.hidden = true;
+      }
+    }
+    if (elHoReceipt) elHoReceipt.hidden = true;
+    elHoCopy.disabled = false;
+
     elHoText.value = data.handoffText || '';
     elHoItems.textContent = data.itemCount + ' item' + (data.itemCount === 1 ? '' : 's');
     elHoCopied.hidden = true;
@@ -1093,6 +1168,12 @@
       var left = Math.max(0, Math.floor((expMs - Date.now()) / 1000));
       if (left <= 0) {
         elHoTtl.textContent = 'Expired';
+        elHoCopy.disabled = true;
+        if (kit && elHoReceipt) {
+          kit.renderReceiptBanner(elHoReceipt, 'expired', origin, {
+            detail: 'This one-time handoff code expired before being consumed. Close this dialog and create a fresh handoff.',
+          });
+        }
         clearInterval(handoffTtlTimer);
         handoffTtlTimer = null;
         return;
@@ -1310,19 +1391,38 @@
     var expMs = Date.parse(expiresAtIso);
     if (!isFinite(expMs)) { elExpiry.hidden = true; return; }
     elExpiry.hidden = false;
+    setExpired = false;
+    var kit = getKit();
+    var guardedBtns = [elVChatSubmit, elBcSubmit, elTraySend, elCmpSend];
     function tick() {
-      var left = Math.max(0, Math.floor((expMs - Date.now()) / 1000));
-      if (left <= 0) {
+      var ttl = kit
+        ? kit.computeTtlState(expiresAtIso)
+        : (function () {
+            var left = Math.max(0, Math.floor((expMs - Date.now()) / 1000));
+            return {
+              remainingSec: left,
+              expired: left <= 0,
+              warning: left > 0 && left <= 300,
+              label: left <= 0 ? 'Expired' : (Math.floor(left / 60) + 'm ' + ((left % 60) < 10 ? '0' : '') + (left % 60) + 's left'),
+            };
+          })();
+
+      elExpiry.classList.toggle('warn', !!ttl.warning && !ttl.expired);
+      elExpiry.classList.toggle('expired', !!ttl.expired);
+      if (originHeaderCtrl) originHeaderCtrl.updateTtl(expiresAtIso);
+      if (kit) kit.applyExpiryGuard(guardedBtns, ttl);
+
+      if (ttl.expired) {
+        setExpired = true;
         elExpiry.textContent = 'Expired';
+        if (kit && elReceiptBanner) {
+          kit.renderReceiptBanner(elReceiptBanner, 'expired', currentSet && currentSet.origin);
+        }
         clearInterval(expiryTimer);
         expiryTimer = null;
         return;
       }
-      var m = Math.floor(left / 60);
-      var s = left % 60;
-      elExpiry.textContent = m >= 60
-        ? 'Expires in ' + Math.floor(m / 60) + 'h ' + (m % 60) + 'm'
-        : 'Expires in ' + m + 'm ' + (s < 10 ? '0' : '') + s + 's';
+      elExpiry.textContent = 'Expires in ' + ttl.label.replace(/\s+left$/, '');
     }
     tick();
     expiryTimer = setInterval(tick, 1000);
@@ -1373,6 +1473,7 @@
         elTitle.textContent = set.title || 'File Preview';
         elMeta.hidden = false;
         elMeta.textContent = set.count + ' item' + (set.count === 1 ? '' : 's');
+        syncOriginUI(set);
         startExpiryCountdown(set.expiresAt);
         buildFilters(set);
         renderGallery();

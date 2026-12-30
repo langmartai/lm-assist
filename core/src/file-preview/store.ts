@@ -26,6 +26,15 @@ import { sensitiveReadReason } from '../file-transfer/fs-inspect';
 import { stripImageMetadata } from './strip-metadata';
 import { loadFileComments, type PhotoComment } from './comments';
 import type { RegionAnnotation } from './handoff';
+import {
+  normalizeOriginKey,
+  normalizeOriginSurface,
+  sanitizeOriginContext,
+  type UiHandoffStatus,
+  type UiOriginContext,
+  type UiOriginInput,
+  type UiOriginInternalMeta,
+} from '../ui-pages/origin';
 
 export type FilePreviewKind = 'image' | 'markdown' | 'text' | 'pdf' | 'video' | 'audio' | 'other';
 
@@ -52,6 +61,16 @@ export interface PreviewSetMeta {
   count: number;
   kinds: Record<string, number>;
   items: PreviewItemMeta[];
+  origin?: UiOriginContext;
+}
+
+export type PreviewSetSummary = Omit<PreviewSetMeta, 'items'>;
+
+export interface ListSetsByOriginFilter {
+  conversationKey?: string;
+  taskId?: string;
+  surface?: string;
+  includeExpired?: boolean;
 }
 
 export interface PreviewRejectedPath {
@@ -71,6 +90,7 @@ export interface CreatePreviewSetInput {
   ttlSec?: number;
   allowedKinds?: FilePreviewKind[];
   stripMetadata?: boolean;
+  origin?: UiOriginInput;
 }
 
 export interface CreatePreviewSetResult {
@@ -91,6 +111,14 @@ interface InternalPreviewSet {
   stripMetadata: boolean;
   items: InternalPreviewItem[];
   itemsById: Map<string, InternalPreviewItem>;
+  origin?: UiOriginContext;
+  originInternal?: UiOriginInternalMeta;
+}
+
+interface ExpiredOriginEntry {
+  summary: PreviewSetSummary;
+  internal: UiOriginInternalMeta;
+  expiredAtMs: number;
 }
 
 export interface ReadPreviewItemResult {
@@ -344,8 +372,21 @@ function toPublicSet(s: InternalPreviewSet, refreshComments = false): PreviewSet
     count: s.items.length,
     kinds,
     items: s.items.map((it) => toPublicItem(it, refreshComments)),
+    ...(s.origin ? { origin: { ...s.origin } } : {}),
   };
 }
+
+function toSummary(s: InternalPreviewSet, statusOverride?: UiHandoffStatus): PreviewSetSummary {
+  const pub = toPublicSet(s);
+  const { items: _omit, ...summary } = pub;
+  if (statusOverride && summary.origin) {
+    summary.origin = { ...summary.origin, handoffStatus: statusOverride };
+  }
+  return summary;
+}
+
+const MAX_EXPIRED_ORIGIN_ENTRIES = 200;
+const EXPIRED_ORIGIN_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export class FilePreviewError extends Error {
   code: string;
@@ -362,6 +403,7 @@ export class FilePreviewError extends Error {
 
 export class FilePreviewStore {
   private sets = new Map<string, InternalPreviewSet>();
+  private expiredOriginIndex = new Map<string, ExpiredOriginEntry>();
   private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly nowFn: () => number = () => Date.now()) {
@@ -375,6 +417,21 @@ export class FilePreviewStore {
       this.sweepTimer = null;
     }
     this.sets.clear();
+    this.expiredOriginIndex.clear();
+  }
+
+  private recordExpired(s: InternalPreviewSet, now: number): void {
+    if (!s.origin) return;
+    while (this.expiredOriginIndex.size >= MAX_EXPIRED_ORIGIN_ENTRIES) {
+      const oldest = this.expiredOriginIndex.keys().next().value;
+      if (oldest) this.expiredOriginIndex.delete(oldest);
+      else break;
+    }
+    this.expiredOriginIndex.set(s.setId, {
+      summary: toSummary(s, 'expired'),
+      internal: s.originInternal ? { ...s.originInternal } : {},
+      expiredAtMs: now,
+    });
   }
 
   pruneExpired(): number {
@@ -382,8 +439,14 @@ export class FilePreviewStore {
     let removed = 0;
     for (const [id, s] of this.sets) {
       if (s.expiresAtMs <= now) {
+        this.recordExpired(s, now);
         this.sets.delete(id);
         removed++;
+      }
+    }
+    for (const [id, entry] of this.expiredOriginIndex) {
+      if (now - entry.expiredAtMs >= EXPIRED_ORIGIN_RETENTION_MS) {
+        this.expiredOriginIndex.delete(id);
       }
     }
     return removed;
@@ -520,6 +583,11 @@ export class FilePreviewStore {
       ? input.title.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 140)
       : 'File Preview';
 
+    const sanitizedOrigin =
+      input.origin && typeof input.origin === 'object'
+        ? sanitizeOriginContext(input.origin, { nowMs: now })
+        : null;
+
     const internal: InternalPreviewSet = {
       setId,
       title,
@@ -529,6 +597,9 @@ export class FilePreviewStore {
       stripMetadata,
       items,
       itemsById,
+      ...(sanitizedOrigin
+        ? { origin: sanitizedOrigin.origin, originInternal: sanitizedOrigin.internal }
+        : {}),
     };
     this.sets.set(setId, internal);
 
@@ -538,6 +609,17 @@ export class FilePreviewStore {
   getSet(setId: string): PreviewSetMeta | null {
     const s = this.getInternalSet(setId);
     return s ? toPublicSet(s, true) : null;
+  }
+
+  /**
+   * Transition the lifecycle status of a preview set's origin provenance envelope.
+   * Returns true if the set exists and has an origin envelope.
+   */
+  updateOriginStatus(setId: string, status: UiHandoffStatus): boolean {
+    const s = this.getInternalSet(setId);
+    if (!s || !s.origin) return false;
+    s.origin = { ...s.origin, handoffStatus: status };
+    return true;
   }
 
   /**
@@ -556,13 +638,46 @@ export class FilePreviewStore {
     }
   }
 
-  listSets(): Array<Omit<PreviewSetMeta, 'items'>> {
+  listSets(): PreviewSetSummary[] {
     this.pruneExpired();
-    const out: Array<Omit<PreviewSetMeta, 'items'>> = [];
+    const out: PreviewSetSummary[] = [];
     for (const s of this.sets.values()) {
-      const pub = toPublicSet(s);
-      const { items: _omit, ...summary } = pub;
-      out.push(summary);
+      out.push(toSummary(s));
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /**
+   * Reverse-index lookup: list preview sets associated with a given conversation,
+   * task, or surface (optionally including recently expired sets).
+   */
+  listSetsByOrigin(filter: ListSetsByOriginFilter = {}): PreviewSetSummary[] {
+    this.pruneExpired();
+    const wantConv = normalizeOriginKey(filter.conversationKey);
+    const wantTask = normalizeOriginKey(filter.taskId);
+    const wantSurface = filter.surface ? normalizeOriginSurface(filter.surface) : undefined;
+    const includeExpired = filter.includeExpired === true;
+
+    const matches = (origin: UiOriginContext | undefined, internal: UiOriginInternalMeta | undefined): boolean => {
+      if (!origin) return false;
+      if (wantConv && internal?.conversationKey !== wantConv) return false;
+      if (wantTask && internal?.taskId !== wantTask) return false;
+      if (wantSurface && origin.surface !== wantSurface) return false;
+      return true;
+    };
+
+    const out: PreviewSetSummary[] = [];
+    for (const s of this.sets.values()) {
+      if (matches(s.origin, s.originInternal)) {
+        out.push(toSummary(s));
+      }
+    }
+    if (includeExpired) {
+      for (const entry of this.expiredOriginIndex.values()) {
+        if (matches(entry.summary.origin, entry.internal)) {
+          out.push(entry.summary);
+        }
+      }
     }
     return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
@@ -625,7 +740,9 @@ export class FilePreviewStore {
   private getInternalSet(setId: string): InternalPreviewSet | null {
     const s = this.sets.get(setId);
     if (!s) return null;
-    if (s.expiresAtMs <= this.nowFn()) {
+    const now = this.nowFn();
+    if (s.expiresAtMs <= now) {
+      this.recordExpired(s, now);
       this.sets.delete(setId);
       return null;
     }

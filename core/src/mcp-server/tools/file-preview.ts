@@ -10,6 +10,14 @@
 
 import { ok, err, workerPost, workerPostRaw } from './_passthrough';
 import type { McpToolResult } from '../configure';
+import { currentMcpContext } from '../principal-context';
+import { resolveCallerCandidates } from '../mcp-session-resolver';
+import {
+  buildSurfaceReturnUrl,
+  type UiOriginContext,
+  type UiOriginInput,
+  type UiOriginSurface,
+} from '../../ui-pages/origin';
 
 export const FILE_PREVIEW_UI_ID = 'assist-file-preview';
 export const DEFAULT_ONE_TIME_ENTRY_TTL_SEC = 300;
@@ -94,6 +102,28 @@ export const previewFilesToolDef = {
         type: 'boolean',
         description: 'Optional flag to disable default EXIF/XMP/IPTC stripping on JPEG/PNG/WebP responses (default true).',
       },
+      aiIntent: {
+        type: 'string',
+        description: 'Optional concise 1–2 line brief shown at the top of the preview pane explaining what you want the user to review, select, or annotate.',
+      },
+      origin: {
+        type: 'object',
+        description: 'Optional conversation provenance envelope (auto-populated from caller session context when available; strictly sanitized with zero paths/emails/secrets/UUIDs).',
+        properties: {
+          surface: {
+            type: 'string',
+            enum: ['gemini-web', 'antigravity', 'claude-code', 'claude-ai', 'cowork', 'mcp'],
+          },
+          conversationTitle: { type: 'string' },
+          taskTitle: { type: 'string' },
+          aiIntent: { type: 'string' },
+          turnLabel: { type: 'string' },
+          returnUrl: { type: 'string' },
+          conversationKey: { type: 'string', description: 'Internal-only correlation key (never exposed to browser).' },
+          taskId: { type: 'string', description: 'Internal-only linked task ID (never exposed to browser).' },
+          strictExternalShare: { type: 'boolean', description: 'Redact titles to neutral labels and omit returnUrl for external sharing.' },
+        },
+      },
     },
   },
 };
@@ -140,6 +170,7 @@ interface PreviewSetResponse {
   uiId: string;
   url: string | null;
   localUrl: string | null;
+  origin?: UiOriginContext;
   items: Array<{
     itemId: string;
     index: number;
@@ -178,6 +209,36 @@ interface OneTimeUrlResponse {
 export interface PreviewFilesDeps {
   postPreviewSet?: (body: Record<string, unknown>) => Promise<PreviewSetResponse>;
   postOneTimeUrl?: (body: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>;
+  resolveCallerOrigin?: () => Promise<UiOriginInput | null>;
+}
+
+async function defaultResolveCallerOrigin(): Promise<UiOriginInput | null> {
+  // Fast no-op when invoked outside a live MCP request (e.g. unit tests)
+  if (!currentMcpContext()) return null;
+  try {
+    const candidates = await resolveCallerCandidates();
+    const order: Array<{ key: 'geminiWeb' | 'antigravity' | 'claudeCode' | 'claudeAi'; surface: UiOriginSurface }> = [
+      { key: 'geminiWeb', surface: 'gemini-web' },
+      { key: 'antigravity', surface: 'antigravity' },
+      { key: 'claudeCode', surface: 'claude-code' },
+      { key: 'claudeAi', surface: 'claude-ai' },
+    ];
+    for (const entry of order) {
+      const cand = candidates[entry.key];
+      if (cand && cand.id) {
+        const returnUrl = buildSurfaceReturnUrl(entry.surface, cand.id);
+        return {
+          surface: entry.surface,
+          ...(cand.label ? { conversationTitle: cand.label } : {}),
+          conversationKey: `${entry.surface}:${cand.id}`,
+          ...(returnUrl ? { returnUrl } : {}),
+        };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function defaultPostOneTimeUrl(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -195,6 +256,7 @@ export function createPreviewFilesHandler(deps?: PreviewFilesDeps) {
   const postPreviewSet =
     deps?.postPreviewSet ?? ((body: Record<string, unknown>) => workerPost<PreviewSetResponse>('/file-preview/sets', body));
   const postOneTimeUrl = deps?.postOneTimeUrl ?? defaultPostOneTimeUrl;
+  const resolveCallerOrigin = deps?.resolveCallerOrigin ?? defaultResolveCallerOrigin;
 
   return async function handlePreviewFiles(args: Record<string, unknown>): Promise<McpToolResult> {
     try {
@@ -221,6 +283,26 @@ export function createPreviewFilesHandler(deps?: PreviewFilesDeps) {
         body.allowedKinds = args.allowedKinds.map(String);
       }
       if (typeof args.stripMetadata === 'boolean') body.stripMetadata = args.stripMetadata;
+
+      // Auto-populate origin from caller session context when available; merge explicit args over it.
+      const autoOrigin = await resolveCallerOrigin().catch(() => null);
+      const explicitOrigin =
+        args.origin && typeof args.origin === 'object' && !Array.isArray(args.origin)
+          ? (args.origin as UiOriginInput)
+          : null;
+      const explicitIntent =
+        typeof args.aiIntent === 'string' && args.aiIntent.trim() ? args.aiIntent.trim() : undefined;
+
+      if (autoOrigin || explicitOrigin || explicitIntent) {
+        const merged: UiOriginInput = {
+          ...(autoOrigin || {}),
+          ...(explicitOrigin || {}),
+        };
+        if (explicitIntent && !explicitOrigin?.aiIntent) {
+          merged.aiIntent = explicitIntent;
+        }
+        body.origin = merged;
+      }
 
       const oneTimeAccess = args.oneTimeAccess !== false;
       const entryTtlSec =
@@ -276,6 +358,13 @@ export function createPreviewFilesHandler(deps?: PreviewFilesDeps) {
         `Preview set ready: ${d.title} (${d.count} file${d.count === 1 ? '' : 's'})`,
         `setId: ${d.setId}  ·  expires: ${d.expiresAt} (${d.ttlSec}s)`,
       ];
+      if (d.origin) {
+        const taskPart = d.origin.taskTitle ? ` · task: ${d.origin.taskTitle}` : '';
+        lines.push(`origin: ${d.origin.surface} — ${d.origin.conversationTitle}${taskPart} [${d.origin.handoffStatus}]`);
+        if (d.origin.aiIntent) {
+          lines.push(`aiIntent: ${d.origin.aiIntent}`);
+        }
+      }
       if (oneTimeUrl) {
         const otMeta = oneTimeExpiresAt ? `, expires ${oneTimeExpiresAt}` : '';
         const otTtl = oneTimeTtlSec ? ` · ${oneTimeTtlSec}s` : '';

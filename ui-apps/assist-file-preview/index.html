@@ -5,9 +5,11 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Assist — File Preview</title>
 <!-- Relative refs only: served from both the hub gateway and local tier under different roots. -->
+<link rel="stylesheet" href="assets/lmui-kit.css">
 <link rel="stylesheet" href="assets/app.css">
 </head>
 <body>
+<div id="origin-bar" hidden></div>
 <header class="fp-header">
   <div class="fp-brand">
     <h1 id="set-title">File Preview</h1>
@@ -23,6 +25,7 @@
 </header>
 
 <main id="fp-main" class="fp-main">
+  <div id="receipt-banner" class="fp-receipt-slot" hidden></div>
   <div id="state-box" class="fp-state">
     <div class="fp-spinner" id="state-spinner" aria-hidden="true"></div>
     <h2 id="state-title">Loading preview set…</h2>
@@ -142,7 +145,7 @@
   <div class="fp-handoff-card">
     <div class="fp-handoff-head">
       <div>
-        <h2>AI Handoff Ready</h2>
+        <h2 id="ho-title">AI Handoff Ready</h2>
         <div class="fp-handoff-badges">
           <span class="fp-badge once">1-time use</span>
           <span id="ho-ttl" class="fp-badge ttl">Expires in 10m 00s</span>
@@ -151,10 +154,12 @@
       </div>
       <button id="ho-close" class="v-btn v-close" type="button" aria-label="Close handoff">✕</button>
     </div>
-    <p class="fp-handoff-note">Paste this into your AI chat (Gemini / Antigravity / Claude). The code works once and contains zero filenames or paths.</p>
+    <div id="ho-receipt" hidden></div>
+    <p id="ho-note" class="fp-handoff-note">Paste this into your AI chat (Gemini / Antigravity / Claude). The code works once and contains zero filenames or paths.</p>
     <textarea id="ho-text" class="fp-handoff-text" readonly rows="4"></textarea>
     <div class="fp-handoff-actions">
       <button id="ho-copy" class="primary" type="button">Copy Handoff</button>
+      <a id="ho-back-chat" class="lmui-back-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Back to Chat ↗</a>
       <span id="ho-copied" class="fp-copied" hidden>Copied!</span>
     </div>
   </div>
@@ -165,7 +170,7 @@
   <div class="fp-handoff-card">
     <div class="fp-handoff-head">
       <div>
-        <h2>Send Selected to AI</h2>
+        <h2 id="bc-title">Send Selected to AI</h2>
         <span id="bc-count" class="fp-badge">0 items</span>
       </div>
       <button id="bc-close" class="v-btn v-close" type="button" aria-label="Close">✕</button>
@@ -182,6 +187,7 @@
 
 <!-- Serving tier injects window.__VIEW_TOKEN__ / __UI_ID__ / __UI_KEY__ before scripts run. -->
 <script src="assets/lmui.js"></script>
+<script src="assets/lmui-kit.js"></script>
 <script src="assets/app.js"></script>
 </body>
 </html>

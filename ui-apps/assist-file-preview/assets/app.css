@@ -12,6 +12,10 @@
   --danger: #ef6b6b;
   --radius: 10px;
   --vh-cap: calc(100dvh - 5.2rem);
+  --lmui-origin-bg: #12151c;
+  --lmui-border: var(--border);
+  --lmui-text: var(--text);
+  --lmui-text-dim: var(--muted);
 }
 
 body.embed {
@@ -76,6 +80,24 @@ html, body {
 .fp-meta, .fp-expiry {
   font-size: 0.78rem;
   color: var(--muted);
+}
+
+.fp-expiry.warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.fp-expiry.expired {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.fp-receipt-slot {
+  margin-bottom: 0.9rem;
+}
+
+.fp-receipt-slot[hidden] {
+  display: none;
 }
 
 .fp-header-actions {
@@ -1099,4 +1121,10 @@ body.select-mode .fp-check {
   .fp-nav { width: 34px; height: 48px; font-size: 1.4rem; }
   .fp-strip-btn { width: 46px; height: 36px; }
   .fp-chat-bar { padding: 0.45rem 0.6rem; }
+  .fp-tray .primary,
+  .fp-chat-form .primary,
+  .fp-handoff-actions .primary {
+    min-height: 44px;
+    padding: 0 0.95rem;
+  }
 }
