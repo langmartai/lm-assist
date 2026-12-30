@@ -210,6 +210,8 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   delete_conversation: 'admin',
   browser_task: 'admin',
   node_lifecycle: 'admin',
+  component_list: 'read',
+  component_manage: 'admin',
   node_status: 'read',
   fabric_probe: 'read',
   // durable cross-node bus — publish / long-poll read / topics (spec §5 S1)
@@ -328,6 +330,8 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   ui_unregister: 'write',
   ui_screenshot: 'write',
   ui_enable: 'write',
+  ui_one_time_url: 'write',
+  ui_local_url: 'write',
   auth_status: 'read',
   claude_code_account: 'read',
   claudeai_account: 'read',

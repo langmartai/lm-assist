@@ -37,7 +37,7 @@ export const GEMINI_BOOTSTRAP_HEADER = [
   '# lm-assist — Gemini & Antigravity bootstrap (`gemini` profile)',
   '',
   'You called `bootstrap` on the `gemini` MCP profile — the non-Claude workspace for Gemini and Antigravity.',
-  'Only playbooks for the 118 tools advertised in this profile are delivered below; Claude Code, claude.ai, memory, rules, CCR, auth, mission, worker, agent, connector, backup, and UI-page surfaces are excluded.',
+  'Only playbooks for the tools advertised in this profile are delivered below; Claude surfaces, memory, rules, CCR, auth, mission, worker, agent, connector, and backup tools are excluded (`ui-access` covers the full `ui_*` Universal UI lifecycle + `preview_files`).',
   '',
   'Autonomous goal: drive software engineering tasks END-TO-END across Windows and Linux hosts — gather context from existing Antigravity sessions and GitHub repos, implement changes, run builds/tests, validate live behavior (including UI via `desktop_*`), and deliver verified git/PR results with concrete evidence.',
   '',
@@ -66,6 +66,7 @@ export const GEMINI_BOOTSTRAP_ORDER: readonly string[] = [
   'access-paths',
   'github',
   'files',
+  'ui-access',
   'terminals',
   'elevated',
   'desktop',
@@ -93,6 +94,7 @@ export const GEMINI_BLURBS: Readonly<Record<string, string>> = {
   'access-paths': 'local shell / ssh / connector node / GUI — pick best, fail over, revisit',
   github: 'multi-account GitHub reads/mutations, clone, file/put, commit-push, PRs',
   files: 'fs_drives/list/stat/read, cross-node file transfer, port forwards',
+  'ui-access': 'build/register Universal UIs (ui_register, ui_pages, ui_one_time_url, ui_local_url) across Owner OIDC, One-Time & Multi-Time URLs + preview_files',
   terminals: 'generic terminals (terminal_list/capture/send/open_tab, windows_terminal_launch)',
   elevated: 'Windows elevated worker (elevated_status/exec/grant/revoke)',
   desktop: 'cross-platform desktop GUI control (X11/Windows screenshots, zoom, OCR, input)',
@@ -361,6 +363,27 @@ AVAILABILITY SIGNALS: \`list_nodes\` (online right now), the per-result origin f
 - \`transfer_status({jobId})\` / \`transfer_cancel({jobId})\` / \`transfer_queue\` / \`transfer_list_remote\` / \`transfer_stats\` — inspect, monitor live byte-level progress, or cancel jobs.
 - \`open_port_forward({targetGatewayId, targetPort, localPort?})\` / \`list_port_forwards\` / \`port_forward_stats\` / \`close_port_forward({forwardId})\` — node-to-node TCP tunnel (direct LAN when same-cluster, automatic hub relay fallback).
 GOTCHA: \`fs_read\` REFUSES credential/secret paths (\`.ssh\`, \`.aws\`, \`.env\`, tokens/keys, lm-assist keys) by design.`,
+
+  'ui-access': `# Guide: Universal UI access modes (Owner, One-Time & Multi-Time URL-based) + file preview
+Authoritative implementation guides: \`docs/ui-access-modes-implementation-guide.md\` (lm-assist) and \`LangMartDesign/docs/UI-ACCESS-MODES-IMPLEMENTATION-GUIDE.md\` (ui-gateway).
+
+### 1. Universal UI MCP Tools & Three Access Modes (\`https://ui-<ownerSlug>-<uiId>.langmart.ai\`)
+- **Lifecycle tools:** \`ui_register({ uiId, grant, name?, scope?, category?, sortOrder? })\` (registers on gateway & auto-wires this node), \`ui_pages\` / \`ui_list\` (local + gateway status), \`ui_pages_control({ uiId, action })\` (\`start|stop|autostart-on|autostart-off|respawn-dead\`), \`ui_enable({ uiId, enabled })\`, \`ui_grants\` / \`ui_grant_release\`, \`ui_screenshot\`, \`ui_unregister\`.
+1. **Owner Access UI (shipped):** Register with \`ui_register\`, serve locally, and open the returned URL with standard OIDC login on \`ui.langmart.ai\` (7-day app-origin cookie, declared \`exact:true\` grants in \`ui-apps/<uiId>/lmui.config.json\` + optional runtime \`/access/request\`). Every pane API path must pass BOTH \`lmui.config.json\` AND the narrow \`ALLOWED_API_PREFIXES\` allowlist in \`core/src/hub-client/api-relay-handler.ts\`.
+2. **One-Time Access UI — single-use no-OAuth URL (shipped):** Call \`ui_one_time_url({ uiId, params?, ttlSec?, sessionTtlSec?, grantOverride? })\` (wraps internal \`POST /ui-pages/one-time-url\` → \`POST /registry/uis/:uiId/one-time-entry\` using the node's \`sk-...\` key server-side) to mint an opaque \`ote_...\` URL (\`ttlSec\` 30–900s, \`sessionTtlSec\` 60–3600s).
+   - **Hard security invariants:** \`scope: "lm-assist"\` (\`hub-relay\`) ONLY (platform/model/\`assist-web\`/\`langmart\` refused 403); \`grantOverride ⊆ ui.grant\` pinned in \`claims.pinnedGrant\`; \`scopeKeys: {}\`; host-only cookie pinned to \`uiKey\` in \`loadSession\`; \`/access/*\` & \`/go/:ui\` blocked 403; atomic code deletion before session creation; zero Guest conflict.
+3. **Multi-Time Access UI — reusable scoped URL:**
+   - **LAN today:** Call \`ui_local_url({ uiId, params? })\` (wraps \`POST /ui-pages/local-url\`) to mint a 10-min multi-use \`?lt=<token>\` URL (\`http://<LAN-IP>:<localUiPort>/ui/<uiId>/?lt=...\`) with zero OAuth/hub dependency.
+   - **Internet blueprint:** \`POST /registry/uis/:uiId/multi-time-entry\` + Postgres \`ui_gateway_entry_links\` (hashed \`mte_...\` token, \`maxUses\` 2–50, revocable via \`DELETE /registry/uis/:uiId/entry-links/:linkId\`, \`HEAD\` prefetch-safe, inheriting all One-Time session lockdowns via \`oneTimeEntry: true\`).
+
+### 2. Zero-Leak Remote File Preview Tools (\`preview_files\` / \`preview_consume_handoff\`)
+- \`preview_files({ paths|items, title?, aiIntent?, origin?, oneTimeAccess?: true, ttlSec?, entryTtlSec?, stripMetadata?: true })\` — mints a whitelist-only preview set on \`assist-file-preview\` (zero directory browsing, zero filenames/paths exposed, EXIF/XMP/IPTC stripped by default) and returns \`oneTimeUrl\` (primary single-use no-OAuth link), OAuth fallback \`url\`, and optional LAN \`localUrl\`.
+- \`preview_consume_handoff({ code: "fpc_...", includeAnnotatedOverlay?, includeOriginal? })\` — atomically consumes a single-use \`fpc_...\` handoff code from the preview UI and returns the user prompt, normalized \`[0, 1]\` annotations, saved comments, and native multimodal image blocks.
+
+### 3. Build & Deploy Checklist for New Universal UI Panes
+- Scaffold \`ui-apps/<uiId>/\` (plain HTML/CSS/ES5 JS, zero CDN links for CSP \`default-src 'self'\`, byte-identical \`assets/lmui.js\`, \`lmui.config.json\` with \`exact:true\` leaf grants, optional \`../_shared/lmui-kit.js\` provenance header).
+- Pass plain JS objects to \`window.lmui.call('node', path, { method, body })\` (never pre-\`JSON.stringify\`).
+- Build & sync shims: \`cd core && npm run build\`, copy pane to \`~/.lmui/apps/<uiId>/\`, run \`./core.sh panes sync && ./core.sh panes check\`, and verify \`grants.test.ts\`, \`relay-pane-grants.test.ts\`, \`lmui-shim-identity.test.ts\`, and \`ui-pages-one-time-url.test.ts\`.`,
 
   terminals: `# Guide: generic terminals
 Generic terminal tools only:
@@ -691,6 +714,12 @@ const GEMINI_TOPIC_TOOLS: Readonly<Record<string, readonly string[]>> = {
     'transfer_send_file', 'transfer_list_remote', 'transfer_stats', 'transfer_queue', 'transfer_cancel', 'transfer_status',
     'open_port_forward', 'list_port_forwards', 'close_port_forward', 'port_forward_stats',
   ],
+  'ui-access': [
+    'ui_register', 'ui_pages', 'ui_pages_control', 'ui_list', 'ui_enable',
+    'ui_grants', 'ui_grant_release', 'ui_unregister', 'ui_screenshot',
+    'ui_one_time_url', 'ui_local_url',
+    'preview_files', 'preview_consume_handoff',
+  ],
   nodes: [
     'list_nodes', 'node_status', 'node_lifecycle', 'node_builds', 'node_upgrade',
     'node_profile', 'node_select', 'fabric_probe', 'bus_publish', 'bus_read', 'bus_topics', 'scheduler_jobs',
@@ -721,6 +750,7 @@ const GEMINI_ALIASES: Record<string, string> = {
   'gemini-tasks': 'gemini-tasks', tasks: 'gemini-tasks', 'task-queue': 'gemini-tasks', 'work-tasks': 'gemini-tasks', pickup: 'gemini-tasks', claim: 'gemini-tasks', report: 'gemini-tasks',
   speaking: 'speaking', voice: 'speaking', naming: 'speaking',
   file: 'files', fs: 'files', transfer: 'files', 'port-forward': 'files',
+  'ui-access': 'ui-access', 'ui-pages': 'ui-access', ui: 'ui-access', 'ui-gateway': 'ui-access', lmui: 'ui-access', 'access-modes': 'ui-access', 'one-time-url': 'ui-access', 'multi-time-url': 'ui-access', 'one-time-entry': 'ui-access', 'multi-time-entry': 'ui-access', 'file-preview': 'ui-access', preview: 'ui-access',
   node: 'nodes', host: 'nodes', machine: 'nodes', scheduler: 'nodes', bus: 'nodes', lifecycle: 'nodes', restart: 'nodes', stop: 'nodes',
   ssh: 'machine-access', 'ssh-config': 'machine-access',
   cluster: 'clusters', partition: 'clusters',

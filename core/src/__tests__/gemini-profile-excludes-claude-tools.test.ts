@@ -18,12 +18,16 @@ test('gemini profile excludes Claude surfaces, unrelated connectors, and ext plu
 
   const excludedCategories = [
     'memory', 'ccr', 'claudeai', 'auth', 'mission', 'worker', 'agent',
-    'whatsapp', 'linkedin', 'gmail', 'backup', 'ui',
+    'whatsapp', 'linkedin', 'gmail', 'backup',
   ];
   for (const cat of excludedCategories) {
     for (const tool of toolsInCategory(cat)) {
       assert.ok(!keep.has(tool), `gemini must exclude "${tool}" from category "${cat}"`);
     }
+  }
+
+  for (const tool of toolsInCategory('ui')) {
+    assert.ok(keep.has(tool), `gemini must include Universal UI tool "${tool}"`);
   }
 
   for (const tool of toolsInCategory('session')) {

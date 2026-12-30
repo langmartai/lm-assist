@@ -100,6 +100,7 @@ mod('port-forward.ts', 'transfer', ['open_port_forward', 'list_port_forwards', '
 mod('list-nodes.ts', 'fleet', ['list_nodes']);
 mod('node-status.ts', 'fleet', ['node_status']);
 mod('lifecycle.ts', 'fleet', ['node_lifecycle']);
+mod('components.ts', 'fleet', ['component_list', 'component_manage']);
 mod('node-builds.ts', 'fleet', ['node_builds']);
 mod('node-upgrade.ts', 'fleet', ['node_upgrade']);
 // Placement selection sits with the other node_* tools: 'nodes' is a guide TOPIC,
@@ -208,6 +209,7 @@ mod('gemini-tasks.ts', 'gemini-tasks', [
 mod('ui-pages.ts', 'ui', [
   'ui_pages', 'ui_pages_control', 'ui_enable', 'ui_register', 'ui_list',
   'ui_grants', 'ui_grant_release', 'ui_unregister', 'ui_screenshot',
+  'ui_one_time_url', 'ui_local_url',
 ]);
 
 /** Category for an advertised tool, or null when it has no entry (the completeness

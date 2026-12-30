@@ -24,13 +24,13 @@ test('gemini bootstrap view omits Claude/excluded playbooks, swaps mandate, and 
   assert.ok(view, 'gemini is narrowed and must produce a bootstrap view');
   assert.equal(view.claudeAiListed, false);
 
-  for (const omitted of ['agents', 'knowledge', 'missions', 'ccr', 'claude-ai', 'roles', 'account', 'login', 'ui-pages']) {
+  for (const omitted of ['agents', 'knowledge', 'missions', 'ccr', 'claude-ai', 'roles', 'account', 'login']) {
     assert.ok(view.omitted.includes(omitted), `gemini bootstrap must omit "${omitted}"`);
   }
-  for (const hidden of ['agent', 'mission', 'worker', 'memory', 'ccr', 'claudeai', 'auth', 'whatsapp', 'linkedin', 'gmail', 'backup', 'ui']) {
+  for (const hidden of ['agent', 'mission', 'worker', 'memory', 'ccr', 'claudeai', 'auth', 'whatsapp', 'linkedin', 'gmail', 'backup']) {
     assert.ok(view.hiddenCategories.includes(hidden), `gemini bootstrap view must list "${hidden}" as hidden`);
   }
-  for (const kept of ['files', 'github', 'nodes', 'terminals', 'data', 'desktop', 'vm', 'clusters', 'machine-access']) {
+  for (const kept of ['files', 'ui-pages', 'github', 'nodes', 'terminals', 'data', 'desktop', 'vm', 'clusters', 'machine-access']) {
     assert.ok(!view.omitted.includes(kept), `gemini bootstrap must keep "${kept}"`);
   }
 

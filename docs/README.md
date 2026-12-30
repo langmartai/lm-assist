@@ -51,6 +51,8 @@ from elsewhere); this page is the navigation layer.
 - [hub-client.md](./hub-client.md) — hub connection, config resolution, relay
 - [web-deployment-and-hub-auth.md](./web-deployment-and-hub-auth.md) — web deployment + hub authentication flow
 - [ui-panes-deploy.md](./ui-panes-deploy.md) — pluggable UI panes: build, sync, tokens, gateway-hosted panes
+- [ui-access-modes-implementation-guide.md](./ui-access-modes-implementation-guide.md) — **Universal UI access modes implementation guide**: how to build & secure Owner Access UI, One-Time Access UI (no-OAuth single-use URL), and Multi-Time URL-Based Access UI across `lm-assist` and `ui-gateway`
+- [ai-ui-kit-design.md](./ai-ui-kit-design.md) — cross-UI conversation provenance (`origin`), lifecycle state machine, and shared `lmui-kit` primitives
 - [claude-ai.md](./claude-ai.md) — claude.ai integration: conversations, rename, tokens, fork
 - [voice.md](./voice.md) — browser voice for claude.ai conversations (+ [HTTPS transport](./voice-https-transport.md), [wire protocol](./claude-ai-voice-protocol.md))
 

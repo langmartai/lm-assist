@@ -488,10 +488,10 @@ export const NOT_MEASURED: Record<string, string> = Object.fromEntries([
   // ack, NOT an image block, so the image-token accounting above never applies.
   ...['ui_grants',
   ].map((n) => [n, 'read-only but needs a uiId; one UI\'s scope catalog + grant list from the gateway']),
-  ...['ui_register', 'ui_unregister', 'ui_enable', 'ui_grant_release',
-  ].map((n) => [n, 'write: mutates a pluggable-UI registration/grant on the platform gateway']),
-  ...['ui_pages_control',
-  ].map((n) => [n, 'write: starts/stops a local lmui server process or its boot-respawn policy']),
+  ...['ui_register', 'ui_unregister', 'ui_enable', 'ui_grant_release', 'ui_one_time_url',
+  ].map((n) => [n, 'write: mutates a pluggable-UI registration/grant or mints a one-time entry URL on the platform gateway']),
+  ...['ui_pages_control', 'ui_local_url',
+  ].map((n) => [n, 'write: starts/stops a local lmui server process, its boot-respawn policy, or mints a LAN entry token']),
   ...['ui_screenshot',
   ].map((n) => [n, 'write: uploads a screenshot file to the platform gateway (returns a short text ack, no image block)']),
 ]);

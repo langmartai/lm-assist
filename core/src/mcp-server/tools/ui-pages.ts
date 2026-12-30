@@ -155,9 +155,56 @@ export const uiScreenshotToolDef = {
   },
 };
 
+export const uiOneTimeUrlToolDef = {
+  name: 'ui_one_time_url',
+  description:
+    'Mint a single-use, no-OAuth internet entry URL (ote_...) for one of your registered ' +
+    'lm-assist pluggable UIs (Mode 2: One-Time Access UI). The gateway locks the redeemed ' +
+    'session to scope "lm-assist" only, pins grantOverride (if provided, must be a subset of ' +
+    'the UI\'s declared grant), blocks /access/* and /go/:ui, and atomically deletes the entry ' +
+    'code on first use. WRITE.',
+  inputSchema: {
+    type: 'object' as const,
+    properties: {
+      uiId: { type: 'string', description: 'The registered lm-assist UI id.' },
+      params: {
+        type: 'object',
+        description: 'Optional deep-link query params (reserved keys lt/embed/theme/code/token/returnTo are dropped).',
+      },
+      ttlSec: { type: 'number', description: 'Entry-code lifetime in seconds (gateway clamps 30–900, default 300).' },
+      sessionTtlSec: { type: 'number', description: 'Redeemed session lifetime in seconds (gateway clamps 60–3600, default 1800).' },
+      grantOverride: {
+        type: 'array',
+        description: 'Optional narrower subset of declared grant rules to pin into the one-time session.',
+      },
+    },
+    required: ['uiId'],
+  },
+};
+
+export const uiLocalUrlToolDef = {
+  name: 'ui_local_url',
+  description:
+    'Mint a reusable 10-minute LAN entry URL (http://<lan-ip>:<localUiPort>/ui/<uiId>/?lt=...) ' +
+    'for a pluggable UI currently served on this node (Mode 3 LAN Multi-Time Access UI, zero ' +
+    'OAuth/hub dependency). WRITE.',
+  inputSchema: {
+    type: 'object' as const,
+    properties: {
+      uiId: { type: 'string', description: 'The UI id served locally on this node (see ui_pages).' },
+      params: {
+        type: 'object',
+        description: 'Optional deep-link query params (same contract as lmui.goto()).',
+      },
+    },
+    required: ['uiId'],
+  },
+};
+
 export const UI_PAGES_TOOL_DEFS = [
   uiPagesToolDef, uiPagesControlToolDef, uiEnableToolDef, uiRegisterToolDef, uiListToolDef,
   uiGrantsToolDef, uiGrantReleaseToolDef, uiUnregisterToolDef, uiScreenshotToolDef,
+  uiOneTimeUrlToolDef, uiLocalUrlToolDef,
 ] as const;
 
 interface PageStatus {
@@ -290,6 +337,49 @@ async function handleUiEnable(args: Record<string, unknown>): Promise<McpToolRes
   }
 }
 
+async function handleUiOneTimeUrl(args: Record<string, unknown>): Promise<McpToolResult> {
+  try {
+    const body: Record<string, unknown> = { uiId: String(args.uiId || '').trim() };
+    if (args.params && typeof args.params === 'object' && !Array.isArray(args.params)) {
+      body.params = args.params;
+    }
+    if (typeof args.ttlSec === 'number' && Number.isFinite(args.ttlSec)) {
+      body.ttlSec = Math.trunc(args.ttlSec);
+    }
+    if (typeof args.sessionTtlSec === 'number' && Number.isFinite(args.sessionTtlSec)) {
+      body.sessionTtlSec = Math.trunc(args.sessionTtlSec);
+    }
+    if (args.grantOverride !== undefined) {
+      body.grantOverride = args.grantOverride;
+    }
+    const d = await workerPost<{ url: string; expiresAt: string | null; ttlSec: number | null; singleUse: boolean }>(
+      '/ui-pages/one-time-url',
+      body,
+    );
+    const meta = [
+      d.ttlSec != null ? `ttl=${d.ttlSec}s` : null,
+      d.expiresAt ? `expiresAt=${d.expiresAt}` : null,
+      'singleUse=true',
+    ].filter(Boolean).join(' · ');
+    return ok(`One-time URL for ${body.uiId} (${meta}):\n${d.url}`);
+  } catch (e) {
+    return err(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function handleUiLocalUrl(args: Record<string, unknown>): Promise<McpToolResult> {
+  try {
+    const body: Record<string, unknown> = { uiId: String(args.uiId || '').trim() };
+    if (args.params && typeof args.params === 'object' && !Array.isArray(args.params)) {
+      body.params = args.params;
+    }
+    const d = await workerPost<{ url: string; expiresInSec: number }>('/ui-pages/local-url', body);
+    return ok(`Local LAN URL for ${body.uiId} (expiresInSec=${d.expiresInSec}):\n${d.url}`);
+  } catch (e) {
+    return err(e instanceof Error ? e.message : String(e));
+  }
+}
+
 export const UI_PAGES_HANDLERS: Record<string, (args: Record<string, unknown>) => Promise<McpToolResult>> = {
   ui_pages: handleUiPages,
   ui_enable: handleUiEnable,
@@ -300,4 +390,6 @@ export const UI_PAGES_HANDLERS: Record<string, (args: Record<string, unknown>) =
   ui_grant_release: handleUiGrantRelease,
   ui_unregister: handleUiUnregister,
   ui_screenshot: handleUiScreenshot,
+  ui_one_time_url: handleUiOneTimeUrl,
+  ui_local_url: handleUiLocalUrl,
 };

@@ -98,17 +98,19 @@ export const PROFILE_DEFINITIONS: Record<string, ProfileDefinition> = {
   },
   gemini: {
     description:
-      'Non-Claude workspace for Gemini & Antigravity (118 tools): orientation (bootstrap/guide/mcp_profile/session_status), ' +
+      'Non-Claude workspace for Gemini & Antigravity (129 tools): orientation (bootstrap/guide/mcp_profile/session_status), ' +
       'list_projects (sessions + local git/GitHub repos), antigravity local session reader/search, workspace ' +
       '(shell_exec, fs_write/edit/grep, git_query/mutate, http_probe, web_check), gemini-web (gemini_web_query/mutate), ' +
-      'gemini-tasks (shared auto-tracked execution task system & dependency DAG across Gemini & Antigravity), backlog, files/transfer, fleet, clusters, data, ' +
+      'gemini-tasks (shared auto-tracked execution task system & dependency DAG across Gemini & Antigravity), backlog, files/transfer, ' +
+      'pluggable Universal UIs (ui_register, ui_pages, ui_pages_control, ui_list, ui_enable, ui_grants, ui_grant_release, ui_unregister, ui_screenshot, ui_one_time_url, ui_local_url), ' +
+      'fleet, clusters, data, ' +
       'generic terminals (terminal_list/capture/send/open_tab, windows_terminal_launch), machine-access, ' +
       'GitHub, Colab (CLI + Web CDP), desktop, elevated, VM (Hyper-V/KVM), Docker containers. ' +
       'Excludes Claude Code session/terminal tools (/terminal/cc*, search/detail/feedback), browser_task (claude --chrome), ' +
-      'agent executions, memory (Claude memory/rules), ccr, claudeai, auth, missions, workers, backup, connectors, ui, plugins.',
+      'agent executions, memory (Claude memory/rules), ccr, claudeai, auth, missions, workers, backup, connectors, plugins.',
     selectors: [
       'bootstrap', 'guide', 'mcp_profile', 'session_status',
-      'list_projects', 'antigravity', 'workspace', 'gemini-web', 'gemini-tasks', 'backlog', 'transfer',
+      'list_projects', 'antigravity', 'workspace', 'gemini-web', 'gemini-tasks', 'backlog', 'transfer', 'ui',
       'fleet', 'cluster', 'data',
       'terminal_list', 'terminal_capture', 'terminal_send', 'terminal_open_tab', 'windows_terminal_launch',
       'machine-access', 'github', 'colab', 'desktop', 'elevated', 'vm', 'container',

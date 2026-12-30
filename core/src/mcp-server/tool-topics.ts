@@ -29,7 +29,7 @@ export const TOPIC_TOOLS: Record<string, string[]> = {
   github: ['github_query', 'github_mutate'],
   colab: ['colab_query', 'colab_mutate', 'colab_web_query', 'colab_web_mutate'],
   files: ['fs_drives', 'fs_list', 'fs_stat', 'fs_read', 'preview_files', 'preview_consume_handoff', 'transfer_queue', 'transfer_send_file', 'transfer_list_remote', 'transfer_stats', 'transfer_cancel', 'transfer_status'],
-  'ui-pages': ['ui_pages', 'ui_pages_control', 'ui_enable', 'ui_register', 'ui_list', 'ui_grants', 'ui_grant_release', 'ui_unregister', 'ui_screenshot'],
+  'ui-pages': ['ui_pages', 'ui_pages_control', 'ui_enable', 'ui_register', 'ui_list', 'ui_grants', 'ui_grant_release', 'ui_unregister', 'ui_screenshot', 'ui_one_time_url', 'ui_local_url'],
   roles: ['set_role', 'report_status', 'worker_status', 'list_workers', 'decide_gate'],
   // `mission_place`/`mission_schedule` live HERE, not on mission-controller: their trap
   // (go:true / ready is NOT placement) is documented in the missions playbook, and that

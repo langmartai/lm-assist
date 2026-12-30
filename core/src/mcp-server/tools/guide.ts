@@ -849,7 +849,13 @@ PLATFORM-SIDE STATUS + SCREENSHOTS: the Core heartbeats each page's serving stat
 - No /ui-* route (\`ui_pages\` says uiWebPort NOT SET) → set \`uiWebPort\` in \`~/.lm-assist/hub.json\` and restart the Core; the route + port persist from then on.
 - A page serving on a port ≠ uiWebPort is invisible through the hub — \`ui_pages\` flags the mismatch; restart the page with the right PORT.
 - Owner-only serving: only the OWNER's signed-in browser can open the URL; anyone else gets a no-access page. That owner = the account whose API key this node holds.
-- \`ui_register\` needs this node's stored platform API key; \`ui_list\` failing with a gateway refusal usually means that key is invalid/absent (hub.json).`,
+- \`ui_register\` needs this node's stored platform API key; \`ui_list\` failing with a gateway refusal usually means that key is invalid/absent (hub.json).
+
+THREE UNIVERSAL UI ACCESS MODES (full guide: \`docs/ui-access-modes-implementation-guide.md\` & \`LangMartDesign/docs/UI-ACCESS-MODES-IMPLEMENTATION-GUIDE.md\`):
+1. **Owner Access UI (shipped):** Standard OIDC sign-in on \`ui.langmart.ai\` (7-day app-origin cookie, declared \`lmui.config.json\` \`exact:true\` grants + optional runtime \`/access/request\`). Every pane API path must pass BOTH \`lmui.config.json\` and \`ALLOWED_API_PREFIXES\` in \`core/src/hub-client/api-relay-handler.ts\`.
+2. **One-Time Access UI — single-use no-OAuth URL (shipped):** Internal Core route \`POST /ui-pages/one-time-url\` (NEVER granted to panes) calls \`POST /registry/uis/:uiId/one-time-entry\` server-side using the node's \`sk-...\` key and returns an opaque \`ote_...\` URL (\`ttlSec\` 30–900s, \`sessionTtlSec\` 60–3600s) used by \`preview_files\`. Guardrails: \`scope: "lm-assist"\` (\`hub-relay\`) ONLY (platform/model/\`assist-web\`/\`langmart\` refused 403), \`grantOverride ⊆ ui.grant\` pinned in \`claims.pinnedGrant\`, \`scopeKeys: {}\`, host-only cookie pinned to \`uiKey\`, \`/access/*\` & \`/go/:ui\` blocked 403, atomic code deletion before session creation, zero Guest conflict.
+3. **Multi-Time Access UI — reusable scoped URL:** Available today on LAN via \`POST /ui-pages/local-url\` (\`?lt=<token>\`, 10-min TTL, no hub/OAuth). Internet-facing blueprint: \`POST /registry/uis/:uiId/multi-time-entry\` + \`ui_gateway_entry_links\` table (hashed \`mte_...\` token, \`maxUses\` 2–50, revocable via \`DELETE .../entry-links/:linkId\`, \`HEAD\` prefetch-safe, inheriting all One-Time session lockdowns).
+- Never pass \`JSON.stringify(obj)\` to \`window.lmui.call()\` (\`lmui.js\` serializes plain objects), and always run \`./core.sh panes sync && ./core.sh panes check\` after Core builds.`,
   antigravity: GEMINI_GUIDES.antigravity,
   'gemini-web': GEMINI_GUIDES['gemini-web'],
   colab: GEMINI_GUIDES.colab,
@@ -897,7 +903,7 @@ const ALIASES: Record<string, string> = {
   auth: 'account', usage: 'account', oauth: 'account',
   gh: 'github', git: 'github',
   file: 'files', fs: 'files', transfer: 'files',
-  'ui-pages': 'ui-pages', 'ui-page': 'ui-pages', ui: 'ui-pages', 'pluggable-ui': 'ui-pages', 'pluggable ui': 'ui-pages', webpage: 'ui-pages', 'web-page': 'ui-pages', 'ui-gateway': 'ui-pages', auis: 'ui-pages', lmui: 'ui-pages', subdomain: 'ui-pages',
+  'ui-pages': 'ui-pages', 'ui-page': 'ui-pages', ui: 'ui-pages', 'ui-access': 'ui-pages', 'access-modes': 'ui-pages', 'one-time-url': 'ui-pages', 'multi-time-url': 'ui-pages', 'one-time-entry': 'ui-pages', 'multi-time-entry': 'ui-pages', 'preview_files': 'ui-pages', 'preview_consume_handoff': 'ui-pages', 'pluggable-ui': 'ui-pages', 'pluggable ui': 'ui-pages', webpage: 'ui-pages', 'web-page': 'ui-pages', 'ui-gateway': 'ui-pages', auis: 'ui-pages', lmui: 'ui-pages', subdomain: 'ui-pages',
   vm: 'vm', vms: 'vm', 'virtual-machine': 'vm', 'virtual machine': 'vm', 'virtual-machines': 'vm', hypervisor: 'vm', 'hyper-v': 'vm', hyperv: 'vm', kvm: 'vm', libvirt: 'vm', virsh: 'vm', qemu: 'vm', guest: 'vm', 'vm-snapshot': 'vm', checkpoint: 'vm', checkpoints: 'vm',
 };
 for (const [topic, tools] of Object.entries(TOPIC_TOOLS)) for (const t of tools) ALIASES[t] = topic;
@@ -924,7 +930,7 @@ const BLURB: Record<string, string> = {
   account: 'Claude Code OAuth + claude.ai account / usage / active sessions (per node) — incl. why `auth_status(allNodes)` is a smell test, not an inventory, and how a node picks an ACCOUNT rather than a set of conversations',
   github: 'query/mutate GitHub via the user gh auth',
   files: 'list/stat/read files + transfer files between hosts',
-  'ui-pages': 'register + serve agent-authored web UIs from this node as real OIDC-secured URLs the gateway mints — full lifecycle over MCP: register, serve, status, grants, respawn-on-boot',
+  'ui-pages': 'build, register & serve pluggable UIs across all 3 access modes: Owner OIDC, One-Time no-OAuth URL (ote_/preview_files), and Multi-Time URL (LAN ?lt= & mte_ blueprint)',
   missions: 'durable cross-project goals — the fleet-elected Mission Controller binds an executor (cloud or native worktree), adapts + drives it to done, never auto-approves gates/pivots. Born `waiting`; `active` = already running. `env.repo` must be ABSOLUTE, `env.isolation` defaults to `cloud`',
   'mission-controller': 'the controller agent loop contract — the exact per-pass workflow, hard rules (never auto-approve gates/pivots), and tool usage for the autonomous controller session',
   clusters: 'isolated fleet partitions — concept, shared-vs-within table, cluster_list/assign/unassign/describe, build one cluster at a time, respect-other-clusters scope norm',
