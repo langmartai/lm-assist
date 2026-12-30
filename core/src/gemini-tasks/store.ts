@@ -35,6 +35,7 @@ import {
   normalizeTitleKey,
   presenceOf,
   refuseSelfDependencies,
+  validateAccountRole,
   validateAssignment,
   validateBoolean,
   validateDependencies,
@@ -86,6 +87,46 @@ export { GEMINI_TASKS_DATASET };
 
 export type GeminiTasksPort = OverlayDocPort<GeminiTaskState>;
 
+export type GeminiTasksChangeReason =
+  | 'create'
+  | 'report'
+  | 'raw-update'
+  | 'unlink'
+  | 'remove'
+  | 'restore'
+  | 'rollback'
+  | 'sync-apply'
+  | 'scheduler-armed';
+
+export interface GeminiTasksChangeEvent {
+  reason: GeminiTasksChangeReason;
+  taskId?: string;
+  at: number;
+}
+
+export type GeminiTasksChangeListener = (event: GeminiTasksChangeEvent) => void;
+
+const changeListeners = new Set<GeminiTasksChangeListener>();
+
+/** Subscribe to gemini-tasks state mutations that may make tasks ready or free slots. */
+export function onGeminiTasksChanged(listener: GeminiTasksChangeListener): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+/** Notify subscribed listeners of a gemini-tasks state change. Never throws. */
+export function emitGeminiTasksChanged(reason: GeminiTasksChangeReason, taskId?: string): void {
+  if (changeListeners.size === 0) return;
+  const event: GeminiTasksChangeEvent = { reason, ...(taskId ? { taskId } : {}), at: Date.now() };
+  for (const listener of [...changeListeners]) {
+    try {
+      listener(event);
+    } catch { /* listener errors must never break store mutations */ }
+  }
+}
+
 function throwCoded(code: string, message: string, data?: unknown): never {
   const e = new Error(message) as Error & { code: string; data?: unknown };
   e.code = code;
@@ -112,6 +153,7 @@ const geminiTasksStore = createOverlayDocStore<GeminiTaskState>({
     { key: 'targetNode', defaultValue: '', validate: validateShortString('targetNode', 200) },
     { key: 'targetRuntime', defaultValue: 'any', validate: validateTargetRuntime },
     { key: 'preferredAccount', defaultValue: '', validate: validateShortString('preferredAccount', 200) },
+    { key: 'accountRole', defaultValue: '', validate: validateAccountRole },
     { key: 'geminiMode', defaultValue: 'task', validate: validateGeminiMode },
     { key: 'model', defaultValue: '', validate: validateShortString('model', 200) },
     { key: 'thinkingLevel', defaultValue: '', validate: validateShortString('thinkingLevel', 80) },
@@ -337,6 +379,7 @@ export async function createGeminiTask(
             targetNode: fields.targetNode ?? '',
             targetRuntime: fields.targetRuntime ?? 'any',
             preferredAccount: fields.preferredAccount ?? '',
+            accountRole: fields.accountRole ?? '',
             geminiMode: fields.geminiMode ?? 'task',
             model: fields.model ?? '',
             thinkingLevel: fields.thinkingLevel ?? '',
@@ -401,6 +444,10 @@ export async function createGeminiTask(
       actor,
       port,
     );
+
+    if (r.changed && !opts.claim) {
+      emitGeminiTasksChanged('create', id);
+    }
 
     return {
       doc: r.doc as GeminiTaskDoc,
@@ -751,6 +798,7 @@ export async function reportGeminiTask(
 
   if (r.changed) {
     await reconcileTaskDependencyStates(actor, port, now).catch(() => []);
+    emitGeminiTasksChanged('report', id);
   }
   return { doc: r.doc as GeminiTaskDoc, changed: r.changed };
 }
@@ -768,6 +816,7 @@ export interface RawTaskUpdateInput {
   targetNode?: string;
   targetRuntime?: GeminiTaskState['targetRuntime'];
   preferredAccount?: string;
+  accountRole?: string;
   geminiMode?: GeminiTaskMode;
   model?: string;
   thinkingLevel?: string;
@@ -843,7 +892,7 @@ export async function rawUpdateGeminiTask(
       const directKeys: Array<keyof RawTaskUpdateInput & keyof GeminiTaskState> = [
         'title', 'prompt', 'description', 'status', 'priority', 'tags',
         'project', 'repo', 'branch', 'targetNode', 'targetRuntime',
-        'preferredAccount', 'geminiMode', 'model', 'thinkingLevel',
+        'preferredAccount', 'accountRole', 'geminiMode', 'model', 'thinkingLevel',
         'connectorMention', 'backlogId', 'parallelGroup', 'exclusiveKey',
         'dependencies', 'phase', 'progressPct', 'summary', 'handoff',
         'artifacts', 'commits', 'filesChanged', 'blockers', 'nextSteps',
@@ -961,6 +1010,7 @@ export async function rawUpdateGeminiTask(
       input.reassign !== undefined)
   ) {
     await reconcileTaskDependencyStates(actor, port, now).catch(() => []);
+    emitGeminiTasksChanged('raw-update', id);
   }
 
   return {
@@ -1026,6 +1076,7 @@ export async function unlinkGeminiTaskDep(
   );
   if (r.changed) {
     await reconcileTaskDependencyStates(actor, port).catch(() => []);
+    emitGeminiTasksChanged('unlink', id);
   }
   return { doc: r.doc as GeminiTaskDoc, changed: r.changed };
 }
@@ -1049,6 +1100,7 @@ export async function removeGeminiTask(
   );
   if (r.changed) {
     await reconcileTaskDependencyStates(actor, port).catch(() => []);
+    emitGeminiTasksChanged(restore ? 'restore' : 'remove', id);
   }
   return { doc: r.doc as GeminiTaskDoc, changed: r.changed };
 }
@@ -1059,5 +1111,9 @@ export async function rollbackGeminiTask(
   actor: MissionActor,
   port?: GeminiTasksPort,
 ): Promise<{ doc: GeminiTaskDoc } | { error: { code: string; message: string } }> {
-  return geminiTasksStore.rollback(id, toRev, actor, port);
+  const r = await geminiTasksStore.rollback(id, toRev, actor, port);
+  if (!('error' in r)) {
+    emitGeminiTasksChanged('rollback', id);
+  }
+  return r;
 }

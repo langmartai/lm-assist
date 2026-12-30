@@ -62,7 +62,7 @@ import type { MissionActor } from '../mission/mission-model';
 
 export interface GeminiTaskSchedulerConfig extends Partial<CapacityPolicy> {
   dryRun?: boolean;
-  mode?: 'all' | 'reconcile' | 'dispatch' | 'summarize' | 'resume';
+  mode?: 'all' | 'poll' | 'reconcile' | 'dispatch' | 'summarize' | 'resume';
   taskId?: string;
   forceSummarize?: boolean;
   forceResume?: boolean;
@@ -294,6 +294,7 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
             isDefault: Boolean(a.isDefault),
             loggedIn: Boolean(a.live ? a.live.loggedIn : a.lastLoggedIn),
             reachable: a.live ? Boolean(a.live.reachable) : true,
+            roles: Array.isArray((a as { roles?: string[] }).roles) ? (a as { roles?: string[] }).roles : [],
             cachedUsage: a.cachedUsage as { lastUpdated?: string | null; data?: unknown } | null,
           });
         }
@@ -313,6 +314,7 @@ export function createLiveSchedulerDeps(port?: GeminiTasksPort): GeminiTaskSched
               isDefault: Boolean(a.isDefault),
               loggedIn: Boolean(a.live ? a.live.loggedIn : a.lastLoggedIn),
               reachable: a.live ? Boolean(a.live.reachable) : true,
+              roles: Array.isArray((a as { roles?: string[] }).roles) ? (a as { roles?: string[] }).roles : [],
               cachedUsage: a.cachedUsage as { lastUpdated?: string | null; data?: unknown } | null,
             });
           }
@@ -987,10 +989,23 @@ export async function runResumeStuckTasksPass(
   const cooldownMs = Math.max(0, cfg.resumeCooldownMinutes) * 60_000;
 
   const policy: CapacityPolicy = {
+    ...DEFAULT_CAPACITY_POLICY,
     maxConcurrentPerAccount: cfg.maxConcurrentPerAccount,
     maxFiveHourUsedPct: cfg.maxFiveHourUsedPct,
     maxWeeklyUsedPct: cfg.maxWeeklyUsedPct,
     maxDailyUsedPct: cfg.maxDailyUsedPct,
+    masterReserveMaxFiveHourUsedPct:
+      cfg.masterReserveMaxFiveHourUsedPct ?? DEFAULT_CAPACITY_POLICY.masterReserveMaxFiveHourUsedPct,
+    masterReserveMaxWeeklyUsedPct:
+      cfg.masterReserveMaxWeeklyUsedPct ?? DEFAULT_CAPACITY_POLICY.masterReserveMaxWeeklyUsedPct,
+    masterReserveMaxDailyUsedPct:
+      cfg.masterReserveMaxDailyUsedPct ?? DEFAULT_CAPACITY_POLICY.masterReserveMaxDailyUsedPct,
+    coderReserveMaxFiveHourUsedPct:
+      cfg.coderReserveMaxFiveHourUsedPct ?? DEFAULT_CAPACITY_POLICY.coderReserveMaxFiveHourUsedPct,
+    coderReserveMaxWeeklyUsedPct:
+      cfg.coderReserveMaxWeeklyUsedPct ?? DEFAULT_CAPACITY_POLICY.coderReserveMaxWeeklyUsedPct,
+    coderReserveMaxDailyUsedPct:
+      cfg.coderReserveMaxDailyUsedPct ?? DEFAULT_CAPACITY_POLICY.coderReserveMaxDailyUsedPct,
   };
 
   const report: ResumePassReport = {
@@ -1141,7 +1156,7 @@ export async function runResumeStuckTasksPass(
               c.profile.toLowerCase() !== (assign.account || '').toLowerCase() &&
               (!cfg.resumeTargetAccount || c.profile.toLowerCase() === cfg.resumeTargetAccount.toLowerCase()),
           );
-          const pick = selectBestAccountForTask({ preferredAccount: cfg.resumeTargetAccount || '', targetNode: task.targetNode }, pool);
+          const pick = selectBestAccountForTask({ preferredAccount: cfg.resumeTargetAccount || '', targetNode: task.targetNode, accountRole: task.accountRole }, pool, policy);
           if (pick.ok) {
             const eligibleList = cfg.resumeTargetAccount ? [pick.account] : pick.ranked.filter((c) => c.eligible);
             for (const cand of eligibleList) {
@@ -1204,7 +1219,7 @@ export async function runResumeStuckTasksPass(
             c.profile.toLowerCase() !== (assign.account || '').toLowerCase() &&
             (!cfg.resumeTargetAccount || c.profile.toLowerCase() === cfg.resumeTargetAccount.toLowerCase()),
         );
-        const pick = selectBestAccountForTask({ preferredAccount: cfg.resumeTargetAccount || '', targetNode: task.targetNode }, pool);
+        const pick = selectBestAccountForTask({ preferredAccount: cfg.resumeTargetAccount || '', targetNode: task.targetNode, accountRole: task.accountRole }, pool, policy);
         if (pick.ok) failoverTarget = pick.account;
       }
       if (!failoverTarget) {
@@ -1367,6 +1382,14 @@ export async function runResumeStuckTasksPass(
           },
           headroomPct: 50,
           usageKnown: false,
+          roles: [],
+          reservedForMaster: false,
+          allowFullUsage: false,
+          effectiveLimits: {
+            maxFiveHourUsedPct: policy.maxFiveHourUsedPct,
+            maxWeeklyUsedPct: policy.maxWeeklyUsedPct,
+            maxDailyUsedPct: policy.maxDailyUsedPct,
+          },
           eligible: true,
           reasons: [],
         };
@@ -1636,10 +1659,23 @@ export async function runDispatchPass(
   const actor = (deps.actor ?? (() => schedulerActor(now)))();
   const tasks = await (deps.listTasks ?? listGeminiTaskDocs)();
   const policy: CapacityPolicy = {
+    ...DEFAULT_CAPACITY_POLICY,
     maxConcurrentPerAccount: cfg.maxConcurrentPerAccount,
     maxFiveHourUsedPct: cfg.maxFiveHourUsedPct,
     maxWeeklyUsedPct: cfg.maxWeeklyUsedPct,
     maxDailyUsedPct: cfg.maxDailyUsedPct,
+    masterReserveMaxFiveHourUsedPct:
+      cfg.masterReserveMaxFiveHourUsedPct ?? DEFAULT_CAPACITY_POLICY.masterReserveMaxFiveHourUsedPct,
+    masterReserveMaxWeeklyUsedPct:
+      cfg.masterReserveMaxWeeklyUsedPct ?? DEFAULT_CAPACITY_POLICY.masterReserveMaxWeeklyUsedPct,
+    masterReserveMaxDailyUsedPct:
+      cfg.masterReserveMaxDailyUsedPct ?? DEFAULT_CAPACITY_POLICY.masterReserveMaxDailyUsedPct,
+    coderReserveMaxFiveHourUsedPct:
+      cfg.coderReserveMaxFiveHourUsedPct ?? DEFAULT_CAPACITY_POLICY.coderReserveMaxFiveHourUsedPct,
+    coderReserveMaxWeeklyUsedPct:
+      cfg.coderReserveMaxWeeklyUsedPct ?? DEFAULT_CAPACITY_POLICY.coderReserveMaxWeeklyUsedPct,
+    coderReserveMaxDailyUsedPct:
+      cfg.coderReserveMaxDailyUsedPct ?? DEFAULT_CAPACITY_POLICY.coderReserveMaxDailyUsedPct,
   };
 
   const runningCount = tasks.filter(
@@ -1686,10 +1722,10 @@ export async function runDispatchPass(
     }
 
     const candidates = wantAntigravityWeb
-      ? evaluateAntigravityAccounts(agRaw, workingTasks, policy)
-      : evaluateGeminiAccounts(geminiRaw, workingTasks, policy);
+      ? evaluateAntigravityAccounts(agRaw, workingTasks, policy, task.accountRole)
+      : evaluateGeminiAccounts(geminiRaw, workingTasks, policy, task.accountRole);
 
-    const picked = selectBestAccountForTask(task, candidates);
+    const picked = selectBestAccountForTask(task, candidates, policy);
     if (!picked.ok) {
       report.skipped.push({ taskId: task.name, reason: picked.reason });
       continue;
@@ -1888,40 +1924,28 @@ export async function runDispatchPass(
   return report;
 }
 
-export async function runGeminiTaskSchedulerTick(
-  rawConfig: GeminiTaskSchedulerConfig,
-  ctx: { dryRunForced?: boolean } = {},
-  deps?: GeminiTaskSchedulerDeps,
-): Promise<{
+export interface DispatchReadyTasksResult {
   dryRun: boolean;
-  summarize: SummarizePassReport | null;
-  resume: ResumePassReport | null;
-  reconcile: ReconcilePassReport | null;
-  dispatch: DispatchPassReport | null;
+  reconcile: ReconcilePassReport;
+  dispatch: DispatchPassReport;
   outcome: JobRunOutcome;
-}> {
-  const effectiveDeps = deps ?? createLiveSchedulerDeps(rawConfig.port);
-  const dryRun = ctx.dryRunForced ? true : rawConfig.dryRun !== false;
-  const cfg: GeminiTaskSchedulerConfig = { ...DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG, ...rawConfig, dryRun };
-  const mode = cfg.mode ?? 'all';
+}
 
-  const summarize =
-    mode === 'dispatch' || mode === 'reconcile' || mode === 'resume'
-      ? null
-      : await runMonitorAndSummarizePass(cfg, effectiveDeps);
-  const resume =
-    mode === 'dispatch' || mode === 'reconcile' || mode === 'summarize'
-      ? null
-      : await runResumeStuckTasksPass(cfg, effectiveDeps);
-  const reconcile =
-    mode === 'summarize' || mode === 'resume'
-      ? null
-      : await runReconcileStatesPass(cfg, effectiveDeps);
-  const dispatch =
-    mode === 'summarize' || mode === 'reconcile' || mode === 'resume'
-      ? null
-      : await runDispatchPass(cfg, effectiveDeps);
+export interface PollBrowserTaskUpdatesResult {
+  dryRun: boolean;
+  summarize: SummarizePassReport;
+  resume: ResumePassReport;
+  outcome: JobRunOutcome;
+}
 
+function formatOutcome(
+  dryRun: boolean,
+  mode: string,
+  summarize: SummarizePassReport | null,
+  resume: ResumePassReport | null,
+  reconcile: ReconcilePassReport | null,
+  dispatch: DispatchPassReport | null,
+): JobRunOutcome {
   const parts: string[] = [];
   if (dryRun) parts.push('[dry-run]');
   if (summarize) {
@@ -1958,10 +1982,300 @@ export async function runGeminiTaskSchedulerTick(
       (reconcile?.errors.length ?? 0) > 0 ||
       (dispatch?.errors.length ?? 0) > 0,
   );
-  const outcome: JobRunOutcome = {
+  return {
     result: parts.join(' | ') || 'no-op',
     status: hasErrors ? 'error' : 'ok',
   };
+}
 
+/**
+ * Fast, event-driven dispatch path: reconciles pending/blocked dependency states
+ * and dispatches ready pending tasks to eligible accounts with headroom.
+ * Never performs browser CDP transcript polling or summarization.
+ */
+export async function dispatchReadyTasks(
+  rawConfig: GeminiTaskSchedulerConfig,
+  deps?: GeminiTaskSchedulerDeps,
+): Promise<DispatchReadyTasksResult> {
+  const effectiveDeps = deps ?? createLiveSchedulerDeps(rawConfig.port);
+  const dryRun = rawConfig.dryRun !== false;
+  const cfg: GeminiTaskSchedulerConfig = { ...DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG, ...rawConfig, dryRun };
+
+  const reconcile = await runReconcileStatesPass(cfg, effectiveDeps);
+  const dispatch = await runDispatchPass(cfg, effectiveDeps);
+  const outcome = formatOutcome(dryRun, 'dispatch', null, null, reconcile, dispatch);
+  return { dryRun, reconcile, dispatch, outcome };
+}
+
+/**
+ * Periodic browser-update polling pass: reads active Gemini/Antigravity tasks
+ * via CDP for stale self-reports, transcript summarization, stuck classification,
+ * and auto-resume. Does NOT perform routine new-task detection or dispatch.
+ */
+export async function pollBrowserTaskUpdates(
+  rawConfig: GeminiTaskSchedulerConfig,
+  ctx: { dryRunForced?: boolean } = {},
+  deps?: GeminiTaskSchedulerDeps,
+): Promise<PollBrowserTaskUpdatesResult> {
+  const effectiveDeps = deps ?? createLiveSchedulerDeps(rawConfig.port);
+  const dryRun = ctx.dryRunForced ? true : rawConfig.dryRun !== false;
+  const cfg: GeminiTaskSchedulerConfig = { ...DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG, ...rawConfig, dryRun };
+
+  const summarize = await runMonitorAndSummarizePass(cfg, effectiveDeps);
+  const resume = await runResumeStuckTasksPass(cfg, effectiveDeps);
+  const outcome = formatOutcome(dryRun, 'poll', summarize, resume, null, null);
+  return { dryRun, summarize, resume, outcome };
+}
+
+export async function runGeminiTaskSchedulerTick(
+  rawConfig: GeminiTaskSchedulerConfig,
+  ctx: { dryRunForced?: boolean } = {},
+  deps?: GeminiTaskSchedulerDeps,
+): Promise<{
+  dryRun: boolean;
+  summarize: SummarizePassReport | null;
+  resume: ResumePassReport | null;
+  reconcile: ReconcilePassReport | null;
+  dispatch: DispatchPassReport | null;
+  outcome: JobRunOutcome;
+}> {
+  const effectiveDeps = deps ?? createLiveSchedulerDeps(rawConfig.port);
+  const dryRun = ctx.dryRunForced ? true : rawConfig.dryRun !== false;
+  const cfg: GeminiTaskSchedulerConfig = { ...DEFAULT_GEMINI_TASK_SCHEDULER_CONFIG, ...rawConfig, dryRun };
+  const mode = cfg.mode ?? 'all';
+
+  if (mode === 'poll') {
+    const polled = await pollBrowserTaskUpdates(cfg, ctx, effectiveDeps);
+    return { dryRun, summarize: polled.summarize, resume: polled.resume, reconcile: null, dispatch: null, outcome: polled.outcome };
+  }
+
+  const summarize =
+    mode === 'dispatch' || mode === 'reconcile' || mode === 'resume'
+      ? null
+      : await runMonitorAndSummarizePass(cfg, effectiveDeps);
+  const resume =
+    mode === 'dispatch' || mode === 'reconcile' || mode === 'summarize'
+      ? null
+      : await runResumeStuckTasksPass(cfg, effectiveDeps);
+  const reconcile =
+    mode === 'summarize' || mode === 'resume'
+      ? null
+      : await runReconcileStatesPass(cfg, effectiveDeps);
+  const dispatch =
+    mode === 'summarize' || mode === 'reconcile' || mode === 'resume'
+      ? null
+      : await runDispatchPass(cfg, effectiveDeps);
+
+  const outcome = formatOutcome(dryRun, mode, summarize, resume, reconcile, dispatch);
   return { dryRun, summarize, resume, reconcile, dispatch, outcome };
+}
+
+export const DEFAULT_REALTIME_DISPATCH_DEBOUNCE_MS = 150;
+
+export interface RealtimeDispatchStatus {
+  lastRealtimeDispatchAt: string | null;
+  lastTriggerAt: string | null;
+  lastTriggerReason: string | null;
+  realtimeDispatchCount: number;
+  realtimeLaunchedCount: number;
+  lastRealtimeResult: string | null;
+  lastRealtimeStatus: 'ok' | 'error' | null;
+  isDispatching: boolean;
+  rerunPending: boolean;
+  debounceMs: number;
+  suppressedCount: number;
+}
+
+export interface RealtimeGeminiTaskDispatcherOptions {
+  /** Return whether the scheduler job is currently enabled (and not env-disabled). */
+  isEnabled: () => boolean;
+  /** Return the current scheduler configuration (`dryRun` MUST be `false` to dispatch). */
+  getConfig: () => GeminiTaskSchedulerConfig;
+  /** Debounce delay in milliseconds before running a dispatch pass. Default 150ms. */
+  debounceMs?: number;
+  /** Optional custom clock for tests. */
+  now?: () => number;
+  /** Optional custom dispatch runner (defaults to `dispatchReadyTasks`). */
+  runDispatch?: (config: GeminiTaskSchedulerConfig) => Promise<DispatchReadyTasksResult>;
+  /** Optional logger callback on each completed real-time dispatch pass. */
+  onPassComplete?: (entry: {
+    reason: string;
+    result: DispatchReadyTasksResult;
+    at: string;
+  }) => void;
+}
+
+/**
+ * Debounced, single-flight (re-entrant coalescing) event-driven dispatcher.
+ *
+ * - Coalesces burst task creates/updates within `debounceMs` into one pass.
+ * - If a pass is already in flight when another trigger arrives, sets `rerunRequested`
+ *   and executes exactly one follow-up pass upon completion so tasks are never
+ *   double-dispatched and concurrency/exclusiveKey guards never race.
+ * - Strictly refuses to dispatch unless `isEnabled() === true` AND `config.dryRun === false`.
+ */
+export class RealtimeGeminiTaskDispatcher {
+  private readonly isEnabledFn: () => boolean;
+  private readonly getConfigFn: () => GeminiTaskSchedulerConfig;
+  private readonly debounceMs: number;
+  private readonly nowFn: () => number;
+  private readonly runDispatchFn: (config: GeminiTaskSchedulerConfig) => Promise<DispatchReadyTasksResult>;
+  private readonly onPassComplete?: RealtimeGeminiTaskDispatcherOptions['onPassComplete'];
+
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private inFlight: Promise<void> | null = null;
+  private rerunRequested = false;
+  private pendingReason = 'event';
+  private disposed = false;
+
+  private status: RealtimeDispatchStatus;
+
+  constructor(opts: RealtimeGeminiTaskDispatcherOptions) {
+    this.isEnabledFn = opts.isEnabled;
+    this.getConfigFn = opts.getConfig;
+    this.debounceMs = Math.max(0, opts.debounceMs ?? DEFAULT_REALTIME_DISPATCH_DEBOUNCE_MS);
+    this.nowFn = opts.now ?? (() => Date.now());
+    this.runDispatchFn = opts.runDispatch ?? ((cfg) => dispatchReadyTasks(cfg));
+    this.onPassComplete = opts.onPassComplete;
+    this.status = {
+      lastRealtimeDispatchAt: null,
+      lastTriggerAt: null,
+      lastTriggerReason: null,
+      realtimeDispatchCount: 0,
+      realtimeLaunchedCount: 0,
+      lastRealtimeResult: null,
+      lastRealtimeStatus: null,
+      isDispatching: false,
+      rerunPending: false,
+      debounceMs: this.debounceMs,
+      suppressedCount: 0,
+    };
+  }
+
+  private canDispatch(): { ok: boolean; cfg: GeminiTaskSchedulerConfig } {
+    if (this.disposed) return { ok: false, cfg: {} };
+    if (!this.isEnabledFn()) return { ok: false, cfg: {} };
+    const cfg = this.getConfigFn() || {};
+    if (cfg.dryRun !== false) return { ok: false, cfg };
+    return { ok: true, cfg };
+  }
+
+  /**
+   * Schedule a debounced real-time dispatch pass for `reason`.
+   * Returns `true` if scheduled/coalesced, `false` if suppressed (disabled / dryRun / disposed).
+   */
+  trigger(reason: string): boolean {
+    const cleanReason = reason || 'event';
+    this.status.lastTriggerReason = cleanReason;
+    this.status.lastTriggerAt = new Date(this.nowFn()).toISOString();
+    this.pendingReason = cleanReason;
+
+    if (!this.canDispatch().ok) {
+      this.status.suppressedCount += 1;
+      return false;
+    }
+
+    if (this.inFlight) {
+      this.rerunRequested = true;
+      this.status.rerunPending = true;
+      return true;
+    }
+
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+
+    if (this.debounceMs === 0) {
+      void this.executeLoop();
+      return true;
+    }
+
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.executeLoop();
+    }, this.debounceMs);
+    this.timer.unref?.();
+    return true;
+  }
+
+  /**
+   * Cancel any pending debounce timer and wait for any active (+ coalesced follow-up)
+   * dispatch pass to finish. Useful for deterministic tests and graceful shutdown.
+   */
+  async flush(): Promise<void> {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+      await this.executeLoop();
+      return;
+    }
+    if (this.inFlight) {
+      await this.inFlight;
+    }
+  }
+
+  private executeLoop(): Promise<void> {
+    if (this.inFlight) {
+      this.rerunRequested = true;
+      this.status.rerunPending = true;
+      return this.inFlight;
+    }
+
+    const run = async () => {
+      do {
+        this.rerunRequested = false;
+        this.status.rerunPending = false;
+        const gate = this.canDispatch();
+        if (!gate.ok) {
+          this.status.suppressedCount += 1;
+          break;
+        }
+        const reason = this.pendingReason;
+        this.status.isDispatching = true;
+        try {
+          const res = await this.runDispatchFn({ ...gate.cfg, dryRun: false });
+          const atIso = new Date(this.nowFn()).toISOString();
+          this.status.lastRealtimeDispatchAt = atIso;
+          this.status.realtimeDispatchCount += 1;
+          this.status.realtimeLaunchedCount += res.dispatch.dispatched.length;
+          this.status.lastRealtimeResult = res.outcome.result;
+          this.status.lastRealtimeStatus = res.outcome.status === 'error' ? 'error' : 'ok';
+          this.onPassComplete?.({ reason, result: res, at: atIso });
+        } catch (err) {
+          const atIso = new Date(this.nowFn()).toISOString();
+          this.status.lastRealtimeDispatchAt = atIso;
+          this.status.realtimeDispatchCount += 1;
+          this.status.lastRealtimeResult = `Error: ${(err as Error)?.message || String(err)}`;
+          this.status.lastRealtimeStatus = 'error';
+        } finally {
+          this.status.isDispatching = false;
+        }
+      } while (this.rerunRequested && !this.disposed);
+    };
+
+    const p = run().finally(() => {
+      if (this.inFlight === p) {
+        this.inFlight = null;
+      }
+      this.status.isDispatching = false;
+      this.status.rerunPending = false;
+    });
+    this.inFlight = p;
+    return p;
+  }
+
+  getStatus(): RealtimeDispatchStatus {
+    return { ...this.status };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.rerunRequested = false;
+    this.status.rerunPending = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
 }

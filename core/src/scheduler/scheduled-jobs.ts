@@ -880,6 +880,13 @@ export class ScheduledJobs {
       this.jobs.set(patch.id, updated);
       this.mutatedSinceSync.add(patch.id); // an API/MCP edit outranks a concurrent hand-edit
       this.persist();
+      if (patch.id === 'gemini-task-scheduler' && updated.enabled && updated.config?.dryRun === false) {
+        try {
+          const { triggerGeminiTaskDispatch } =
+            require('./gemini-task-scheduler') as typeof import('./gemini-task-scheduler');
+          triggerGeminiTaskDispatch('scheduler-armed');
+        } catch { /* optional during isolated tests */ }
+      }
       return this.viewOf(updated);
     }
     const created: ScheduledJob = {

@@ -60,9 +60,12 @@ import {
   type GeminiTaskState,
 } from '../../gemini-tasks/model';
 import {
+  ACCOUNT_ROLE_POLICIES,
   DEFAULT_CAPACITY_POLICY,
+  KNOWN_ACCOUNT_ROLES,
   evaluateAntigravityAccounts,
   evaluateGeminiAccounts,
+  normalizeAccountRole,
   sortAccountCandidates,
   type CapacityPolicy,
 } from '../../gemini-tasks/capacity';
@@ -205,6 +208,7 @@ export async function handleGeminiTaskList(
   const wantStatus = q.status ? (normalizeTaskStatus(q.status) ?? q.status) : '';
   const wantRuntime = q.runtime ? q.runtime.trim().toLowerCase() : '';
   const wantAccount = q.account ? q.account.trim().toLowerCase() : '';
+  const wantRole = q.accountRole || q.role ? normalizeAccountRole(q.accountRole || q.role) : '';
   const wantProject = q.project ? q.project.trim().toLowerCase() : '';
   const wantTag = q.tag ? q.tag.trim().toLowerCase() : '';
 
@@ -225,6 +229,7 @@ export async function handleGeminiTaskList(
       const preferred = (r.preferredAccount || '').toLowerCase();
       return assigned.includes(wantAccount) || preferred.includes(wantAccount);
     })
+    .filter((r) => !wantRole || (r.accountRole || '') === wantRole)
     .filter((r) => {
       if (!wantProject) return true;
       return r.project.toLowerCase().includes(wantProject) || r.repo.toLowerCase().includes(wantProject);
@@ -350,6 +355,8 @@ export async function handleGeminiTaskCapacity(
 
   return ok({
     policy,
+    knownRoles: KNOWN_ACCOUNT_ROLES,
+    rolePolicies: ACCOUNT_ROLE_POLICIES,
     gemini,
     antigravityWeb,
     totals: {
@@ -359,6 +366,288 @@ export async function handleGeminiTaskCapacity(
       antigravityEligible: antigravityWeb.filter((c) => c.eligible).length,
       activeTasks: docs.filter((d) => !d.removed && (d.status === 'running' || d.status === 'waiting_for_user')).length,
       readyPendingTasks: docs.filter((d) => !d.removed && d.status === 'pending' && computeTaskReadiness(d, docs).ready).length,
+    },
+  });
+}
+
+export async function handleGeminiTaskOverview(
+  q: Record<string, string>,
+  port?: GeminiTasksPort,
+): Promise<Envelope> {
+  let docs: GeminiTaskDoc[] = [];
+  try {
+    docs = await listGeminiTaskDocs(port);
+  } catch {
+    docs = [];
+  }
+
+  let scheduler: {
+    enabled: boolean;
+    dryRun: boolean;
+    intervalMinutes: number;
+    autoResumeStuck: boolean;
+    maxConcurrentTotal: number;
+    maxConcurrentPerAccount: number;
+    maxFiveHourUsedPct: number;
+    maxWeeklyUsedPct: number;
+    staleReportMinutes: number;
+    stuckIdleMinutes: number;
+    lastRunAt: string | null;
+    lastStatus: string | null;
+    lastResult: string | null;
+    isRunning: boolean;
+    lastRealtimeDispatchAt?: string | null;
+    realtimeDispatchCount?: number;
+    lastTriggerReason?: string | null;
+    isDispatching?: boolean;
+  } | null = null;
+  let policy: Partial<CapacityPolicy> = { ...DEFAULT_CAPACITY_POLICY };
+  let maxConcurrentTotal = 3;
+
+  try {
+    const { getScheduledJobs } = require('../../scheduler/scheduled-jobs') as typeof import('../../scheduler/scheduled-jobs');
+    const job = getScheduledJobs().getJob('gemini-task-scheduler');
+    if (job) {
+      const cfg = (job.config || {}) as Record<string, unknown>;
+      maxConcurrentTotal = Number(cfg.maxConcurrentTotal) || 3;
+      policy = {
+        maxConcurrentPerAccount: Number(cfg.maxConcurrentPerAccount) || DEFAULT_CAPACITY_POLICY.maxConcurrentPerAccount,
+        maxFiveHourUsedPct: Number(cfg.maxFiveHourUsedPct) || DEFAULT_CAPACITY_POLICY.maxFiveHourUsedPct,
+        maxWeeklyUsedPct: Number(cfg.maxWeeklyUsedPct) || DEFAULT_CAPACITY_POLICY.maxWeeklyUsedPct,
+        maxDailyUsedPct: Number(cfg.maxDailyUsedPct) || DEFAULT_CAPACITY_POLICY.maxDailyUsedPct,
+      };
+      let realtime: ReturnType<typeof import('../../scheduler/gemini-task-scheduler').getRealtimeGeminiTaskDispatcherStatus> = null;
+      try {
+        const { getRealtimeGeminiTaskDispatcherStatus } =
+          require('../../scheduler/gemini-task-scheduler') as typeof import('../../scheduler/gemini-task-scheduler');
+        realtime = getRealtimeGeminiTaskDispatcherStatus();
+      } catch { /* optional in unit tests */ }
+      scheduler = {
+        enabled: !!job.enabled,
+        dryRun: cfg.dryRun !== false,
+        intervalMinutes: Number(job.intervalMinutes) || 3,
+        autoResumeStuck: cfg.autoResumeStuck !== false,
+        maxConcurrentTotal,
+        maxConcurrentPerAccount: policy.maxConcurrentPerAccount ?? DEFAULT_CAPACITY_POLICY.maxConcurrentPerAccount,
+        maxFiveHourUsedPct: policy.maxFiveHourUsedPct ?? DEFAULT_CAPACITY_POLICY.maxFiveHourUsedPct,
+        maxWeeklyUsedPct: policy.maxWeeklyUsedPct ?? DEFAULT_CAPACITY_POLICY.maxWeeklyUsedPct,
+        staleReportMinutes: Number(cfg.staleReportMinutes) || 10,
+        stuckIdleMinutes: Number(cfg.stuckIdleMinutes) || 15,
+        lastRunAt: job.lastRunAt ?? null,
+        lastStatus: job.lastStatus ?? null,
+        lastResult: job.lastResult ?? null,
+        isRunning: !!job.isRunning,
+        ...(realtime
+          ? {
+              lastRealtimeDispatchAt: realtime.lastRealtimeDispatchAt,
+              realtimeDispatchCount: realtime.realtimeDispatchCount,
+              lastTriggerReason: realtime.lastTriggerReason,
+              isDispatching: realtime.isDispatching,
+            }
+          : {}),
+      };
+    }
+  } catch { /* scheduler optional in unit tests */ }
+
+  const deps = createLiveSchedulerDeps(port);
+  const [geminiRaw, agRaw] = await Promise.all([
+    deps.discoverGeminiAccounts ? deps.discoverGeminiAccounts().catch(() => []) : Promise.resolve([]),
+    deps.discoverAntigravityAccounts ? deps.discoverAntigravityAccounts().catch(() => []) : Promise.resolve([]),
+  ]);
+
+  if (q.refresh === '1' || q.refresh === 'true') {
+    try {
+      const { geminiWebCdpAction } = require('../../utils/gemini-web-cdp') as typeof import('../../utils/gemini-web-cdp');
+      await Promise.all(
+        geminiRaw
+          .filter((a) => a.enabled !== false && a.loggedIn && a.node === thisNode())
+          .map(async (a) => {
+            const u = await geminiWebCdpAction('usage', { account: a.profile, cacheOnly: false }).catch(() => null);
+            if (u?.ok) {
+              a.cachedUsage = { lastUpdated: new Date().toISOString(), data: u.data };
+            }
+          }),
+      );
+    } catch { /* best-effort live refresh */ }
+  }
+
+  const geminiEval = sortAccountCandidates(evaluateGeminiAccounts(geminiRaw, docs, policy));
+  const agEval = sortAccountCandidates(evaluateAntigravityAccounts(agRaw, docs, policy));
+
+  const remPct = (used: number | null | undefined): number | null =>
+    typeof used === 'number' && Number.isFinite(used) ? Math.round(Math.max(0, Math.min(100, 100 - used)) * 100) / 100 : null;
+
+  const gemini = geminiEval.map((a) => ({
+    profile: a.profile,
+    label: a.label ?? null,
+    roles: a.roles,
+    reservedForMaster: a.reservedForMaster,
+    allowFullUsage: a.allowFullUsage,
+    effectiveLimits: a.effectiveLimits,
+    eligible: a.eligible,
+    active: a.activeTaskCount,
+    fiveHourRemPct: remPct(a.usage?.fiveHourlyUsedPct),
+    fiveHourUsedPct: a.usage?.fiveHourlyUsedPct ?? null,
+    fiveHourResetAt: a.usage?.fiveHourlyRefreshAt ?? null,
+    weeklyRemPct: remPct(a.usage?.weeklyUsedPct),
+    weeklyUsedPct: a.usage?.weeklyUsedPct ?? null,
+    weeklyResetAt: a.usage?.weeklyRefreshAt ?? null,
+    headroomPct: a.headroomPct,
+    lastUpdated: a.usage?.lastUpdated ?? null,
+    reasons: a.reasons,
+  }));
+
+  const antigravityWeb = agEval.map((a) => ({
+    profile: a.profile,
+    eligible: a.eligible,
+    active: a.activeTaskCount,
+    fiveHourRemPct: remPct(a.usage?.fiveHourlyUsedPct),
+    fiveHourUsedPct: a.usage?.fiveHourlyUsedPct ?? null,
+    weeklyRemPct: remPct(a.usage?.weeklyUsedPct),
+    weeklyUsedPct: a.usage?.weeklyUsedPct ?? null,
+    weeklyResetAt: a.usage?.weeklyRefreshAt ?? null,
+    headroomPct: a.headroomPct,
+    lastUpdated: a.usage?.lastUpdated ?? null,
+    reasons: a.reasons,
+  }));
+
+  const includeRemoved = q.includeRemoved === 'true';
+  const rawLimit = q.limit ? parseInt(q.limit, 10) : 25;
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 25;
+
+  const allRows = docs
+    .filter((d) => includeRemoved || !d.removed)
+    .map((d) => toListRow(d, docs));
+  const nonRemoved = docs
+    .filter((d) => !d.removed)
+    .map((d) => toListRow(d, docs));
+
+  const statusRank = (r: ReturnType<typeof toListRow>): number => {
+    if (r.stuckReason && r.stuckReason !== 'none') return 0;
+    if (r.status === 'running' || r.status === 'waiting_for_user') return 1;
+    if (r.status === 'pending' && r.ready) return 2;
+    if (r.status === 'blocked' || (r.status === 'pending' && !r.ready)) return 3;
+    if (r.status === 'failed') return 4;
+    return 5;
+  };
+  const priorityRank: Record<string, number> = { critical: 0, high: 1, med: 2, low: 3 };
+
+  const sortedRows = [...allRows].sort((a, b) => {
+    const sr = statusRank(a) - statusRank(b);
+    if (sr !== 0) return sr;
+    const pr = (priorityRank[a.priority] ?? 2) - (priorityRank[b.priority] ?? 2);
+    if (pr !== 0) return pr;
+    return b.updatedAt - a.updatedAt;
+  });
+
+  const tasks = sortedRows.slice(0, limit).map((r) => ({
+    id: r.id,
+    title: r.title,
+    status: r.status,
+    priority: r.priority,
+    ready: r.ready,
+    phase: r.phase,
+    progressPct: r.progressPct,
+    project: r.project,
+    repo: r.repo,
+    targetRuntime: r.targetRuntime,
+    accountRole: r.accountRole || '',
+    parallelGroup: r.parallelGroup,
+    exclusiveKey: r.exclusiveKey,
+    tags: r.tags,
+    account: r.assignment?.account ?? null,
+    runtime: r.assignment?.runtime ?? null,
+    steps: r.subtaskSummary && r.subtaskSummary.total > 0
+      ? `${r.subtaskSummary.completed}/${r.subtaskSummary.total}`
+      : null,
+    requiredRemaining: r.subtaskSummary?.requiredRemaining ?? 0,
+    keyPending: (r.keySubtasks ?? []).filter((k) => k.status !== 'completed' && k.status !== 'skipped').map((k) => k.title),
+    blockedByIds: r.blockedByIds,
+    stuckReason: r.stuckReason,
+    progressState: r.progressState,
+    resumable: r.resumable,
+  }));
+
+  const activeCount = nonRemoved.filter((r) => r.status === 'running' || r.status === 'waiting_for_user').length;
+  const readyRows = nonRemoved
+    .filter((r) => r.status === 'pending' && r.ready)
+    .sort((a, b) => (priorityRank[a.priority] ?? 2) - (priorityRank[b.priority] ?? 2) || a.createdAt - b.createdAt);
+  const bestGem = geminiEval.find((a) => a.eligible) ?? null;
+
+  // Lightweight session counts only (no raw session list)
+  let sessionsTotal = 0;
+  let sessionsTracked = 0;
+  const activeConvIds = new Set<string>();
+  const activeSessIds = new Set<string>();
+  for (const d of docs) {
+    if (d.removed) continue;
+    if (d.assignment?.conversationId) activeConvIds.add(d.assignment.conversationId);
+    if (d.assignment?.sessionId) activeSessIds.add(d.assignment.sessionId);
+  }
+  try {
+    const { readCachedBootstrapSnapshots } =
+      require('../../utils/gemini-antigravity-cache') as typeof import('../../utils/gemini-antigravity-cache');
+    for (const snap of readCachedBootstrapSnapshots(15)) {
+      for (const c of snap.geminiConversations?.conversations ?? []) {
+        if (!c.id) continue;
+        sessionsTotal++;
+        if (activeConvIds.has(c.id)) sessionsTracked++;
+      }
+      for (const s of snap.antigravitySessions?.sessions ?? []) {
+        const sid = s.convId || s.href || '';
+        if (!sid) continue;
+        sessionsTotal++;
+        if (activeSessIds.has(sid) || activeConvIds.has(sid)) sessionsTracked++;
+      }
+    }
+  } catch { /* cache optional */ }
+  try {
+    const { listAntigravitySessions } = require('../../antigravity') as typeof import('../../antigravity');
+    const local = listAntigravitySessions({ scope: '3d', app: 'all', includeSubagents: false, limit: 20 });
+    for (const s of local.sessions) {
+      sessionsTotal++;
+      if (activeSessIds.has(s.id)) sessionsTracked++;
+    }
+  } catch { /* local antigravity optional */ }
+
+  return ok({
+    scheduler,
+    counts: {
+      total: docs.length,
+      active: nonRemoved.length,
+      pending: nonRemoved.filter((r) => r.status === 'pending').length,
+      ready: readyRows.length,
+      blocked: nonRemoved.filter((r) => r.status === 'blocked' || (r.status === 'pending' && !r.ready)).length,
+      running: nonRemoved.filter((r) => r.status === 'running').length,
+      waiting: nonRemoved.filter((r) => r.status === 'waiting_for_user').length,
+      completed: nonRemoved.filter((r) => r.status === 'completed').length,
+      failed: nonRemoved.filter((r) => r.status === 'failed').length,
+      stuck: nonRemoved.filter((r) => r.stuckReason && r.stuckReason !== 'none').length,
+      removed: docs.filter((d) => d.removed).length,
+    },
+    accounts: {
+      gemini,
+      antigravityWeb,
+    },
+    tasks,
+    nextDispatch: {
+      openSlots: Math.max(0, maxConcurrentTotal - activeCount),
+      maxConcurrentTotal,
+      readyCount: readyRows.length,
+      candidates: readyRows.slice(0, 5).map((r) => ({
+        id: r.id,
+        title: r.title,
+        priority: r.priority,
+        targetRuntime: r.targetRuntime,
+      })),
+      bestGeminiAccount: bestGem
+        ? { profile: bestGem.profile, label: bestGem.label ?? null, headroomPct: bestGem.headroomPct }
+        : null,
+    },
+    sessions: {
+      total: sessionsTotal,
+      tracked: sessionsTracked,
+      untracked: Math.max(0, sessionsTotal - sessionsTracked),
     },
   });
 }
@@ -475,7 +764,13 @@ export async function handleGeminiTaskSchedulerStatus(): Promise<Envelope> {
     const { getScheduledJobs } = require('../../scheduler/scheduled-jobs') as typeof import('../../scheduler/scheduled-jobs');
     const job = getScheduledJobs().getJob('gemini-task-scheduler');
     if (!job) return fail('NOT_FOUND', 'gemini-task-scheduler job not registered', 404);
-    return ok({ job });
+    let realtime: ReturnType<typeof import('../../scheduler/gemini-task-scheduler').getRealtimeGeminiTaskDispatcherStatus> = null;
+    try {
+      const { getRealtimeGeminiTaskDispatcherStatus } =
+        require('../../scheduler/gemini-task-scheduler') as typeof import('../../scheduler/gemini-task-scheduler');
+      realtime = getRealtimeGeminiTaskDispatcherStatus();
+    } catch { /* optional */ }
+    return ok({ job, realtime });
   } catch (e) {
     return fail('SCHEDULER_UNAVAILABLE', msgOf(e), 500);
   }
@@ -637,6 +932,9 @@ export async function handleGeminiTaskCreate(
   if (b.targetNode !== undefined) fields.targetNode = String(b.targetNode);
   if (b.targetRuntime !== undefined) fields.targetRuntime = coerced(b.targetRuntime, normalizeTargetRuntime);
   if (b.preferredAccount !== undefined) fields.preferredAccount = String(b.preferredAccount);
+  if (b.accountRole !== undefined || b.role !== undefined) {
+    fields.accountRole = normalizeAccountRole(b.accountRole ?? b.role);
+  }
   if (b.geminiMode !== undefined) fields.geminiMode = parseMode(b.geminiMode);
   if (b.model !== undefined) fields.model = String(b.model);
   if (b.thinkingLevel !== undefined) fields.thinkingLevel = String(b.thinkingLevel);
@@ -866,6 +1164,9 @@ export async function handleGeminiTaskRawUpdate(
   if (b.targetNode !== undefined) patch.targetNode = String(b.targetNode);
   if (b.targetRuntime !== undefined) patch.targetRuntime = coerced(b.targetRuntime, normalizeTargetRuntime);
   if (b.preferredAccount !== undefined) patch.preferredAccount = String(b.preferredAccount);
+  if (b.accountRole !== undefined || b.role !== undefined) {
+    patch.accountRole = normalizeAccountRole(b.accountRole ?? b.role);
+  }
   if (b.geminiMode !== undefined) patch.geminiMode = parseMode(b.geminiMode);
   if (b.model !== undefined) patch.model = String(b.model);
   if (b.thinkingLevel !== undefined) patch.thinkingLevel = String(b.thinkingLevel);
@@ -1108,6 +1409,7 @@ export function createGeminiTasksRoutes(_ctx: RouteContext): RouteHandler[] {
     { method: 'GET', pattern: /^\/gemini-tasks$/, handler: wrapped((req) => handleGeminiTaskList(req.query ?? {})) },
     { method: 'GET', pattern: /^\/gemini-tasks\/graph$/, handler: wrapped((req) => handleGeminiTaskGraph(req.query ?? {})) },
     { method: 'GET', pattern: /^\/gemini-tasks\/capacity$/, handler: wrapped((req) => handleGeminiTaskCapacity(req.query ?? {})) },
+    { method: 'GET', pattern: /^\/gemini-tasks\/overview$/, handler: wrapped((req) => handleGeminiTaskOverview(req.query ?? {})) },
     { method: 'GET', pattern: /^\/gemini-tasks\/active-sessions$/, handler: wrapped(() => handleGeminiTaskActiveSessions()) },
     { method: 'GET', pattern: /^\/gemini-tasks\/scheduler\/status$/, handler: wrapped(() => handleGeminiTaskSchedulerStatus()) },
     { method: 'POST', pattern: /^\/gemini-tasks\/scheduler\/run$/, handler: wrapped((req) => handleGeminiTaskSchedulerRun(body(req))) },

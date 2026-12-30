@@ -461,8 +461,17 @@ export class SyncEngine {
 
     // Fetch records newer than the watermark (or ALL records for fleet datasets)
     const peerRecords = await this.deps.peers.exportFrom(peer.node, m.id, since);
-    if (!fromSuperseded) return backend.importBatch(m.id, peerRecords, origin);
-    return this.adoptFromSuperseded(backend, m.id, peerRecords, local, origin, peer);
+    const res = !fromSuperseded
+      ? await backend.importBatch(m.id, peerRecords, origin)
+      : await this.adoptFromSuperseded(backend, m.id, peerRecords, local, origin, peer);
+    if (res.applied > 0 && m.id === 'gemini-tasks') {
+      try {
+        const { emitGeminiTasksChanged } =
+          require('../gemini-tasks/store') as typeof import('../gemini-tasks/store');
+        emitGeminiTasksChanged('sync-apply');
+      } catch { /* store listener optional */ }
+    }
+    return res;
   }
 
   /**
