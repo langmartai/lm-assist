@@ -30,6 +30,7 @@ export function buildFilePreviewGrantOverride(setId: string): PreviewGrantRule[]
     { service: 'node', pathPrefix: `/file-preview/sets/${setId}`, verbs: ['GET'], exact: true },
     { service: 'node', pathPrefix: `/file-preview/sets/${setId}/items/*`, verbs: ['GET'], exact: true },
     { service: 'node', pathPrefix: `/file-preview/sets/${setId}/handoff`, verbs: ['POST'], exact: true },
+    { service: 'node', pathPrefix: `/file-preview/sets/${setId}/comments`, verbs: ['POST'], exact: true },
   ];
 }
 
@@ -149,6 +150,14 @@ interface PreviewSetResponse {
     size: number;
     width?: number;
     height?: number;
+    comments?: Array<{ id: string; text: string; createdAt: string; updatedAt?: string }>;
+    annotations?: Array<{
+      index: number;
+      kind: 'rect' | 'point' | 'lasso';
+      bbox?: [number, number, number, number];
+      points?: Array<[number, number]>;
+      note?: string;
+    }>;
   }>;
   rejected?: Array<{ path: string; reason: string }>;
 }
@@ -286,6 +295,34 @@ export function createPreviewFilesHandler(deps?: PreviewFilesDeps) {
       for (const it of d.items) {
         const dim = it.width && it.height ? ` · ${it.width}×${it.height}` : '';
         lines.push(`  - #${it.index} ${it.label} [${it.kind}${dim}, ${fmtBytes(it.size)}] (itemId: ${it.itemId})`);
+        if (Array.isArray(it.comments) && it.comments.length > 0) {
+          lines.push(`      Saved comments (${it.comments.length}):`);
+          for (const c of it.comments) {
+            const ts = c.createdAt ? ` (${c.createdAt})` : '';
+            lines.push(`        • ${c.text}${ts}`);
+          }
+        }
+        if (Array.isArray(it.annotations) && it.annotations.length > 0) {
+          lines.push(`      Saved annotations (${it.annotations.length}):`);
+          for (const ann of it.annotations) {
+            let geom = '';
+            if (ann.kind === 'rect' && ann.bbox) {
+              geom = `bbox=[${ann.bbox.map(fmtNorm).join(', ')}]`;
+            } else if (ann.kind === 'point' && ann.points && ann.points[0]) {
+              geom = `point=[${fmtNorm(ann.points[0][0])}, ${fmtNorm(ann.points[0][1])}]`;
+            } else if (ann.kind === 'lasso' && ann.points) {
+              const xs = ann.points.map((p) => p[0]);
+              const ys = ann.points.map((p) => p[1]);
+              const minX = Math.min(...xs);
+              const minY = Math.min(...ys);
+              const maxX = Math.max(...xs);
+              const maxY = Math.max(...ys);
+              geom = `lasso(${ann.points.length} pts, bounds=[${fmtNorm(minX)}, ${fmtNorm(minY)}, ${fmtNorm(maxX - minX)}, ${fmtNorm(maxY - minY)}])`;
+            }
+            const notePart = ann.note ? ` — note: "${ann.note}"` : '';
+            lines.push(`        • #${ann.index} (${ann.kind}) ${geom}${notePart}`);
+          }
+        }
       }
       if (d.rejected && d.rejected.length > 0) {
         // Zero-leak: never echo original filenames or disk paths in the MCP response.

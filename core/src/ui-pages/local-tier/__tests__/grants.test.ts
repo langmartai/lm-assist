@@ -286,6 +286,7 @@ const PANE_CALLS: Record<string, { must: Array<[string, string]>; mustNot: Array
       ['GET', '/file-preview/sets/fp_abc123'],
       ['GET', '/file-preview/sets/fp_abc123/items/it_def456'],
       ['POST', '/file-preview/sets/fp_abc123/handoff'],
+      ['POST', '/file-preview/sets/fp_abc123/comments'],
     ],
     mustNot: [
       ['GET', '/file-preview/sets'],
@@ -295,6 +296,8 @@ const PANE_CALLS: Record<string, { must: Array<[string, string]>; mustNot: Array
       ['GET', '/file-preview/sets/fp_abc123/items/it_def456/extra'],
       ['GET', '/file-preview/sets/fp_abc123/handoff'],
       ['POST', '/file-preview/sets/fp_abc123/handoff/extra'],
+      ['GET', '/file-preview/sets/fp_abc123/comments'],
+      ['POST', '/file-preview/sets/fp_abc123/comments/extra'],
       ['POST', '/file-preview/handoff/consume'],
       ['GET', '/fs/list'],
     ],

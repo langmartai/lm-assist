@@ -24,6 +24,8 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import { sensitiveReadReason } from '../file-transfer/fs-inspect';
 import { stripImageMetadata } from './strip-metadata';
+import { loadFileComments, type PhotoComment } from './comments';
+import type { RegionAnnotation } from './handoff';
 
 export type FilePreviewKind = 'image' | 'markdown' | 'text' | 'pdf' | 'video' | 'audio' | 'other';
 
@@ -37,6 +39,8 @@ export interface PreviewItemMeta {
   size: number;
   width?: number;
   height?: number;
+  comments?: PhotoComment[];
+  annotations?: RegionAnnotation[];
 }
 
 export interface PreviewSetMeta {
@@ -303,7 +307,7 @@ async function checkSensitive(absPath: string): Promise<string | null> {
   return null;
 }
 
-function toPublicItem(item: InternalPreviewItem): PreviewItemMeta {
+function toPublicItem(item: InternalPreviewItem, refreshComments = false): PreviewItemMeta {
   const out: PreviewItemMeta = {
     itemId: item.itemId,
     index: item.index,
@@ -315,10 +319,18 @@ function toPublicItem(item: InternalPreviewItem): PreviewItemMeta {
   };
   if (item.width !== undefined) out.width = item.width;
   if (item.height !== undefined) out.height = item.height;
+  if (refreshComments) {
+    const loaded = loadFileComments(item.absPath);
+    out.comments = loaded.comments;
+    out.annotations = loaded.annotations;
+  } else {
+    if (item.comments !== undefined) out.comments = item.comments;
+    if (item.annotations !== undefined) out.annotations = item.annotations;
+  }
   return out;
 }
 
-function toPublicSet(s: InternalPreviewSet): PreviewSetMeta {
+function toPublicSet(s: InternalPreviewSet, refreshComments = false): PreviewSetMeta {
   const kinds: Record<string, number> = {};
   for (const it of s.items) {
     kinds[it.kind] = (kinds[it.kind] || 0) + 1;
@@ -331,7 +343,7 @@ function toPublicSet(s: InternalPreviewSet): PreviewSetMeta {
     ttlSec: s.ttlSec,
     count: s.items.length,
     kinds,
-    items: s.items.map(toPublicItem),
+    items: s.items.map((it) => toPublicItem(it, refreshComments)),
   };
 }
 
@@ -464,6 +476,7 @@ export class FilePreviewStore {
       }
 
       const dims = kind === 'image' ? await probeImageDimensions(absPath, ext) : {};
+      const persisted = loadFileComments(absPath);
       const itemId = `it_${crypto.randomBytes(6).toString('hex')}`;
       const index = items.length + 1;
       const label = sanitizeLabel(entry.label, kind, index);
@@ -476,6 +489,8 @@ export class FilePreviewStore {
         mime,
         size: st.size,
         absPath,
+        comments: persisted.comments,
+        annotations: persisted.annotations,
         ...(dims.width !== undefined ? { width: dims.width } : {}),
         ...(dims.height !== undefined ? { height: dims.height } : {}),
       };
@@ -522,7 +537,23 @@ export class FilePreviewStore {
 
   getSet(setId: string): PreviewSetMeta | null {
     const s = this.getInternalSet(setId);
-    return s ? toPublicSet(s) : null;
+    return s ? toPublicSet(s, true) : null;
+  }
+
+  /**
+   * Internal helper returning the resolved real path for a whitelisted item.
+   * NEVER expose the return value to clients or HTTP responses.
+   */
+  getItemRealPath(setId: string, itemId: string): string | null {
+    const s = this.getInternalSet(setId);
+    if (!s) return null;
+    const item = s.itemsById.get(itemId);
+    if (!item) return null;
+    try {
+      return fs.realpathSync(item.absPath);
+    } catch {
+      return item.absPath;
+    }
   }
 
   listSets(): Array<Omit<PreviewSetMeta, 'items'>> {

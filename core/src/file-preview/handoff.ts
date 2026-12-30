@@ -34,6 +34,7 @@ export interface RegionAnnotation {
 export interface HandoffItemInput {
   itemId: string;
   annotations?: RegionAnnotation[];
+  comments?: Array<{ id?: string; text: string; createdAt?: string; updatedAt?: string }>;
 }
 
 export interface CreateHandoffInput {

@@ -71,7 +71,7 @@ test('the sessions-pane relay prefixes stay narrow', () => {
 });
 
 test('the file-preview relay prefix stays narrow (/file-preview/sets only, never handoff/consume)', () => {
-  for (const allowed of ['/file-preview/sets/fp_1', '/file-preview/sets/fp_1/items/it_1', '/file-preview/sets/fp_1/handoff']) {
+  for (const allowed of ['/file-preview/sets/fp_1', '/file-preview/sets/fp_1/items/it_1', '/file-preview/sets/fp_1/handoff', '/file-preview/sets/fp_1/comments']) {
     assert.ok(ApiRelayHandler.isApiPathAllowed(allowed), `${allowed} should be relayable`);
   }
   for (const refused of ['/file-preview', '/file-preview/handoff/consume', '/file-preview/other']) {

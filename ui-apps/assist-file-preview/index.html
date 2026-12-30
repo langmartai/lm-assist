@@ -76,7 +76,7 @@
         <button class="v-btn ann-tool" type="button" data-tool="lasso" title="Freehand lasso annotation (L)">Lasso</button>
         <button id="ann-undo" class="v-btn" type="button" title="Undo annotation (Ctrl+Z)" disabled>↶</button>
         <button id="ann-redo" class="v-btn" type="button" title="Redo annotation (Ctrl+Y)" disabled>↷</button>
-        <button id="ann-toggle-panel" class="v-btn" type="button" title="Toggle annotations list">Notes <span id="ann-count-badge" class="fp-count-pill">0</span></button>
+        <button id="ann-toggle-panel" class="v-btn" type="button" title="Toggle photo comments &amp; region annotations">Comments (<span id="ann-count-badge">0</span>)</button>
       </div>
       <button id="v-zoom-out" class="v-btn" type="button" title="Zoom out (−)" aria-label="Zoom out">−</button>
       <span id="v-zoom-pct" class="fp-v-zoom">100%</span>
@@ -95,13 +95,33 @@
       <button id="v-next" class="fp-nav fp-next" type="button" title="Next (→)" aria-label="Next file">›</button>
     </div>
 
-    <!-- Collapsible annotations & notes side panel -->
-    <aside id="ann-panel" class="fp-ann-panel" aria-label="Annotations and notes" hidden>
+    <!-- Collapsible comments & annotations side panel -->
+    <aside id="ann-panel" class="fp-ann-panel" aria-label="Notes and comments" hidden>
       <div class="fp-ann-panel-head">
-        <strong>Annotations</strong>
-        <button id="ann-clear" class="ghost sm" type="button">Clear all</button>
+        <strong>Notes &amp; Comments</strong>
+        <span id="ann-save-status" class="fp-save-pill" hidden>Saved</span>
       </div>
-      <div id="ann-list" class="fp-ann-list"></div>
+      <div class="fp-panel-scroll">
+        <section class="fp-panel-section" aria-label="Photo Comments">
+          <div class="fp-panel-sec-head">
+            <span>Photo Comments</span>
+            <span id="cmt-count" class="fp-count-pill">0</span>
+          </div>
+          <form id="cmt-form" class="fp-cmt-form">
+            <input id="cmt-input" type="text" placeholder="Add a comment about this photo…" autocomplete="off" maxlength="2000">
+            <button id="cmt-add" class="primary sm" type="submit">Add</button>
+          </form>
+          <div id="cmt-list" class="fp-cmt-list"></div>
+        </section>
+
+        <section class="fp-panel-section" aria-label="Region Annotations">
+          <div class="fp-panel-sec-head">
+            <span>Region Annotations</span>
+            <button id="ann-clear" class="ghost sm" type="button">Clear all</button>
+          </div>
+          <div id="ann-list" class="fp-ann-list"></div>
+        </section>
+      </div>
     </aside>
   </div>
 

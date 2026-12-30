@@ -7,6 +7,7 @@
  *       GET  /file-preview/sets/:setId
  *       GET  /file-preview/sets/:setId/items/:itemId
  *       POST /file-preview/sets/:setId/handoff
+ *       POST /file-preview/sets/:setId/comments
  *   - Zero filename/path exposure: renders ONLY sanitized `label` (or `#index`),
  *     `kind`, resolution, and file size. Downloads always use `item-NN.<ext>`.
  *   - No innerHTML on untrusted content.
@@ -67,13 +68,18 @@
   var elVNext = document.getElementById('v-next');
   var elVStrip = document.getElementById('v-strip');
 
-  // Annotation refs
+  // Annotation & comment refs
   var elAnnBar = document.getElementById('ann-toolbar');
   var elAnnUndo = document.getElementById('ann-undo');
   var elAnnRedo = document.getElementById('ann-redo');
   var elAnnTogglePanel = document.getElementById('ann-toggle-panel');
   var elAnnCountBadge = document.getElementById('ann-count-badge');
   var elAnnPanel = document.getElementById('ann-panel');
+  var elAnnSaveStatus = document.getElementById('ann-save-status');
+  var elCmtCount = document.getElementById('cmt-count');
+  var elCmtForm = document.getElementById('cmt-form');
+  var elCmtInput = document.getElementById('cmt-input');
+  var elCmtList = document.getElementById('cmt-list');
   var elAnnList = document.getElementById('ann-list');
   var elAnnClear = document.getElementById('ann-clear');
 
@@ -114,9 +120,12 @@
   var selectedIds = new Set();
   var lastSelectedVisibleIdx = -1;
 
-  // Per-item annotation state (normalized [0, 1])
+  // Per-item annotation & comment state (normalized [0, 1])
   // annotationsByItem: Map<itemId, Array<{ index, kind, bbox?, points?, note? }>>
+  // commentsByItem: Map<itemId, Array<{ id, text, createdAt, updatedAt? }>>
   var annotationsByItem = new Map();
+  var commentsByItem = new Map();
+  var saveTimers = new Map(); // itemId -> timeout id
   var undoStacks = new Map(); // itemId -> Array<snapshot>
   var redoStacks = new Map(); // itemId -> Array<snapshot>
   var activeTool = 'pan'; // 'pan' | 'rect' | 'point' | 'lasso'
@@ -215,6 +224,82 @@
   function getAnns(itemId) {
     if (!annotationsByItem.has(itemId)) annotationsByItem.set(itemId, []);
     return annotationsByItem.get(itemId);
+  }
+
+  function getComments(itemId) {
+    if (!commentsByItem.has(itemId)) commentsByItem.set(itemId, []);
+    return commentsByItem.get(itemId);
+  }
+
+  function fmtShortTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (!isFinite(d.getTime())) return '';
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function setSaveStatus(state, text) {
+    if (!elAnnSaveStatus) return;
+    elAnnSaveStatus.hidden = !text;
+    elAnnSaveStatus.textContent = text || '';
+    elAnnSaveStatus.classList.toggle('saving', state === 'saving');
+    elAnnSaveStatus.classList.toggle('error', state === 'error');
+  }
+
+  function saveItemComments(itemId) {
+    if (!setId || !itemId) return Promise.resolve();
+    var existingTimer = saveTimers.get(itemId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      saveTimers.delete(itemId);
+    }
+    setSaveStatus('saving', 'Saving…');
+    var payloadAnns = getAnns(itemId).map(function (a) {
+      var out = { index: a.index, kind: a.kind };
+      if (a.bbox) out.bbox = a.bbox;
+      if (a.points) out.points = a.points;
+      if (a.note && a.note.trim()) out.note = a.note.trim();
+      return out;
+    });
+    var payloadComments = getComments(itemId).map(function (c) {
+      var out = { text: c.text };
+      if (c.id) out.id = c.id;
+      if (c.createdAt) out.createdAt = c.createdAt;
+      if (c.updatedAt) out.updatedAt = c.updatedAt;
+      return out;
+    });
+    return window.lmui.call('node', '/file-preview/sets/' + encodeURIComponent(setId) + '/comments', {
+      method: 'POST',
+      body: { itemId: itemId, comments: payloadComments, annotations: payloadAnns },
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        if (!r.ok || body.success === false) {
+          throw new Error((body.error && body.error.message) || ('HTTP ' + r.status));
+        }
+        return body.data || body;
+      });
+    }).then(function (data) {
+      if (Array.isArray(data.comments)) commentsByItem.set(itemId, data.comments);
+      if (Array.isArray(data.annotations)) annotationsByItem.set(itemId, data.annotations);
+      setSaveStatus('saved', 'Saved');
+      if (activeIdx >= 0 && visibleItems[activeIdx] && visibleItems[activeIdx].itemId === itemId) {
+        refreshCommentsUI(itemId);
+        renderGalleryBadges();
+      }
+    }).catch(function () {
+      setSaveStatus('error', 'Save failed');
+    });
+  }
+
+  function scheduleSaveItemComments(itemId) {
+    var existingTimer = saveTimers.get(itemId);
+    if (existingTimer) clearTimeout(existingTimer);
+    setSaveStatus('saving', 'Saving…');
+    var t = setTimeout(function () {
+      saveTimers.delete(itemId);
+      saveItemComments(itemId);
+    }, 400);
+    saveTimers.set(itemId, t);
   }
 
   function pushUndo(itemId) {
@@ -543,9 +628,58 @@
     }
   }
 
+  function refreshCommentsUI(itemId) {
+    var cmts = getComments(itemId);
+    var anns = getAnns(itemId);
+    var total = cmts.length + anns.length;
+    elAnnCountBadge.textContent = String(total);
+    if (elCmtCount) elCmtCount.textContent = String(cmts.length);
+    if (!elCmtList) return;
+    elCmtList.innerHTML = '';
+    if (cmts.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'fp-ann-empty';
+      empty.textContent = 'No comments yet. Add one above to save with this photo.';
+      elCmtList.appendChild(empty);
+      return;
+    }
+    cmts.forEach(function (cmt, idx) {
+      var card = document.createElement('div');
+      card.className = 'fp-cmt-item';
+
+      var txt = document.createElement('div');
+      txt.className = 'fp-cmt-text';
+      txt.textContent = cmt.text;
+
+      var meta = document.createElement('div');
+      meta.className = 'fp-cmt-meta';
+      var ts = document.createElement('span');
+      ts.textContent = fmtShortTime(cmt.createdAt);
+
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'fp-ann-del';
+      del.title = 'Delete comment';
+      del.textContent = '✕';
+      del.addEventListener('click', function () {
+        cmts.splice(idx, 1);
+        refreshCommentsUI(itemId);
+        updateViewerChatTarget();
+        renderGalleryBadges();
+        saveItemComments(itemId);
+      });
+
+      meta.appendChild(ts);
+      meta.appendChild(del);
+      card.appendChild(txt);
+      card.appendChild(meta);
+      elCmtList.appendChild(card);
+    });
+  }
+
   function refreshAnnotationUI(itemId) {
     var list = getAnns(itemId);
-    elAnnCountBadge.textContent = String(list.length);
+    refreshCommentsUI(itemId);
     elAnnUndo.disabled = !(undoStacks.get(itemId) && undoStacks.get(itemId).length > 0);
     elAnnRedo.disabled = !(redoStacks.get(itemId) && redoStacks.get(itemId).length > 0);
 
@@ -583,6 +717,7 @@
           renderAnnotationSvg(itemId, null);
           refreshAnnotationUI(itemId);
           renderGalleryBadges();
+          saveItemComments(itemId);
         });
 
         head.appendChild(chip);
@@ -606,6 +741,7 @@
         note.maxLength = 1000;
         note.addEventListener('input', function () {
           ann.note = note.value;
+          scheduleSaveItemComments(itemId);
         });
 
         card.appendChild(head);
@@ -625,10 +761,12 @@
     }
     var item = visibleItems[activeIdx];
     var count = getAnns(item.itemId).length;
+    var cmtCount = getComments(item.itemId).length;
     var label = itemDisplayLabel(item, activeIdx);
-    elVChatTarget.textContent = count > 0
-      ? label + ' · ' + count + ' region' + (count === 1 ? '' : 's')
-      : label;
+    var parts = [label];
+    if (cmtCount > 0) parts.push(cmtCount + ' comment' + (cmtCount === 1 ? '' : 's'));
+    if (count > 0) parts.push(count + ' region' + (count === 1 ? '' : 's'));
+    elVChatTarget.textContent = parts.join(' · ');
   }
 
   function clientToNormalized(clientX, clientY) {
@@ -868,8 +1006,7 @@
 
     window.lmui.call('node', '/file-preview/sets/' + encodeURIComponent(setId) + '/handoff', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: prompt || '', items: payloadItems }),
+      body: { prompt: prompt || '', items: payloadItems },
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
         if (!r.ok || body.success === false) {
@@ -942,14 +1079,18 @@
       var wrap = cards[i].querySelector('.fp-thumb-wrap');
       if (!wrap) continue;
       var existing = wrap.querySelector('.fp-ann-dot');
-      var count = getAnns(id).length;
-      if (count > 0) {
+      var annCount = getAnns(id).length;
+      var cmtCount = getComments(id).length;
+      var badgeParts = [];
+      if (cmtCount > 0) badgeParts.push(cmtCount + ' cmt');
+      if (annCount > 0) badgeParts.push(annCount + ' ann');
+      if (badgeParts.length > 0) {
         if (!existing) {
           existing = document.createElement('span');
           existing.className = 'fp-ann-dot';
           wrap.appendChild(existing);
         }
-        existing.textContent = count + ' ann';
+        existing.textContent = badgeParts.join(' · ');
       } else if (existing) {
         existing.remove();
       }
@@ -1157,6 +1298,22 @@
       .then(function (set) {
         revokeAllBlobs();
         currentSet = set;
+        // Hydrate persisted comments & annotations from set.items
+        if (Array.isArray(set.items)) {
+          set.items.forEach(function (it) {
+            if (!it || !it.itemId) return;
+            if (Array.isArray(it.comments)) {
+              commentsByItem.set(it.itemId, it.comments.slice());
+            } else if (!commentsByItem.has(it.itemId)) {
+              commentsByItem.set(it.itemId, []);
+            }
+            if (Array.isArray(it.annotations)) {
+              annotationsByItem.set(it.itemId, cloneAnns(it.annotations));
+            } else if (!annotationsByItem.has(it.itemId)) {
+              annotationsByItem.set(it.itemId, []);
+            }
+          });
+        }
         elTitle.textContent = set.title || 'File Preview';
         elMeta.hidden = false;
         elMeta.textContent = set.count + ' item' + (set.count === 1 ? '' : 's');
@@ -1213,7 +1370,31 @@
   elAnnTogglePanel.addEventListener('click', function () {
     annPanelOpen = !annPanelOpen;
     elAnnPanel.hidden = !annPanelOpen;
+    if (annPanelOpen && activeIdx >= 0 && visibleItems[activeIdx]) {
+      refreshAnnotationUI(visibleItems[activeIdx].itemId);
+    }
   });
+
+  if (elCmtForm) {
+    elCmtForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (activeIdx < 0 || !visibleItems[activeIdx]) return;
+      var text = elCmtInput ? elCmtInput.value.trim() : '';
+      if (!text) return;
+      var itemId = visibleItems[activeIdx].itemId;
+      var cmts = getComments(itemId);
+      cmts.push({
+        id: 'cmt_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        text: text,
+        createdAt: new Date().toISOString(),
+      });
+      if (elCmtInput) elCmtInput.value = '';
+      refreshCommentsUI(itemId);
+      updateViewerChatTarget();
+      renderGalleryBadges();
+      saveItemComments(itemId);
+    });
+  }
 
   elAnnUndo.addEventListener('click', function () {
     if (activeIdx < 0) return;
@@ -1226,6 +1407,7 @@
     renderAnnotationSvg(itemId, null);
     refreshAnnotationUI(itemId);
     renderGalleryBadges();
+    saveItemComments(itemId);
   });
 
   elAnnRedo.addEventListener('click', function () {
@@ -1239,6 +1421,7 @@
     renderAnnotationSvg(itemId, null);
     refreshAnnotationUI(itemId);
     renderGalleryBadges();
+    saveItemComments(itemId);
   });
 
   elAnnClear.addEventListener('click', function () {
@@ -1251,6 +1434,7 @@
     renderAnnotationSvg(itemId, null);
     refreshAnnotationUI(itemId);
     renderGalleryBadges();
+    saveItemComments(itemId);
   });
 
   // In-image chat submit
@@ -1359,6 +1543,7 @@
           refreshAnnotationUI(itemId);
           renderGalleryBadges();
           if (!annPanelOpen) { annPanelOpen = true; elAnnPanel.hidden = false; }
+          saveItemComments(itemId);
           drawState = null;
         } else if (activeTool === 'rect') {
           drawState = { itemId: itemId, tool: 'rect', startPt: pt, draft: { index: nextIdx, kind: 'rect', bbox: [pt[0], pt[1], 0.001, 0.001] } };
@@ -1428,18 +1613,22 @@
       var st = drawState;
       drawState = null;
       var list = getAnns(st.itemId);
+      var changed = false;
       if (st.tool === 'rect' && st.draft.bbox[2] >= 0.01 && st.draft.bbox[3] >= 0.01) {
         pushUndo(st.itemId);
         list.push({ index: list.length + 1, kind: 'rect', bbox: st.draft.bbox.slice() });
+        changed = true;
         if (!annPanelOpen) { annPanelOpen = true; elAnnPanel.hidden = false; }
       } else if (st.tool === 'lasso' && st.points.length >= 3) {
         pushUndo(st.itemId);
         list.push({ index: list.length + 1, kind: 'lasso', points: st.points.slice() });
+        changed = true;
         if (!annPanelOpen) { annPanelOpen = true; elAnnPanel.hidden = false; }
       }
       renderAnnotationSvg(st.itemId, null);
       refreshAnnotationUI(st.itemId);
       renderGalleryBadges();
+      if (changed) saveItemComments(st.itemId);
       return;
     }
 

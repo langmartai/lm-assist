@@ -9,6 +9,7 @@
  *   - GET    /file-preview/sets/:setId               (UI pane granted, exact:true, GET)
  *   - GET    /file-preview/sets/:setId/items/:itemId (UI pane granted, exact:true, GET)
  *   - POST   /file-preview/sets/:setId/handoff       (UI pane granted, exact:true, POST)
+ *   - POST   /file-preview/sets/:setId/comments      (UI pane granted, exact:true, POST)
  *
  * Zero-leakage guarantees on pane-facing routes:
  *   - No original filenames, folder names, or absolute disk paths in JSON,
@@ -31,7 +32,13 @@ import {
   PreviewHandoffStore,
   getPreviewHandoffStore,
   type HandoffItemInput,
+  type RegionAnnotation,
 } from '../../file-preview/handoff';
+import {
+  saveFileComments,
+  type PhotoCommentInput,
+} from '../../file-preview/comments';
+import { sensitiveReadReason } from '../../file-transfer/fs-inspect';
 import { addressingFor, listReportableUis, rememberAddressing } from '../../ui-pages/manager';
 import { gatewayCall, readUiAddress } from '../../ui-pages/gateway-client';
 import { loadServicePorts } from '../../hub-client/hub-config';
@@ -127,7 +134,7 @@ function handlePublicError(e: unknown): { success: false; httpStatus: number; er
         error: { code: 'ITEM_UNAVAILABLE', message: 'Preview item unavailable' },
       };
     }
-    if (e.code === 'INVALID_ANNOTATION' || e.code === 'INVALID_ITEMS') {
+    if (e.code === 'INVALID_ANNOTATION' || e.code === 'INVALID_COMMENT' || e.code === 'INVALID_ITEMS') {
       return {
         success: false,
         httpStatus: 400,
@@ -270,9 +277,59 @@ export function createFilePreviewRoutes(_ctx: RouteContext, deps: FilePreviewRou
     },
     {
       method: 'POST',
+      pattern: /^\/file-preview\/sets\/(?<setId>[a-zA-Z0-9_-]+)\/comments$/,
+      handler: async (req: ParsedRequest) => {
+        try {
+          const store = getStore();
+          const set = store.getSet(req.params.setId);
+          if (!set) {
+            throw new FilePreviewError('SET_NOT_FOUND', 'Preview set not found or expired', 404);
+          }
+
+          const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+          const itemId = typeof b.itemId === 'string' ? b.itemId.trim() : '';
+          if (!itemId) {
+            throw new FilePreviewError('INVALID_ITEMS', 'itemId is required', 400);
+          }
+
+          const realPath = store.getItemRealPath(req.params.setId, itemId);
+          if (!realPath) {
+            throw new FilePreviewError('ITEM_UNAVAILABLE', 'Preview item unavailable', 404);
+          }
+
+          // Re-check secret gate before persisting against the whitelisted file
+          if (sensitiveReadReason(realPath)) {
+            throw new FilePreviewError('ITEM_UNAVAILABLE', 'Preview item unavailable', 403);
+          }
+
+          const hasComments = Object.prototype.hasOwnProperty.call(b, 'comments') && b.comments !== undefined;
+          const hasAnnotations = Object.prototype.hasOwnProperty.call(b, 'annotations') && b.annotations !== undefined;
+
+          const saved = saveFileComments(realPath, {
+            ...(hasComments ? { comments: b.comments as PhotoCommentInput[] } : {}),
+            ...(hasAnnotations ? { annotations: b.annotations as RegionAnnotation[] } : {}),
+          });
+
+          return {
+            success: true,
+            data: {
+              itemId,
+              comments: saved.comments,
+              annotations: saved.annotations,
+              updatedAt: saved.updatedAt,
+            },
+          };
+        } catch (e) {
+          return handlePublicError(e);
+        }
+      },
+    },
+    {
+      method: 'POST',
       pattern: /^\/file-preview\/sets\/(?<setId>[a-zA-Z0-9_-]+)\/handoff$/,
       handler: async (req: ParsedRequest) => {
         try {
+          const store = getStore();
           const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
           const prompt = typeof b.prompt === 'string' ? b.prompt : '';
           const items = Array.isArray(b.items) ? (b.items as HandoffItemInput[]) : [];
@@ -280,8 +337,28 @@ export function createFilePreviewRoutes(_ctx: RouteContext, deps: FilePreviewRou
 
           const result = getHandoffStore().createHandoff(
             { setId: req.params.setId, prompt, items, ttlSec },
-            getStore(),
+            store,
           );
+
+          // Persist any submitted annotations/comments (preserving existing values for omitted fields)
+          for (const entry of items) {
+            if (!entry || typeof entry.itemId !== 'string') continue;
+            const hasAnns = Array.isArray(entry.annotations) && entry.annotations.length > 0;
+            const hasComments = Array.isArray(entry.comments);
+            if (!hasAnns && !hasComments) continue;
+            const realPath = store.getItemRealPath(req.params.setId, entry.itemId.trim());
+            if (!realPath || sensitiveReadReason(realPath)) continue;
+            try {
+              saveFileComments(realPath, {
+                ...(hasAnns ? { annotations: entry.annotations } : {}),
+                ...(hasComments ? { comments: entry.comments } : {}),
+              });
+            } catch (persistErr) {
+              const msg = persistErr instanceof Error ? persistErr.message : String(persistErr);
+              console.warn(`[file-preview/routes] Failed to persist handoff notes: ${msg}`);
+            }
+          }
+
           return { success: true, data: result };
         } catch (e) {
           return handlePublicError(e);

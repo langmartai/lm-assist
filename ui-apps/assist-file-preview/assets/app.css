@@ -116,6 +116,7 @@ html, body {
   color: #fff;
   font-weight: 600;
 }
+.primary.sm { padding: 0.25rem 0.6rem; font-size: 0.74rem; }
 .primary:hover { filter: brightness(1.08); }
 .primary:disabled { opacity: 0.5; cursor: not-allowed; }
 
@@ -631,8 +632,8 @@ body.select-mode .fp-check {
 }
 
 .fp-ann-panel {
-  width: 280px;
-  flex: 0 0 280px;
+  width: 300px;
+  flex: 0 0 300px;
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -648,12 +649,110 @@ body.select-mode .fp-check {
   padding: 0.6rem 0.75rem;
   border-bottom: 1px solid var(--border);
   font-size: 0.84rem;
+  gap: 0.4rem;
+}
+
+.fp-save-pill {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  background: rgba(48, 209, 88, 0.14);
+  color: var(--ok);
+  border: 1px solid rgba(48, 209, 88, 0.35);
+}
+.fp-save-pill.saving {
+  background: rgba(255, 159, 10, 0.14);
+  color: var(--warn);
+  border-color: rgba(255, 159, 10, 0.35);
+}
+.fp-save-pill.error {
+  background: rgba(239, 107, 107, 0.14);
+  color: var(--danger);
+  border-color: rgba(239, 107, 107, 0.35);
+}
+
+.fp-panel-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.fp-panel-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.6rem 0.65rem;
+}
+.fp-panel-section + .fp-panel-section {
+  border-top: 1px solid var(--border);
+}
+
+.fp-panel-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.fp-cmt-form {
+  display: flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.fp-cmt-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.34rem 0.5rem;
+  font-size: 0.78rem;
+}
+.fp-cmt-form input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.fp-cmt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.fp-cmt-item {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.45rem 0.55rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.fp-cmt-text {
+  font-size: 0.8rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.fp-cmt-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.68rem;
+  color: var(--muted);
 }
 
 .fp-ann-list {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  padding: 0.6rem;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;

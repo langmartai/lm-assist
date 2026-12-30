@@ -5,7 +5,8 @@
   "grant": [
     { "service": "node", "pathPrefix": "/file-preview/sets/*", "verbs": ["GET"], "exact": true },
     { "service": "node", "pathPrefix": "/file-preview/sets/*/items/*", "verbs": ["GET"], "exact": true },
-    { "service": "node", "pathPrefix": "/file-preview/sets/*/handoff", "verbs": ["POST"], "exact": true }
+    { "service": "node", "pathPrefix": "/file-preview/sets/*/handoff", "verbs": ["POST"], "exact": true },
+    { "service": "node", "pathPrefix": "/file-preview/sets/*/comments", "verbs": ["POST"], "exact": true }
   ],
   "dev": {
     "port": 5601

@@ -120,6 +120,7 @@ test('preview_files schema exposes oneTimeAccess and entryTtlSec and buildFilePr
     { service: 'node', pathPrefix: `/file-preview/sets/${setId}`, verbs: ['GET'], exact: true },
     { service: 'node', pathPrefix: `/file-preview/sets/${setId}/items/*`, verbs: ['GET'], exact: true },
     { service: 'node', pathPrefix: `/file-preview/sets/${setId}/handoff`, verbs: ['POST'], exact: true },
+    { service: 'node', pathPrefix: `/file-preview/sets/${setId}/comments`, verbs: ['POST'], exact: true },
   ]);
   for (const r of rules) {
     assert.equal(r.exact, true);
