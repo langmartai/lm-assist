@@ -16,8 +16,31 @@
   .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.9rem 1rem;margin-bottom:1rem}
   .card h2{font-size:.75rem;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin:0 0 .6rem}
   .mono{font-family:ui-monospace,monospace;font-size:.78rem}
-  .pill{display:inline-block;border-radius:999px;padding:.05rem .5rem;font-size:.7rem;border:1px solid var(--line);margin-right:.25rem}
+  .pill{display:inline-block;border-radius:999px;padding:.05rem .5rem;font-size:.7rem;border:1px solid var(--line);margin-right:.25rem;margin-bottom:.15rem}
   .on{color:var(--green);border-color:#14532d}.off{color:var(--red);border-color:#7f1d1d}.amb{color:var(--amber);border-color:#78350f}
+  .pill.oauth{color:#93c5fd;border-color:#1d4ed8;background:rgba(59,130,246,.12)}
+  .pill.mte{color:#4ade80;border-color:#15803d;background:rgba(34,197,94,.12)}
+  .pill.ote{color:#fbbf24;border-color:#b45309;background:rgba(245,158,11,.12)}
+  .pill.lan{color:#22d3ee;border-color:#0e7490;background:rgba(34,211,238,.12)}
+  .pill.dim{color:var(--dim);border-color:var(--line)}
+  body.theme-light .pill.oauth{color:#1d4ed8;border-color:#93c5fd;background:#eff6ff}
+  body.theme-light .pill.mte{color:#15803d;border-color:#86efac;background:#f0fdf4}
+  body.theme-light .pill.ote{color:#b45309;border-color:#fcd34d;background:#fffbeb}
+  body.theme-light .pill.lan{color:#0e7490;border-color:#67e8f9;background:#ecfeff}
+  .session-banner{display:none;margin-bottom:.85rem;padding:.55rem .75rem;border-radius:8px;border:1px solid #78350f;background:rgba(245,158,11,.1);color:#fde68a;font-size:.76rem;line-height:1.45}
+  body.theme-light .session-banner{background:#fffbeb;border-color:#fcd34d;color:#92400e}
+  .session-banner.show{display:block}
+  tr.details-row td{background:var(--panel2);padding:.65rem .75rem;border-bottom:1px solid var(--line)}
+  .link-meta{display:flex;flex-wrap:wrap;gap:.5rem .9rem;font-family:ui-monospace,monospace;font-size:.71rem;color:var(--dim);margin-bottom:.55rem;padding-bottom:.45rem;border-bottom:1px dashed var(--line)}
+  .link-meta b{color:var(--txt)}
+  .link-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:.5rem}
+  .link-card{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:.5rem .6rem;font-size:.74rem}
+  .link-card-head{display:flex;align-items:center;justify-content:space-between;gap:.4rem;margin-bottom:.3rem}
+  .link-card-url{font-family:ui-monospace,monospace;font-size:.71rem;word-break:break-all;color:#60a5fa;display:block;margin:.2rem 0 .35rem}
+  .link-card-cmd{font-family:ui-monospace,monospace;font-size:.7rem;word-break:break-all;background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:.25rem .4rem;color:var(--txt);margin:.25rem 0 .35rem}
+  .link-card-note{color:var(--dim);font-size:.7rem;line-height:1.35}
+  button.active-btn{background:#2563eb;color:#fff}
+  body.theme-light button.active-btn{background:#2563eb;color:#fff}
   button{border:0;border-radius:6px;padding:.3rem .65rem;font-size:.75rem;cursor:pointer;background:#334155;color:var(--txt);margin:.12rem .18rem .12rem 0}
   button.warn{background:#7f1d1d;color:#fecaca}
   table{width:100%;border-collapse:collapse;font-size:.84rem}
@@ -65,7 +88,7 @@
 <body>
 <header>
   <h1>UI Pages Manager<span class="chip">assist-manage</span><span class="chip">scope: lm-assist</span><span class="chip">served from my machine</span></h1>
-  <div id="who"><span class="dot"></span><span id="who-name">…</span></div>
+  <div id="who"><span class="dot"></span><span id="who-name">…</span><span id="who-mode" class="pill" style="margin:0 0 0 .25rem">…</span></div>
 </header>
 <main>
   <aside>
@@ -77,6 +100,7 @@
   </aside>
   <section>
     <div class="card"><h2>UI pages on this node <button id="refresh" style="float:right">refresh</button></h2>
+      <div id="session-banner" class="session-banner"></div>
       <div id="list" class="sub">loading…</div>
     </div>
     <div class="card"><h2>Output</h2><div id="out">ready</div></div>
@@ -137,8 +161,29 @@
     return Math.floor(m / 60) + 'h ago';
   }
 
+  var sessionMode = 'oauth';
+  var hostInfo = null;
+  var expandedLinks = {};
+
   fetch('/auth/me', { credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (d) {
-    document.getElementById('who-name').textContent = (d.claims && (d.claims.name || d.claims.email)) || d.userId;
+    var modeEl = document.getElementById('who-mode');
+    var banner = document.getElementById('session-banner');
+    if (d && d.oneTimeEntry) {
+      sessionMode = 'no-oauth';
+      document.getElementById('who-name').textContent = 'No-OAuth Entry';
+      if (modeEl) { modeEl.textContent = 'No-OAuth (locked)'; modeEl.className = 'pill amb'; }
+      var dot = document.querySelector('#who .dot');
+      if (dot) dot.style.background = 'var(--amber)';
+      if (banner) {
+        banner.textContent = 'This tab is a no-OAuth entry session locked strictly to assist-manage. Sibling \u2197 links open standard OAuth URLs and require an active ui.langmart.ai sign-in (or mint a separate Multi-Time / One-Time link per page).';
+        banner.classList.add('show');
+      }
+      renderList(lastUis);
+    } else if (d) {
+      sessionMode = 'oauth';
+      document.getElementById('who-name').textContent = (d.claims && (d.claims.name || d.claims.email)) || d.userId || 'signed in';
+      if (modeEl) { modeEl.textContent = 'OAuth'; modeEl.className = 'pill on'; }
+    }
   }).catch(function () {});
 
   // The access panel: what THIS page may reach (its own declared grant, decoded live).
@@ -153,10 +198,109 @@
   }
 
   function paintHost(d) {
+    hostInfo = d || null;
     document.getElementById('host').innerHTML =
       'uiWebPort: <b>' + esc(d.uiWebPort == null ? 'not set' : d.uiWebPort) + '</b><br>' +
       'route: ' + (d.routeActive ? '<span class="pill on">active</span>' : '<span class="pill off">inactive</span>') + '<br>' +
+      'local LAN tier: ' + (d.localTierActive ? '<span class="pill lan">port ' + esc(d.localUiPort) + '</span>' : '<span class="pill dim">inactive</span>') + '<br>' +
       'apps dir:<br><span style="word-break:break-all">' + esc(d.uiAppsDir || '') + '</span>';
+  }
+
+  function accessModesFor(u) {
+    var enabled = u.enabled !== false;
+    var scope = String(u.scope || '');
+    var noOAuth = enabled && scope === 'lm-assist';
+    var localServing = !!(u.local && u.local.serving);
+    var lanPort = hostInfo && hostInfo.localUiPort ? hostInfo.localUiPort : null;
+    var lan = localServing && !!(hostInfo && hostInfo.localTierActive && lanPort);
+    return {
+      oauth: enabled && !!u.url,
+      multiNoAuth: noOAuth,
+      oneTime: noOAuth,
+      lan: lan,
+      lanPort: lanPort,
+      localServing: localServing,
+      scope: scope,
+      enabled: enabled,
+    };
+  }
+
+  function copyText(text, btn) {
+    function done() {
+      say('Copied: ' + text);
+      if (btn) {
+        var prev = btn.textContent;
+        btn.textContent = 'copied';
+        setTimeout(function () { btn.textContent = prev; }, 1200);
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () { say(text); });
+    } else {
+      say(text);
+    }
+  }
+
+  function detailsRow(u) {
+    var m = accessModesFor(u);
+    var oauthUrl = u.url || '';
+    var multiCmd = 'ui_multi_time_url({ uiId: "' + u.uiId + '" })';
+    var oneCmd = 'ui_one_time_url({ uiId: "' + u.uiId + '" })';
+    var lanCmd = 'ui_local_url({ uiId: "' + u.uiId + '" })';
+    var meta =
+      '<span>uiKey: <b>' + esc(u.uiKey || '—') + '</b></span>' +
+      '<span>scope: <b>' + esc(u.scope || '—') + '</b></span>' +
+      '<span>access: <b>' + esc(u.access || 'owner') + '</b></span>' +
+      '<span>source: <b>' + esc(u.source || 'worker') + '</b></span>' +
+      (u.local && u.local.port ? '<span>local port: <b>' + esc(u.local.port) + '</b></span>' : '') +
+      (u.local && u.local.dir ? '<span>repo: <b>' + esc(u.local.dir) + '</b></span>' : '');
+
+    var oauthCard =
+      '<div class="link-card">' +
+        '<div class="link-card-head"><b>OAuth (Owner)</b><span class="pill ' + (m.oauth ? 'oauth' : 'off') + '">' + (m.oauth ? 'available' : 'disabled') + '</span></div>' +
+        (oauthUrl
+          ? '<a class="link-card-url" href="' + esc(oauthUrl) + '" target="_blank" rel="noopener">' + esc(oauthUrl) + '</a>' +
+            '<button data-copy="' + esc(oauthUrl) + '">copy url</button>'
+          : '<div class="link-card-note">No public URL returned by gateway.</div>') +
+        '<div class="link-card-note">' +
+          (sessionMode === 'no-oauth'
+            ? 'Requires an active ui.langmart.ai OAuth session (not inherited from this no-OAuth tab).'
+            : 'Uses your ui.langmart.ai OAuth session; hands off a host-only cookie for this UI origin.') +
+          (!m.localServing ? ' Warning: no local server serving this UI on this node.' : '') +
+        '</div>' +
+      '</div>';
+
+    var multiCard =
+      '<div class="link-card">' +
+        '<div class="link-card-head"><b>Multi-Time No-Auth (mte_)</b><span class="pill ' + (m.multiNoAuth ? 'mte' : 'dim') + '">' + (m.multiNoAuth ? 'default no-auth' : 'unavailable') + '</span></div>' +
+        (m.multiNoAuth
+          ? '<div class="link-card-cmd">' + esc(multiCmd) + '</div>' +
+            '<button data-copy="' + esc(multiCmd) + '">copy mint call</button>' +
+            '<div class="link-card-note">Reusable no-OAuth internet entry link (default 10 uses, 30m entry TTL, 30m session, revocable, locked to scope lm-assist). Minted via MCP/Core only.</div>'
+          : '<div class="link-card-note">Unavailable: ' + (!m.enabled ? 'UI is disabled.' : 'no-OAuth entry links only allow scope "lm-assist" (this UI uses "' + esc(m.scope) + '").') + '</div>') +
+      '</div>';
+
+    var oneCard =
+      '<div class="link-card">' +
+        '<div class="link-card-head"><b>One-Time No-Auth (ote_)</b><span class="pill ' + (m.oneTime ? 'ote' : 'dim') + '">' + (m.oneTime ? 'single-use' : 'unavailable') + '</span></div>' +
+        (m.oneTime
+          ? '<div class="link-card-cmd">' + esc(oneCmd) + '</div>' +
+            '<button data-copy="' + esc(oneCmd) + '">copy mint call</button>' +
+            '<div class="link-card-note">Single-use no-OAuth internet entry link (1 use, 5m entry TTL, 30m session, atomic burn on first click). Minted via MCP/Core only.</div>'
+          : '<div class="link-card-note">Unavailable: ' + (!m.enabled ? 'UI is disabled.' : 'restricted to scope "lm-assist" (this UI uses "' + esc(m.scope) + '").') + '</div>') +
+      '</div>';
+
+    var lanCard =
+      '<div class="link-card">' +
+        '<div class="link-card-head"><b>LAN Local (lt=)</b><span class="pill ' + (m.lan ? 'lan' : 'dim') + '">' + (m.lan ? 'port ' + esc(m.lanPort) : 'unavailable') + '</span></div>' +
+        (m.lan
+          ? '<div class="link-card-cmd">' + esc(lanCmd) + '</div>' +
+            '<button data-copy="' + esc(lanCmd) + '">copy mint call</button>' +
+            '<div class="link-card-note">Direct LAN URL on port ' + esc(m.lanPort) + ' (reusable 10m TTL, zero OAuth/hub dependency). Minted via MCP/Core only.</div>'
+          : '<div class="link-card-note">Unavailable: ' + (!u.local ? 'no local server on this node.' : !m.localServing ? 'local server is not serving.' : 'local LAN tier is inactive on this node.') + '</div>') +
+      '</div>';
+
+    return '<tr class="details-row"><td colspan="5"><div class="link-meta">' + meta + '</div><div class="link-grid">' + oauthCard + multiCard + oneCard + lanCard + '</div></td></tr>';
   }
 
   function row(u) {
@@ -171,7 +315,17 @@
       : (u.local && u.local.autoStart === false ? '<span class="pill off">autostart off</span>' : (u.local ? '<span class="pill on">autostart</span>' : ''));
     var en = u.enabled === false ? '<span class="pill off">disabled</span>' : '<span class="pill on">enabled</span>';
     var repo = u.local && u.local.dir ? '<span class="sub">repo: ' + esc(u.local.dir) + '</span>' : '';
+    var m = accessModesFor(u);
+    var modePills =
+      '<span class="pill ' + (m.oauth ? 'oauth' : 'off') + '" title="Owner OAuth via ui.langmart.ai">OAuth</span>' +
+      (m.multiNoAuth
+        ? '<span class="pill mte" title="Reusable no-OAuth internet entry link (mte_, default)">Multi No-Auth</span>' +
+          '<span class="pill ote" title="Single-use no-OAuth internet entry link (ote_)">One-Time</span>'
+        : '<span class="pill dim" title="No-OAuth entry links only support lm-assist scope">OAuth only</span>') +
+      (m.lan ? '<span class="pill lan" title="Reusable 10m LAN local-tier link (lt=)">LAN</span>' : '');
+    var isOpen = !!expandedLinks[u.uiId];
     var btns =
+      '<button class="' + (isOpen ? 'active-btn' : '') + '" data-a="links" data-id="' + esc(u.uiId) + '">' + (isOpen ? 'hide links' : 'links') + '</button>' +
       (u.managed ? '<span class="pill">managed (file)</span>'
         : '<button data-a="enable" data-id="' + esc(u.uiId) + '" data-v="' + (u.enabled === false) + '">' + (u.enabled === false ? 'enable' : 'disable') + '</button>') +
       (u.local && !hosted ? '<button data-a="ctl" data-id="' + esc(u.uiId) + '" data-v="' + (u.local.alive ? 'stop' : 'start') + '">' + (u.local.alive ? 'stop' : 'start') + '</button>' +
@@ -179,7 +333,9 @@
       '<button data-a="grants" data-id="' + esc(u.uiId) + '">grants</button>' +
       (u.managed ? '' : '<button class="warn" data-a="unreg" data-id="' + esc(u.uiId) + '">unregister</button>');
     return '<tr><td><b>' + esc(u.name || u.uiId) + '</b><br><a style="color:#60a5fa" href="' + esc(u.url || '#') + '" target="_blank" rel="noopener" class="mono">' + esc(u.uiId) + ' &#8599;</a>' + repo + '</td>' +
-      '<td>' + en + st + auto + '</td><td class="mono">' + esc(u.scope || '') + '</td><td>' + btns + '</td></tr>';
+      '<td>' + modePills + '</td>' +
+      '<td>' + en + st + auto + '</td><td class="mono">' + esc(u.scope || '') + '</td><td>' + btns + '</td></tr>' +
+      (isOpen ? detailsRow(u) : '');
   }
 
   var GROUP_DEFS = [
@@ -269,11 +425,12 @@
           '<span class="group-desc">' + esc(g.desc) + '</span>' +
           '<span class="group-cnt">' + items.length + '</span>' +
         '</div>' +
-        '<table><tr><th>UI</th><th>State</th><th>Scope</th><th>Actions</th></tr>' + items.map(row).join('') + '</table>' +
+        '<table><tr><th>UI</th><th>Access Modes</th><th>State</th><th>Scope</th><th>Actions</th></tr>' + items.map(row).join('') + '</table>' +
       '</div>';
     }).join('');
 
     el.innerHTML = tabs + sections;
+    reportHeight();
   }
 
   function load() {
@@ -288,6 +445,11 @@
   }
 
   document.addEventListener('click', function (e) {
+    var copyBtn = e.target.closest ? e.target.closest('[data-copy]') : null;
+    if (copyBtn && copyBtn.dataset && copyBtn.dataset.copy) {
+      copyText(copyBtn.dataset.copy, copyBtn);
+      return;
+    }
     var tab = e.target.closest ? e.target.closest('[data-group]') : null;
     if (tab && tab.dataset && tab.dataset.group) {
       activeGroup = tab.dataset.group;
@@ -297,7 +459,11 @@
     var t = e.target;
     if (!t.dataset || !t.dataset.a) return;
     var id = t.dataset.id;
-    if (t.dataset.a === 'enable') {
+    if (t.dataset.a === 'links') {
+      if (expandedLinks[id]) delete expandedLinks[id];
+      else expandedLinks[id] = true;
+      renderList(lastUis);
+    } else if (t.dataset.a === 'enable') {
       api('node', '/ui-pages/enable', { method: 'POST', body: { uiId: id, enabled: t.dataset.v === 'true' } })
         .then(function (r) { say('HTTP ' + r.status + ' ' + JSON.stringify(r.body)); load(); });
     } else if (t.dataset.a === 'ctl') {
