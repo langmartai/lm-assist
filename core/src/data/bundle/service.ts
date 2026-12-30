@@ -254,6 +254,9 @@ function defaultInvalidate(ids: string[]): void {
   if (touched.has('assist-content-registry')) {
     try { (require('../../mcp-server/registry/content-live') as typeof import('../../mcp-server/registry/content-live')).invalidateContentOverlayCache(); } catch { /* not loaded in this process */ }
   }
+  if (touched.has('gemini-content-registry')) {
+    try { (require('../../mcp-server/registry/gemini-content-live') as typeof import('../../mcp-server/registry/gemini-content-live')).invalidateGeminiContentOverlayCache(); } catch { /* not loaded in this process */ }
+  }
   // node-profiles, missions, mission-views and the workflow stores read the data service on
   // every call (no record cache). Their `ensured` flags only guard a create-if-absent that an
   // import never invalidates: import creates, it never drops.

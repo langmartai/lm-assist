@@ -9,7 +9,7 @@
 
 import { maxResultBytes } from '../result-cap';
 import { fleetIdentity } from '../fleet-identity';
-import type { BootstrapProfileView } from './guide';
+import type { BootstrapProfileView, ContentLookup } from './guide';
 import type { EffectiveProfile } from '../registry/profiles';
 
 const SEP = '\n\n---\n\n';
@@ -309,25 +309,44 @@ gemini_task_report({ "id": "<gt_id>", "ownerToken": "<gtk_token>", "status": "ru
 gemini_task_report({ "id": "<gt_id>", "ownerToken": "<gtk_token>", "status": "completed", "progressPct": 100, "summary": "Done and verified", "handoff": "POST /foo ready", "commits": ["abc1234"], "filesChanged": ["src/foo.ts"] })
 \`\`\``,
 
-  'cross-node': `# Guide: single-node vs cross-node
-MODEL: each host behind this connector is a node (\`list_nodes\` → \`hostId\`, \`hostname\`, \`platform\`, \`online\`). Every tool accepts optional \`node=<hostId|hostname>\`.
-- Omit \`node\` → runs on the default host.
-- Pass \`node=<hostId|hostname>\` → hub routes the call to that worker and returns the result.
-- Per-node data keys: \`data_request_access(node=B, ...)\` mints a key valid ONLY on node B (else \`KEY_WRONG_NODE\`).
-- Local-only dataset management (create/drop/keys/sync/admin, raw SQL) runs on the host itself, not over a remote connector.
-- Synced datasets replicate across nodes (last-write-wins).`,
+  'cross-node': `# Guide: single-node vs cross-node (READ THIS for multi-machine)
+MODEL: each host behind this connector is a "node". \`list_nodes\` → \`hostId\`, \`hostname\`, \`platform\`, \`online\`, and which is DEFAULT. EVERY tool takes an optional \`node\` (\`hostId\` or \`hostname\`).
 
-  connectors: `# Guide: connectors — fleet vs profile
-Each lm-assist hub is one fleet; \`list_nodes\` is the authoritative membership for this fleet.
-Connectors on the same hub with different profiles (…/mcp/<profile>) share the exact same nodes and state — an error on one recurs on another. Switch profiles only to access a tool this profile hides.
-Before any node-scoped write, confirm the target appears in \`list_nodes\`.`,
+SINGLE-NODE (default): call a tool with NO \`node\` → it runs on the default (most-recently-connected) host. Don't pass \`node\` unless the user means another machine.
 
-  'access-paths': `# Guide: access-paths — pick best, fail over, revisit
-1. Local shell / file tools when already running on the target host.
-2. Direct SSH host→host (check \`machine_access\` first; wrap Linux commands in \`bash -lc "..."\`).
-3. Node-targeted lm-assist tools (\`fs_*\`, \`elevated_exec\`, \`windows_terminal_launch\`, \`terminal_*\`, \`data_*\`, \`vm_*\`, \`container_*\` with \`node=<target>\`).
-4. Desktop GUI (\`desktop_*\`) for windowed apps / visual verification.
-When a path errors or a node disappears from \`list_nodes\`, try another path (e.g. ping/SSH) and revisit the original path later — down once does not mean down forever.`,
+CROSS-NODE: pass \`node=<hostId|hostname>\` and the hub ROUTES the whole call to that worker (the worker runs it locally) and relays the result back. Works for all data-plane ops: \`shell_exec\`, \`fs_*\`, \`git_*\`, \`antigravity_*\`, \`gemini_task_*\`, \`gemini_web_*\`, \`colab_*\`, \`github_*\`, \`data_get/query/search/put/delete\`, \`terminal_*\`, \`windows_terminal_launch\`, \`elevated_*\`, \`desktop_*\`, \`container_*\`, \`vm_*\`, \`transfer_*\`, \`open_port_forward\`. "my server" / "the other machine" / "node X" → \`list_nodes\` FIRST, then pass its \`hostId\`.
+
+LOCAL-ONLY (NOT reachable cross-node over a cloud connector): dataset MANAGEMENT — \`data_create_dataset\`, \`data_drop_dataset\`, \`data_keys\`, \`data_revoke_key\`, \`data_sync\`, \`data_sync_status\`, \`data_admin\` — and raw SQL. \`data_catalog(node=...)\` → \`you.canManage\` tells you whether you're local there. Driving a Windows desktop/terminal also requires that host's Core in interactive Session 1.
+
+ACCESS KEYS ARE PER-NODE: a data access key is valid ONLY on the node that issued it. To read data on node B: \`data_request_access(node=B, ...)\` → use that key with \`node=B\`. A node-A key used on node B → \`KEY_WRONG_NODE\`.
+
+CROSS-NODE DATA SYNC: a dataset with visibility \`synced\` (+ \`syncMode\` full/partial) REPLICATES between hosts (version + last-write-wins). \`cross-node-readable\` lets a cloud caller read it on any node (with a key). Write on A → it appears on B after sync; OR read A's data directly with \`node=A\`.
+
+MULTIPLE lm-assist connectors? Each HUB = a SEPARATE FLEET: a connector's \`list_nodes\` is its membership and nodes do NOT cross hubs. Connectors on the SAME hub with different profiles (\`…/mcp/<profile>\`) are ONE fleet with different tool lists — not a failover. See guide("connectors").`,
+
+  connectors: `# Guide: connectors — which fleet THIS connector serves (fleet vs profile)
+Each lm-assist HUB = ONE fleet. \`list_nodes\` is the authoritative membership for THIS fleet.
+- **Different HUB = different FLEET:** e.g. PRODUCTION (\`*.langmart.ai\`) and DEVELOPMENT (\`*.xeenhub.com\`) are independent with no shared state; a hostname may exist in both, and you cannot reach one fleet's nodes from the other.
+- **Different PROFILE on the SAME hub (\`…/mcp/<profile>\`) = SAME fleet:** same nodes and state, different advertised tool list. It is NOT a failover — an error here recurs there; switch profiles only for a tool this profile hides.
+RULE: a node-targeted tool routes to THIS fleet. Before a node-scoped WRITE (\`cluster_assign\`, \`shell_exec\` on a node, \`terminal_send\`, \`transfer_send_file\`, \`vm_create\`, \`container_run\`), confirm the target appears in this \`list_nodes\`. A \`BAD_NODE\` / "no online node matches" error means the node is offline or not in this fleet. Cluster ops (\`cluster_assign\` / \`cluster_list\` / \`cluster_unassign\`) only affect THIS fleet. The FLEET / CONNECTOR IDENTITY block above names this connector's hub, node, and cluster.`,
+
+  'access-paths': `# Guide: access-paths — MANY ways reach the SAME resource; pick best, fail over, revisit
+A target (a file, command, or service on a host) is usually reachable by SEVERAL paths at once. Pick the best, fall back when one is down, and REVISIT a failed path later — it may have recovered. Different paths are transports, not different data.
+
+PATHS TO ONE TARGET (most-direct → least):
+1. LOCAL tools on-target — if already running on the target host: local shell + file tools. Fewest hops, lowest latency.
+2. Direct SSH host→host — target reachable by \`ssh\` from a node you control (check \`machine_access\` first; wrap Linux commands in \`bash -lc "..."\`). One hop, full shell.
+3. lm-assist connector, node-targeted — \`shell_exec\`, \`fs_*\`, \`git_*\`, \`elevated_exec\`, \`terminal_*\`, \`data_*\`, \`vm_*\`, \`container_*\` with \`node=<target>\`. Cross-host WITHOUT ssh (hub→worker, worker runs locally). Use when you have no direct SSH path or want structured/audited tools.
+4. Interactive terminal / desktop GUI — \`terminal_*\`, \`windows_terminal_launch\`, \`desktop_*\` for interactive TUI, windowed apps, or Session-1 GUI verification.
+
+CHOOSE, in order: (a) can it actually reach the target right now? (b) fewest hops / lowest latency, (c) least privilege needed, (d) most reliable / least side-effecting. Match the tool to the job (structured read vs raw shell vs interactive GUI).
+
+FAILOVER + CIRCUIT-BREAKER:
+- When a path ERRORS or is UNAVAILABLE (\`BAD_NODE\` / node absent from \`list_nodes\`; ssh refused/timeout; unreachable), treat THAT path as temporarily down for that target and try the NEXT best path. One path failing is never a reason to give up.
+- Keep work moving over the alternative, and REVISIT the down path later — re-check cheaply (\`list_nodes\`, quick probe) rather than permanently blacklisting it. Fall FORWARD to the best path once it recovers.
+- WORKED EXAMPLE: a node vanished from \`list_nodes\` and node-targeted calls failed (path 3 down), while the host answered ping and ssh:22 throughout (path 2 up). One \`ssh <host> 'bash -lc "lm-assist start"'\` (the \`bash -lc\` wrap is required — guide("machine-access")) restored path 3, and work moved back onto it. **A node absent from \`list_nodes\` is a DOWN PATH, not a dead machine** — see guide("nodes").
+
+AVAILABILITY SIGNALS: \`list_nodes\` (online right now), the per-result origin footer \`⟦lm-assist@hub · node · cluster⟧\`, and explicit errors (\`BAD_NODE\`, ssh exit codes, timeouts).`,
 
   github: `# Guide: GitHub (multi-account)
 - \`github_query\`: \`action\` = \`auth/status\` | \`accounts/list\` | \`whoami\` | \`repo/get\` | \`repo/list\` | \`pr/list\`.
@@ -337,19 +356,24 @@ When a path errors or a node disappears from \`list_nodes\`, try another path (e
 - Confirm destructive or public side effects (closing PRs, deleting branches, pushing to \`main\` if not requested).`,
 
   files: `# Guide: files, transfer & port-forward
-- \`fs_drives\` / \`fs_list({path, pattern?, regex?})\` / \`fs_stat({path})\` / \`fs_read({path, offset?, maxBytes?})\` — read-only inspection (pass \`peerGatewayId\` for peer inspection). \`fs_read\` refuses credential/secret paths.
-- \`transfer_send_file({peerGatewayId, localPath, remotePath, wait?})\` — cross-node push with sha256 verification and resume.
-- \`transfer_status\` / \`transfer_queue\` / \`transfer_stats\` / \`transfer_cancel\` / \`transfer_list_remote\`.
-- \`open_port_forward({targetGatewayId, targetPort, localPort?})\` / \`list_port_forwards\` / \`port_forward_stats\` / \`close_port_forward({forwardId})\`.`,
+- \`fs_drives\` / \`fs_list({path, pattern?, regex?})\` / \`fs_stat({path})\` / \`fs_read({path, offset?, maxBytes?})\` — browse and read a host's filesystem (pass \`peerGatewayId\` for peer inspection or \`node=\` to target another host).
+- \`transfer_send_file({peerGatewayId, localPath, remotePath, wait?})\` — move a file or directory BETWEEN hosts through a durable job manager (survives peer drops + Core restarts, auto-retries, large single files resume, sha256-verified). Returns a \`jobId\` immediately (default) or blocks with \`wait:true\`.
+- \`transfer_status({jobId})\` / \`transfer_cancel({jobId})\` / \`transfer_queue\` / \`transfer_list_remote\` / \`transfer_stats\` — inspect, monitor live byte-level progress, or cancel jobs.
+- \`open_port_forward({targetGatewayId, targetPort, localPort?})\` / \`list_port_forwards\` / \`port_forward_stats\` / \`close_port_forward({forwardId})\` — node-to-node TCP tunnel (direct LAN when same-cluster, automatic hub relay fallback).
+GOTCHA: \`fs_read\` REFUSES credential/secret paths (\`.ssh\`, \`.aws\`, \`.env\`, tokens/keys, lm-assist keys) by design.`,
 
   terminals: `# Guide: generic terminals
-Generic terminal tools only (no Claude Code terminal controllers):
+Generic terminal tools only:
 - \`terminal_list\` — list tmux sessions (Linux/macOS).
 - \`terminal_capture({name})\` — read visible buffer (read-only).
-- \`terminal_send({name, text?, keys?, enter?})\` — type text (multiline = bracketed paste), press named keys, optionally press Enter last (\`enter:true\`).
+- \`terminal_send({name, text?, keys?, enter?})\` — type text (multiline = bracketed paste), press named keys (\`Escape\`, \`Up\`, \`Down\`, \`Tab\`, \`Enter\`), optionally press Enter last (\`enter:true\`).
 - \`terminal_open_tab({command, cwd?, title?, kind?, sshTarget?, tmuxSession?})\` — open a terminal (\`cwd\` is allowlist-gated).
 - \`windows_terminal_launch({command, cwd?, mode?})\` — launch any command in Windows Terminal (Windows hosts, NOT \`cwd\`-gated).
-Send ONE key per call when navigating TUI menus and \`terminal_capture\` between calls to verify.`,
+
+🔴 DRIVING A TUI MENU/MODAL: ONE KEY PER CALL, VERIFYING BETWEEN. Never combine navigation and confirmation (e.g. \`keys:["Down","Enter"]\`) in one call — a missed arrow confirms the wrong default option and mutates real config. Pattern: send the arrow → \`terminal_capture\` to confirm selection moved → only then send \`Enter\`.
+A session sitting on a modal is FROZEN, not working: call \`terminal_capture\` twice — a byte-identical screen means it is waiting or wedged.
+CROSS-NODE: pass \`node=B\` to open/capture/drive a terminal on host B.
+GOTCHA: driving a Windows terminal requires that host's Core in interactive Session 1.`,
 
   elevated: `# Guide: Windows elevated worker
 Avoids per-command UAC prompts on enrolled Windows hosts:
@@ -359,14 +383,35 @@ Avoids per-command UAC prompts on enrolled Windows hosts:
 - \`elevated_revoke\` — stop worker and remove task.`,
 
   desktop: `# Guide: desktop GUI control (Linux X11 / Windows)
-1. \`desktop_status\` — call first (ready?, platform, display size, active window, warnings).
-2. \`desktop_windows\` — list open windows with ids, titles, geometry, state.
-3. \`desktop_screenshot\` — full overview or zoom \`region:[x1,y1,x2,y2]\` at native resolution (returns image→desktop pixel mapping).
-4. \`desktop_window\` — \`activate\` | \`close\` | \`minimize\` | \`maximize\` | \`restore\` | \`move\` | \`resize\`.
-5. \`desktop_input\` — clicks, drag, move, scroll, type, key combos (\`ctrl+v\`, \`Return\`, \`alt+Tab\`), optional \`screenshot_after_ms\`.
-6. \`desktop_clipboard({mode:"set"|"get", text?})\` — prefer \`set\` + \`ctrl+v\` for long or exact text.
-7. \`desktop_process\`, \`desktop_wait_for\`, \`desktop_find_text\`, \`desktop_click_text\` (OCR label click; auto language).
-Notes: Linux needs X11 (Wayland refused); Windows needs Core in interactive Session 1. Never click blind — screenshot, locate, act, verify.`,
+Full desktop control on any node with a real graphical session — SEE what is on screen, READ it (screenshot, zoom to read small text), and ACT (mouse/keyboard/windows). ONE platform-agnostic tool set works identically on Linux (X11) and Windows — coordinates are physical desktop pixels everywhere.
+
+TOOLS:
+- \`desktop_status\` — CALL FIRST. Returns \`platform\` (\`linux-x11\` | \`windows\`), \`ready\`, display size, active window, cursor, and warnings. If \`ready:false\`, the reason names what to fix (no display / Wayland / Windows Session 0).
+- \`desktop_windows\` — every open window: \`id\`, \`title\`, \`app\`, \`pid\`, \`geometry\`, \`state\` (\`active\`/\`minimized\`/\`maximized\`/\`normal\`).
+- \`desktop_screenshot\` — full-screen overview (no args) or zoom \`region:[x1,y1,x2,y2]\` at NATIVE resolution to read small text. Returns an image PLUS the authoritative \`image→desktop\` pixel mapping line. Optional \`window\`, \`max_px\`, \`format\`.
+- \`desktop_window\` — \`activate\` | \`close\` (polite, never process kill) | \`minimize\` | \`maximize\` | \`restore\` | \`move\` (\`x,y\`) | \`resize\` (\`width,height\`). Re-queries after and reports \`VERIFIED\` vs \`UNVERIFIED\` honestly.
+- \`desktop_input\` — \`left_click\` / \`right_click\` / \`middle_click\` / \`double_click\` / \`triple_click\` / \`left_click_drag\` / \`mouse_move\` / \`scroll\` / \`type\` / \`key\` / \`hold_key\` / \`cursor_position\`. Clicks/move/scroll take desktop pixel \`coordinate:[x,y]\`; \`key\` takes combos (\`"ctrl+s"\`, \`"Return"\`, \`"alt+Tab"\`, \`"super"\`). Pass \`screenshot_after_ms\` to verify the action landed in one call.
+- \`desktop_clipboard({mode:"set"|"get", text?})\` — prefer \`set\` + \`ctrl+v\` over \`type\` for long or exact text.
+- \`desktop_process\` — list running processes (\`pid, name, cpu%, memory, user\`), heaviest first (read-only).
+- \`desktop_wait_for\` — block until a matching window title/app (optional state) appears, or timeout. Use after launching an app instead of blind sleeps.
+- \`desktop_find_text\` / \`desktop_click_text\` — OCR label click without pixel-hunting (re-OCRs fresh before clicking; \`lang\` defaults to \`"auto"\` and auto-installs tesseract language packs as needed; \`match:"exact"\` for whole-line match). Fall back to screenshot + coordinates for unlabeled icons.
+
+THE READ→ACT LOOP: \`desktop_status\` (ready?) → \`desktop_screenshot\` (overview, zoom \`region\` if text is small) → \`desktop_input\` / \`desktop_click_text\` with \`screenshot_after_ms\` → verify from the returned image. Switch apps deterministically with \`desktop_window({action:"activate", id})\`. Never click blind.
+
+PLATFORM NOTES + SAFETY:
+- Linux needs X11 (Wayland is refused with \`DESKTOP_UNSUPPORTED\`); Windows needs Core in interactive Session 1 (else \`WINDOWS_SESSION0\`).
+- Coordinates are PHYSICAL desktop pixels, top-left origin (Windows multi-monitor virtual screens can have negative origins). Always trust the screenshot's mapping line over guessing.
+- 🔴 The desktop is SHARED with the human operator and browser CDP sessions (\`desktop_status.warnings\` names them). Synthesized input steals focus and moves the real cursor — coordinate before clicking.
+
+FLOW
+\`\`\`mermaid
+flowchart LR
+  S["desktop_status (ready? platform?)"] --> W["desktop_windows / desktop_screenshot (SEE)"]
+  W -->|"small text?"| Z["desktop_screenshot region=[…] (ZOOM native-res)"]
+  W & Z --> A["desktop_input / desktop_click_text (+screenshot_after_ms)"]
+  A --> V["verify from returned image"]
+  S -.->|"another machine"| N["same tools + node=<host> (Linux or Windows)"]
+\`\`\``,
 
   container: `# Guide: Docker containers
 - \`container_status({name?, images?})\` — daemon doctor + inventory.
@@ -376,12 +421,36 @@ Notes: Linux needs X11 (Wayland refused); Windows needs Core in interactive Sess
 - \`container_delete({name, force?, remove_image?})\` — irreversible (admin).`,
 
   vm: `# Guide: virtual machines (Hyper-V on Windows / KVM on Linux)
-- \`vm_status({name?})\` — doctor + inventory (call first; check \`available\`, \`privilege\`, \`storageFreeGB\`).
-- \`vm_create({name, cpus?, memory_mb?, disk_gb?, iso_path?, network?, generation?, storage_path?, notes?})\` — thin disk under \`storageRoot/<name>/\`, tagged managed. Keep nested test guests small.
-- \`vm_power({name, action:"start"|"stop", force?, timeout_sec?})\` — \`force:true\` for OS-less guests.
-- \`vm_snapshot({name, action:"list"|"create"|"restore"|"delete", snapshot?, force?})\`.
-- \`vm_delete({name, delete_disks?, force?})\` — removes disks under \`storageRoot\` only (admin, irreversible).
-KVM uses \`qemu:///system\`. Strict name/path charsets guard privileged execution.`,
+Create, power, snapshot, and delete VMs on any fleet node through ONE contract. Windows uses Hyper-V; Linux uses KVM/libvirt (\`virsh\` + \`qemu-img\`), returning the same \`VmInfo\` shape. (For containers, use \`container_*\`.)
+
+TOOLS:
+- \`vm_status({name?})\` — CALL FIRST. No name = doctor + light inventory (\`hypervisor\`, \`available\` + reason, \`version\`, \`privilege\`, \`storageRoot\`, \`storageFreeGB\`, \`defaultNetwork\`, \`{vms,total,truncated}\`). Pass \`name=<vm>\` for full detail (disks, IPs, snapshot count, uptime).
+- \`vm_create({name, cpus?, memory_mb?, disk_gb?, iso_path?, network?, generation?, storage_path?, notes?})\` — defaults 1 vCPU / 1024 MB / 10 GB THIN disk / gen 2, no ISO (boots to firmware), default NIC (\`network:null\` = no NIC). Disk lands under \`<storageRoot>/<name>/\`, tagged \`[lm-assist]\` managed. Duplicate name → \`VM_EXISTS\`.
+- \`vm_power({name, action:"start"|"stop", force?, timeout_sec?})\` — \`stop\` is graceful by default (needs guest ACPI; waits \`timeout_sec\`, default 30, else \`VM_TIMEOUT\`); pass \`force:true\` for hard power-off (REQUIRED for OS-less test guests). Idempotent.
+- \`vm_snapshot({name, action:"list"|"create"|"restore"|"delete", snapshot?, force?})\` — Hyper-V checkpoints / libvirt snapshots. \`create\` auto-names \`lm-<timestamp>\`. Non-managed VMs need \`force:true\` for restore/delete.
+- \`vm_delete({name, delete_disks?, force?})\` — power off → unregister → delete disks under \`storageRoot\` ONLY (external disks reported in \`keptDisks\`, never touched). Non-managed VMs require \`force:true\`. ADMIN, irreversible.
+
+CROSS-NODE + AVAILABILITY + PRIVILEGE:
+- Pass \`node=<hostId>\` to target a specific machine. Writes serialize per node behind a mutex (\`BUSY\` → retry shortly).
+- \`privilege\`: Windows \`direct\` or \`worker\` (elevated worker); Linux \`root\` / \`direct\` (libvirt group) / \`sudo\` (passwordless \`sudo -n\`).
+- 🔴 On Linux, \`direct\` proves VIRSH access only — filesystem helpers (\`mkdir\`/\`qemu-img\`/\`rm\` on root-owned storage) still use \`sudo -n\` (\`EACCES\` means \`sudo -n\` is unavailable, not that virsh is broken).
+- KVM always talks to \`qemu:///system\` (a bare non-root \`virsh\` uses \`qemu:///session\`, a different list).
+- 🔴 Fleet Linux nodes may themselves be VMs: check \`storageFreeGB\` and free RAM first, and keep nested test guests tiny (≤512 MB, ≤2 GB thin).
+- Security guard: VM/snapshot names must match \`[A-Za-z0-9._-]{1,64}\`; paths must be absolute with no quotes/backticks/\`$\`/newlines/\`..\`. Never pass \`force:true\` on an operator's unmanaged VM they did not name.
+
+FIELD GOTCHAS:
+- OS-less guests never answer graceful stop → use \`force:true\`.
+- \`ipAddresses\` require guest reporting (Hyper-V integration services or KVM DHCP lease); \`uptimeSec\` is Hyper-V only (\`null\` on libvirt).
+- A slow create can outlive the ~30s relay ACK while finishing server-side: re-read \`vm_status({name})\` BEFORE retrying (a blind retry answers \`VM_EXISTS\`).
+
+FLOW
+\`\`\`mermaid
+flowchart LR
+  S["vm_status (available? privilege? free space?)"] --> C["vm_create (tiny for tests)"]
+  C --> P["vm_power start"] --> D["vm_status name= (running? ips?)"]
+  D --> N["vm_snapshot create / list / restore / delete"]
+  N --> O["vm_power stop (force for OS-less)"] --> X["vm_delete (storageRoot disks only)"]
+\`\`\``,
 
   colab: `# Guide: Google Colab (CLI + multi-account Web CDP + SSH)
 - **CLI (Linux/macOS):** \`colab_query({action, ...})\` / \`colab_mutate({action, ...})\` — pass \`node=<linuxHost>\` when configured with \`google-colab-cli\`.
@@ -401,18 +470,61 @@ Each account gets its own persistent Chrome profile + CDP port (auto-allocated f
   • **Task mode (\`Nano Banana · generate_image\`):** \`Create image\` is NOT in the Task-mode Upload & tools menu. Omit \`tool\` (or if \`tool:"image"\` is passed, it is skipped cleanly) and send an image-generation prompt directly with \`mode:"task"\`; Gemini invokes \`Nano Banana · generate_image\` natively and renders the full-res \`blob:\` image in \`domMedia.imgs\`.
   • **Always pass \`savePath\` when downloading images:** \`gemini_web_query({action:"download", account, url, savePath:"C:\\\\path\\\\to\\\\out.png"})\` writes full-resolution bytes atomically to disk and returns compact metadata \`{ok, savedPath, bytes, contentType, width, height, sha256}\` (avoiding the 64 KB MCP base64 truncation ceiling). Accepts both \`blob:https://gemini.google.com/...\` from \`domMedia.imgs[].src\` and \`https://lh3.googleusercontent.com/gg/...=s0\` (redirected across \`lh3.google.com\` using CDP session cookies).`,
 
-  speaking: `# Guide: speaking & naming
-Tool handle IDs (\`bl_…\`, UUIDs, \`hostId\`s, \`c_…\`) are for tool arguments, not user-facing names.
-- Refer to sessions, backlog items, conversations, and hosts by their title/name and project/purpose.
-- In text an ID may accompany the name; when speaking (voice), never read bare IDs aloud.`,
+  speaking: `# Guide: speaking & naming — what the user's words mean, and how to name things back
+Two halves: (1) matching the user's vocabulary to the right store; (2) naming items clearly in replies.
 
-  data: `# Guide: data service (cache / vector / sql)
-1. \`data_catalog\` → datasets on the target node + allowed actions.
-2. Remote reads require a key: \`data_request_access({grants:[{dataset, actions:["read","query","search"]}], intent:"..."})\`. Keys are per-node.
-3. \`data_get({dataset, id, key, field?, grep?, lines?, offset?, limit?, view?})\` — type-aware summary; drill before pulling full records.
-4. \`data_query({dataset, query, limit?, offset?, key})\` / \`data_search({dataset, query, key})\`.
-5. \`data_put\` / \`data_delete\` — write/delete (write scope).
-6. Bundles: \`data_export\` / \`data_import\` (always run \`plan\` before \`apply\` with \`confirm:true\`).`,
+## 1. VOCABULARY — match the store the user means
+- **"Gemini chat / conversation"** → Gemini Web conversations (\`gemini_web_query({ action: "conversations" })\`).
+- **"Antigravity session"** → local Antigravity Desktop/CLI sessions (\`antigravity_list_sessions\` / \`antigravity_search_sessions\`) or Antigravity Web (\`antigravity_web_query({ action: "sessions" })\`).
+- **"task"** → shared auto-tracked implementation tasks (\`gemini_task_list\` / \`gemini_task_get\`).
+- **"backlog item / idea / bug"** → fleet backlog graph (\`backlog_list\` / \`backlog_get\`).
+
+## 2. NAMING — never read bare IDs aloud
+Almost every lm-assist tool returns IDs: \`gt_7b1e2785\`, \`bl_2ec8bf24\`, session UUIDs, \`gw4-332c…\`. They are HANDLES FOR TOOLS — the argument you pass back to the next call. They are not names, and they carry no meaning for the user.
+
+RULE — identify a session, task, backlog item, or host by its NAME and WHAT IT IS ABOUT:
+- ✅ "the Gemini Playbooks migration task", "the stale-registry bug", "the Windows workstation"
+- ❌ "gt_7b1e2785", "bl_d29e16fb", "gw4-68e59e74-…"
+
+**When SPEAKING (voice), never say an ID at all.** A hex string is unusable in speech: the listener cannot copy it, spell it back, or act on it. Say what the thing IS; if the user needs the ID, offer to put it in text.
+
+**In TEXT, IDs are fine and often useful** (they can be copied into the next call). Pair them: name first, ID in parentheses or a column — \`the stale-registry bug (bl_d29e16fb)\` — so the sentence still reads naturally if the ID is stripped.
+
+No name available? Describe what it is about from whatever the row carries: its title, repo/cwd, branch, status, or recency ("the session working in lm-assist from twenty minutes ago"). Falling back to a bare ID is the last resort, not the default. Keep passing exact IDs to tools.`,
+
+  data: `# Guide: data service (structured store + query)
+GOAL: store/retrieve structured records — \`cache\` (key-value), \`vector\` (semantic), \`sql\` (relational) — on one or more hosts, with scoped access.
+
+SINGLE-NODE
+1. \`data_catalog\` → datasets on the default node, each with backend + allowed actions (+ \`you.canManage\`). Start here.
+2. READ (cloud caller → need a key): \`data_request_access({grants:[{dataset, actions:["read","query","search"]}], intent:"..."})\` → expiring \`key\`. Keyless cloud read → \`KEY_REQUIRED\`.
+3. \`data_get({dataset, id, key})\` → one record. Default = TYPE-AWARE summary (each field classified text|code|json|binary + size; binary NEVER inlined).
+   • one field: \`field="text"\` | bare name | JSON path \`"parts[2].summary"\`; \`part="K057.3"\` resolves a \`parts[]\` element.
+   • window by the field's NATURAL unit (text→chars, code→lines, json→elements, binary→base64 bytes): \`offset\`/\`limit\` (reply states unit/total/hasMore).
+   • grep -n: \`field="src", grep="def ", context=1\` (+ \`ignoreCase\`, \`wildcard\`). Specific lines: \`field="src", lines="3-6,9-10"\`. Whole record: \`view="full"\`.
+4. \`data_query({dataset, query:{filter,sort,limit,offset}, key})\` → records. \`filter\` = ARRAY of \`{field,op,value,flags?}\` AND-ed; ops: \`eq ne gt gte lt lte in nin contains regex wildcard exists\` (symbolic \`>= > <= < = !=\` also work; \`regex\`/\`wildcard\` take \`flags:"i"\`). Bad op → \`BAD_FILTER_OP\`, dangerous regex → \`BAD_PATTERN\`. \`sort=[{field,dir}]\`.
+5. \`data_search({dataset, query:"natural language", key})\` → semantic+FTS, ranked by score. Only \`vector\`-capable datasets; else \`NOT_SUPPORTED\` → use \`data_query\`.
+6. WRITE: \`data_put({dataset, id, fields, text?, metadata?, key})\` (needs write; ~1MiB/record). \`data_delete({dataset, id, key})\`.
+
+CROSS-NODE: pass \`node=B\` to catalog/get/query/search/put/delete. **Request the key ON node B** (\`data_request_access({node:B, ...})\`) — keys are per-node (else \`KEY_WRONG_NODE\`). \`synced\` datasets replicate A↔B; \`cross-node-readable\` allows the read. MANAGEMENT (create/drop/keys/sync/admin, raw SQL) is LOCAL-ONLY — run it locally on that host, not over a cloud connector.
+GOTCHAS: request a key before reading; binary → read a byte range; big records are summarized → use \`field\`/\`grep\`/\`lines\`.
+
+BACKUP / MOVE / RESTORE (bundles; works over the connector) — replication is NOT a backup: a replica takes a bad write within one reconcile.
+1. \`data_export\` (no args) = inventory: owned vs replica datasets, origin online, record counts, sync errors — "is my data safe".
+2. \`data_export({action:"create"})\` writes \`lmb-…\` on that node: owned datasets + sanitized config (opt in \`includeReplicas\`). Secrets never travel.
+3. Move it: on the TARGET, \`data_import({action:"fetch", fromNode, bundle, node:<target>})\`.
+4. \`data_import({action:"plan", bundle})\` ALWAYS first (dry run; each refused section names its fix), then \`action:"apply"\` with \`confirm:true\` — without it nothing is written. Import never deletes; policy \`merge\` (default) | \`add-missing\` | \`replace\`.
+Import a dataset on its ORIGIN or its one intended owner: a node without it creates a second owner. Origin gone for good? \`data_import({action:"takeover", dataset})\` promotes the local replica (refused while the origin is online; \`force:true\` only when the roster is unreadable); a returning old origin demotes itself.
+
+FLOW
+\`\`\`mermaid
+flowchart LR
+  CAT["data_catalog"] --> K{"have a key on THAT node?"}
+  K -->|no| REQ["data_request_access (same node you will read!)"]
+  K -->|yes| USE["data_get / data_query / data_search / data_put"]
+  REQ --> USE
+  USE -.-> MGMT["create/drop/sync/keys/SQL = LOCAL-ONLY (not over the connector)"]
+\`\`\``,
 
   backlog: `# Guide: backlog graph
 Track feature ideas, bugs, and dependencies across the fleet:
@@ -420,45 +532,128 @@ Track feature ideas, bugs, and dependencies across the fleet:
 - Write: \`backlog_create\`, \`backlog_update\`, \`backlog_link\`, \`backlog_unlink\`, \`backlog_review\`, \`backlog_discuss\`, \`backlog_remove\`.
 Refer to backlog items by title/summary when speaking to the user (ids like \`bl_…\` are tool handles).`,
 
-  nodes: `# Guide: fleet & nodes
-- \`list_nodes\` — authoritative online hostIds (display names can repeat; always use \`hostId\`).
-- \`node_status\` — subsystem health on a node.
-- \`node_select({need?, repo?, branch?, resources?})\` / \`node_profile({capabilities?, avoid?, weight?, notes?})\` — placement selection and learned host capabilities.
-- \`node_builds\` / \`node_upgrade\` — fleet build/upgrade tracking (prebuilt tarball only).
-- \`node_lifecycle({action, target?})\` — graceful exit/restart (admin).
-- \`fabric_probe\` / \`bus_publish\` / \`bus_read\` / \`bus_topics\` / \`scheduler_jobs\`.
-If a node vanishes from \`list_nodes\`, check ping/SSH before assuming the host is dead — its lm-assist service may simply be stopped.
+  nodes: `# Guide: fleet, nodes & port-forward
+SINGLE + CROSS NODE
+1. \`list_nodes\` → authoritative online hosts behind this connector (\`hostId\`, \`hostname\`, \`platform\`, \`online\`, \`default\`).
+2. Pass \`node=<hostId|hostname>\` to ANY tool to target a host; omit for the default.
+3. \`node_status\` — subsystem health (services, hub, storage, NICs, fabric mesh). \`node_builds\` / \`node_upgrade\` — fleet build/upgrade tracking (prebuilt tarball only). \`fabric_probe\` / \`bus_publish\` / \`bus_read\` / \`bus_topics\` / \`scheduler_jobs\`.
+4. Reach a remote service: \`open_port_forward({node:B, ...})\`, \`list_port_forwards\`, \`port_forward_stats\`, \`close_port_forward\`. Same-cluster (same-LAN) forwards run DIRECT at native TCP speed (~4× relay); cross-cluster / off-LAN transparently falls back to hub relay. \`port_forward_stats\` shows per-forward MB/s + \`rttMs\`.
+GOTCHA: "my server" / "the other machine" / "node X" → \`list_nodes\` first, then pass its \`hostId\`.
 
-### Restarting or stopping lm-assist without interruption
-- **Always use \`node_lifecycle({ node, action: "restart"|"exit", target: "core"|"web"|"both" })\` first** (pass explicit \`node\` from \`list_nodes\`).
-  - **Web-only change?** Pass \`target: "web"\` — cycles Web synchronously without touching Core or dropping your MCP connection.
-  - **Core restart (\`target: "core"\` or \`"both"\`):** \`node_lifecycle\` returns its response **before** Core disconnects and self-respawns (~0.5s later) via the detached relauncher (preserving port, env, logs, pidfile, and Windows Session 1; on systemd nodes it exits non-zero so systemd restarts it). Wait a few seconds and re-verify with \`list_nodes\` / \`node_status({ node })\` before sending the next call — do not fire parallel calls at a node mid-restart.
-  - **Never run \`lm-assist stop\`, \`lm-assist restart\`, \`Stop-Process\`, \`taskkill\`, or \`fuser -k\` synchronously inside \`shell_exec\` / \`elevated_exec\` on the node serving your MCP call** — killing Core mid-call drops your tool response and interrupts the session. If Core is wedged and an OS/CLI restart is unavoidable, run it detached/delayed or over SSH from another node.
-  - **Stopping (\`action: "exit"\` on Core):** clean shutdown that removes the pidfile (so the Windows watchdog does not resurrect it) and **disconnects that node from MCP** until started externally (\`ssh <host> 'bash -lc "lm-assist start"'\`, \`sudo systemctl start lm-assist\`, or Windows \`schtasks /run /tn LmAssistCoreInteractive\`). Confirm before exiting the default or only online node.
-  - **Dev vs Prod & OS rules:** \`./core.sh restart|stop\` only affects dev (:3200/:3948) and leaves prod (:3100/:3848) untouched (\`lm-assist restart|stop\` affects prod). On Windows, never use \`taskkill\` over SSH (hangs) and never start prod Core from raw SSH (lands in Session 0, breaking GUI/terminal control — use \`node_lifecycle\` or \`schtasks /run /tn LmAssistCoreInteractive\`).`,
+🔴 RESTARTING OR STOPPING lm-assist WITHOUT INTERRUPTION — use \`node_lifecycle\`, NEVER kill Core mid-call
+- **Always use \`node_lifecycle({ node: "<hostId>", action: "restart"|"exit", target: "core"|"web"|"both" })\` first** (pass explicit \`node\` from \`list_nodes\`).
+  • **Web-only change?** Pass \`target: "web"\` — cycles Web synchronously without touching Core or dropping your MCP connection.
+  • **Core restart (\`target: "core"\` or \`"both"\`):** responds FIRST, then disconnects and self-respawns ~0.5s later via the detached relauncher (preserving port, env, logs, pidfile, and Windows Session 1; on systemd nodes it exits non-zero so systemd restarts it). Wait a few seconds and re-verify with \`list_nodes\` / \`node_status({ node })\` before sending the next call — do not fire parallel calls mid-restart.
+  • **NEVER run \`lm-assist stop\`, \`lm-assist restart\`, \`Stop-Process\`, \`taskkill\`, or \`fuser -k\` synchronously inside \`shell_exec\` / \`elevated_exec\` on the node serving your MCP call** — killing Core mid-call drops your tool response and interrupts the session. If Core is wedged and an OS/CLI restart is unavoidable, run it detached/delayed or over SSH from another node.
+  • **Stopping (\`action: "exit"\` on Core):** clean shutdown that removes the pidfile (so the Windows watchdog does not resurrect it) and **disconnects that node from MCP** until started externally (\`ssh <host> 'bash -lc "lm-assist start"'\`, \`sudo systemctl start lm-assist\`, or Windows \`schtasks /run /tn LmAssistCoreInteractive\`). Confirm before exiting the default or only online node.
+  • **Dev vs Prod & OS rules:** \`./core.sh restart|stop\` only affects dev (:3200/:3948) and leaves prod (:3100/:3848) untouched (\`lm-assist restart|stop\` affects prod). On Windows, never use \`taskkill\` over SSH (hangs) and never start prod Core from raw SSH (lands in Session 0, breaking GUI/terminal control — use \`node_lifecycle\` or \`schtasks /run /tn LmAssistCoreInteractive\`).
 
-  'machine-access': `# Guide: machine-access (node-local SSH profiles)
-- \`machine_access({id?, tag?})\` — SSH endpoints, key paths (never key contents), derived commands, and notes on the target node.
-- Run the returned command ON that node.
-- Always wrap remote Linux SSH commands in a login shell: \`ssh <host> 'bash -lc "<cmd>"'\`.
-- An empty registry means unpopulated, not "no SSH route" — inspect \`~/.ssh/config\` on that node.`,
+🔴 A NODE MISSING FROM \`list_nodes\` IS NOT A DEAD MACHINE — its lm-assist is STOPPED.
+Gone from \`list_nodes\`, \`cluster_list\` showing \`online:false\`, and node-targeted calls answering "No online lm-assist node matches" usually means the host's SERVICES are down while the HOST is fine (e.g. after a reboot — lm-assist does not always restart itself, and nothing announces the absence).
+PROVE HOST LIVENESS ON ANOTHER PATH (ping, \`ssh:22\`) before concluding anything (guide("access-paths")).
+RECOVER from any machine that can SSH there:
+  \`ssh <host> 'bash -lc "lm-assist status"'\`  → confirms services-down vs host-down
+  \`ssh <host> 'bash -lc "lm-assist start"'\`   → rejoins in seconds
+Then re-verify with \`list_nodes\`. 🔴 The \`bash -lc\` wrap is NOT optional — bare \`ssh <host> lm-assist status\` returns a bogus "command not found" (see guide("machine-access")).
+
+🔴 A DISPLAY NAME IS NOT AN IDENTITY — the \`hostId\` is.
+Display names can repeat across machines or carry a \` (dev)\` suffix marking dev Core (:3200) vs prod (:3100), not a different machine. Never conclude a node is absent, foreign, or offline from a display name alone — cross-check \`list_nodes\` (authoritative \`hostId\`s) and \`node_status({node:<hostId>})\`.
+
+🔴 WHICH NODE SHOULD THIS WORK RUN ON? — \`node_select\`, and TEACH what you learn
+\`node_select({need:[...], repo?, branch?, resources?})\` ranks cluster nodes by combining LIVE facts (online, in-cluster, repos present, current load) with the LEARNED \`node-profiles\` registry. Eligible nodes carry \`why[]\`; eliminated nodes carry \`blockers[]\`; \`recommended\` is a suggestion (read \`notes\` and override when you know better).
+
+**The registry is TAUGHT, and you teach it.** When you learn a durable host constraint (e.g. GPU access, IP-pinned credential, broken headless browser, service restriction), write it back:
+\`node_profile({node:"<hostId>", capabilities:["gpu-host"], avoid:["browser-navigation"], notes:"why"})\`
+Only the fields you send change. Store ONLY what Core cannot observe live (never copy online status, platform, cluster, or repo lists). \`capabilities\`/\`avoid\` are lowercase tokens matched EXACTLY; an \`avoid\` hit ELIMINATES the node. \`notes\` is prose for agents (never scored). An unprofiled node means "nothing learned yet", never "unusable".`,
+
+  'machine-access': `# Guide: machine-access — how to reach OTHER machines FROM a node
+WHAT IT IS: a NODE-LOCAL registry (\`~/.lm-assist/machine-access.json\`, NOT synced) of how THIS node reaches other machines — SSH endpoint (user/host/port), identity-key PATH on this node, and per-machine operational notes/gotchas.
+
+WHEN TO USE: BEFORE you SSH or open a remote session to another machine — call \`machine_access({id?, tag?})\` (read-only) to get the exact derived \`command\` (e.g. \`ssh -i ~/.ssh/key user@host\`), \`lastCheck\` reachability status, and do/don't notes.
+
+CRITICAL — ON-NODE SEMANTIC: profiles are reachable ONLY FROM this node (its keys/LAN routes). Run the reported command ON this node (\`shell_exec\` or terminal tools targeted here) — NOT from another host. Key material is never stored or returned (paths only).
+
+🔴 AN EMPTY \`machine_access\` IS NOT "THERE IS NO SSH ROUTE" — it is an UNPOPULATED registry. Because it is node-local and hand-curated, inspect \`~/.ssh/config\` on that node before concluding a host is unreachable (\`Host\` entries carry \`User\` and \`IdentityFile\`).
+🔴 WRAP EVERY REMOTE LINUX COMMAND IN A LOGIN SHELL: \`ssh <host> lm-assist status\` answers "command not found" because nvm-installed CLIs live under \`~/.nvm/versions/node/vX/bin\`, which a non-login shell's PATH omits. Always use \`ssh <host> 'bash -lc "<cmd>"'\`. A "command not found" over SSH is a PATH claim, not an inventory.
+
+MANAGE (on the node itself — loopback-only, not over a cloud connector):
+- \`PUT /machine-access/machines/<id>\` — add/update a profile (strict grammar rejects injection/keys).
+- \`DELETE /machine-access/machines/<id>\` — remove one.
+- \`POST /machine-access/machines/<id>/check\` — reachability probe (BatchMode SSH, never mutates \`known_hosts\`); records \`lastCheck\`.
+- \`POST /machine-access/import\` — parse \`~/.ssh/config\` into DRAFT profiles. DRY-RUN by default; \`{apply:true}\` writes \`enabled:false\` drafts tagged \`imported\`, never clobbering curated IDs.
+
+GATHER RECIPE: (1) \`POST /machine-access/import\` dry-run; (2) \`{apply:true}\`; (3) add operational notes from \`GEMINI.md\` / \`AGENTS.md\` / repo docs; (4) \`.../check\` reachability; (5) enable (\`enabled:true\`) verified profiles.`,
 
   clusters: `# Guide: clusters — isolated fleet partitions
-Each node belongs to one cluster (default: \`default\`).
-- Within a cluster: leader election, cluster-scoped dataset sync, cluster build fan-out (\`node_builds({cluster})\`).
-- Fleet-wide: node visibility (\`list_nodes\`), cluster map, per-node ops.
-Tools: \`cluster_list\`, \`cluster_assign\`, \`cluster_unassign\`, \`cluster_describe\`.
-Respect cluster descriptions — do not touch another cluster's nodes or datasets unless the user asks.`,
+CONCEPT: a **cluster** is an isolated partition of the fleet with its own leader and within-cluster data-service sync. Every node belongs to EXACTLY ONE cluster (default: \`default\`), identified by a short name (e.g. \`prod\`, \`staging\`, \`default\`).
 
-  install: `# Guide: install & build lm-assist
-Node >= 20.9 required; always run npm from the repo root.
-- Linux/macOS: \`curl -fsSL https://raw.githubusercontent.com/langmartai/lm-assist/main/install.sh | bash\`
-- Windows: \`irm https://raw.githubusercontent.com/langmartai/lm-assist/main/install.ps1 | iex\`
-- Diagnose: \`lm-assist doctor\`
-- Prod from source: \`npm pack\` → \`npm install -g ./lm-assist-*.tgz\` → \`lm-assist start\` (Core :3100, Web :3848).
-- Dev from source: \`npm install --ignore-scripts\` → verify \`chokidar\` is 3.6.0 → \`./core.sh build && ./core.sh start\` (Core :3200, Web :3948).
-- On Windows use \`lm-assist start|status|stop\` (not \`./core.sh\`).
-- Never install directly from a git ref (\`github:...\`); deploy a prebuilt tarball.`,
+SHARED-VS-WITHIN:
+  WITHIN a cluster (scoped to members of the same cluster):
+  - Leader election (lowest online gateway-id in the cluster)
+  - Data-service dataset sync (\`syncMode:'partial'\` / \`scope:'cluster'\` datasets replicate only within)
+  - Build / upgrade fan-out: \`node_builds({cluster:'<name>'})\` fans out to ONE cluster; \`node_upgrade({node:'<id>'})\` upgrades one node (loop per node for a cluster rollout)
+
+  FLEET-WIDE (shared across ALL clusters, no cluster boundary):
+  - Cluster map + node identity / enrollment (\`node-clusters\` dataset, \`scope:'fleet'\`)
+  - Node visibility (\`list_nodes\` shows all online nodes regardless of cluster)
+  - Per-node ops (\`shell_exec\`, \`fs_*\`, \`git_*\`, \`antigravity_*\`, \`terminal_*\`, \`transfer_*\`, \`vm_*\`, \`container_*\`) — always per-node, not cluster-scoped
+
+TOOLS:
+- \`cluster_list\` → all known clusters (name, description, status, member count)
+- \`cluster_assign({node, cluster})\` → assign a node to a cluster (or \`default\`)
+- \`cluster_unassign({node})\` → remove a node's cluster assignment (returns it to \`default\`)
+- \`cluster_describe({name, description?, status?})\` → annotate a cluster with a description and optional status
+
+BUILD / RELEASE ONE CLUSTER AT A TIME:
+Use \`node_builds({cluster:'<name>'})\` and per-node \`node_upgrade({node:'<id>'})\` to validate a release in a staging cluster before touching prod.
+
+SCOPE NORM: each cluster may declare its own scope via \`cluster_describe\`. RESPECT it — do NOT operate on another cluster's nodes or datasets unless the user explicitly asks. Treat a cluster annotated as frozen, release, or busy as off-limits by default.
+
+FLOW
+\`\`\`mermaid
+flowchart LR
+  N["node"] --> C["exactly ONE cluster (default if unassigned)"]
+  C --> IN["WITHIN cluster: leader, dataset sync, build fan-out"]
+  C --> OUT["FLEET-WIDE: cluster map, identity, list_nodes, per-node ops"]
+  IN -.-> NORM["norm: don't touch another cluster's nodes/datasets uninvited"]
+\`\`\``,
+
+  install: `# Guide: install & build lm-assist FROM THE REPO on this host (dev + prod)
+WHEN: this connector already works with NO local install — its tools run on the user's ALREADY-INSTALLED hosts (see guide("cross-node")). Install locally ONLY to make THIS machine its own lm-assist node (run its own Core/Web, serve MCP locally, or register to a hub). A fresh container or VM has no local lm-assist — install from the repo before expecting local \`:3100\`/\`:3200\` services.
+SOURCE: \`github.com/langmartai/lm-assist\` — an npm-workspace monorepo (\`core\` = Node API, \`web\` = Next.js 16). Needs Node >= 20.9 (Next 16 build fails on Node 18; verified on Node 22). ALWAYS run npm from the repo ROOT — workspaces hoist deps, so installing inside \`core/\` or \`web/\` nests a \`node_modules\` that shadows the hoist (e.g. wrong \`chokidar\` resolves from \`core/dist\`).
+
+ONE-COMMAND (recommended) — runs preflight first (Node>=20.9, git/npm, chokidar pin), then prod install (CLI + services on :3100/:3848); add \`--dev\` for dev ports :3200/:3948:
+  • Linux/macOS: \`curl -fsSL https://raw.githubusercontent.com/langmartai/lm-assist/main/install.sh | bash\`
+  • Windows: \`irm https://raw.githubusercontent.com/langmartai/lm-assist/main/install.ps1 | iex\`
+DIAGNOSE anytime: \`lm-assist doctor\` (\`--json\` for machine output).
+WINDOWS command map (no bash / no \`core.sh\`): use \`lm-assist start|status|stop\` (NOT \`./core.sh\`) and PowerShell \`irm|iex\` (NOT \`curl|bash\`).
+
+DEV (repo ports — API :3200, Web :3948), from the repo ROOT:
+1. \`npm install --ignore-scripts\` — plain \`npm install\` dies on \`onnxruntime-node\` native postinstall. \`--ignore-scripts\` skips it; Core boots healthy (sqlite is lazy / worker-thread loaded).
+2. Verify the \`chokidar\` pin loads AND is \`3.6.0\` (v4/v5 are ESM-only → \`ERR_REQUIRE_ESM\` on boot): \`node -e "require('chokidar');console.log(require('chokidar/package.json').version)"\` → prints \`3.6.0\`. Delete any shadowing \`core/node_modules/chokidar\`.
+3. \`./core.sh build\` — compile core TS → \`core/dist\`.
+4. \`./core.sh start\` — Core :3200, then builds + starts Web :3948.
+5. Verify: \`curl -s localhost:3200/health\` → \`"runningFrom":"dev-repo"\`; check Web :3948 returns 200/307.
+
+PROD (CLI ports — API :3100, Web :3848), also from the repo ROOT:
+1. \`npm pack\` — \`prepare\` builds core+web → \`lm-assist-<ver>.tgz\` (~28MB; carries \`core/dist\` + \`web/.next\`).
+2. \`npm install -g ./lm-assist-*.tgz\` — installs \`lm-assist\` CLI globally + compiles native \`better-sqlite3\` (~46s). No \`--ignore-scripts\` needed here. If already installed: \`lm-assist upgrade --from ./lm-assist-*.tgz\`.
+3. \`lm-assist start\` — Core :3100 + Web :3848. Verify \`localhost:3100/health\` → \`"runningFrom":"npm"\`.
+DEV + PROD run simultaneously on separate port spaces (3200/3948 vs 3100/3848).
+
+GOTCHAS:
+- **SOURCE-BUILD FROM GIT IS UNSUPPORTED** (redeploy = prebuilt \`.tgz\`, never a git ref). \`npm install -g github:…\` / \`lm-assist upgrade --from github:…\` / \`node_upgrade({ref})\` clone-and-build WITH scripts and fail on \`onnxruntime-node\`. Build a tarball (\`./core.sh pack\` or \`npm pack\`) and deploy via \`npm install -g ./<tgz>\` or \`node_upgrade({source:"<abs .tgz>"})\` (its Windows EBUSY robocopy fallback handles an in-use install dir).
+- \`lm-assist upgrade\` (no flag) reinstalls from npm and overwrites a local-tgz build — pass \`--from ./<tgz>\` to keep a source build.
+- **HUB IS A SEPARATE, USER-CONFIRMED STEP:** install does NOT connect to any hub and writes NO hub key. Run \`lm-assist setup --key <KEY>\` ONLY with explicit user go-ahead.
+
+FLOW
+\`\`\`mermaid
+flowchart TD
+  R["clone repo"] --> I["npm install --ignore-scripts (root!)"]
+  I --> B["./core.sh build && ./core.sh start"] --> DEV["dev :3200/:3948"]
+  I --> PACK["npm pack -> npm i -g ./lm-assist-*.tgz"] --> PROD["prod :3100/:3848 (lm-assist start)"]
+  DEV & PROD --> V["curl /health -> runningFrom"]
+\`\`\``,
 };
 
 const GEMINI_TOPIC_TOOLS: Readonly<Record<string, readonly string[]>> = {
@@ -535,18 +730,36 @@ for (const [topic, tools] of Object.entries(GEMINI_TOPIC_TOOLS)) {
   for (const t of tools) GEMINI_ALIASES[t] = topic;
 }
 
+export const GEMINI_INDEX_PREAMBLE_DEFAULT = [
+  '# lm-assist — Gemini & Antigravity playbooks (`gemini` profile)',
+  '',
+  'Call `bootstrap` (no args) ONCE to load all Gemini/Antigravity playbooks, or `guide(topic=...)` for one topic (a tool name also works).',
+].join('\n');
+
 export function isGeminiProfile(ep: { name?: string } | null | undefined): boolean {
   return ep?.name === 'gemini';
 }
 
-function paginateGemini(keys: readonly string[], contentBudget: number): string[][] {
+function resolveGeminiBody(topic: string, lookup?: ContentLookup | null): string {
+  return lookup?.(`guide.${topic}`)?.contentOverride ?? GEMINI_GUIDES[topic] ?? '';
+}
+
+function resolveGeminiBlurb(topic: string, lookup?: ContentLookup | null): string {
+  return lookup?.(`guide.${topic}`)?.blurbOverride ?? GEMINI_BLURBS[topic] ?? '';
+}
+
+function paginateGemini(
+  keys: readonly string[],
+  contentBudget: number,
+  lookup?: ContentLookup | null,
+): string[][] {
   const budget = Math.max(1, contentBudget);
   const sepBytes = Buffer.byteLength(SEP, 'utf8');
   const pages: string[][] = [];
   let cur: string[] = [];
   let curBytes = 0;
   for (const k of keys) {
-    const body = GEMINI_GUIDES[k] ?? '';
+    const body = resolveGeminiBody(k, lookup);
     const sz = Buffer.byteLength(body, 'utf8') + sepBytes;
     if (cur.length > 0 && curBytes + sz > budget) {
       pages.push(cur);
@@ -566,11 +779,15 @@ function geminiHiddenLine(view: BootstrapProfileView | null): string {
   return `🔒 Profile \`gemini\` excludes these categories: ${cats}.`;
 }
 
-function buildGeminiManifest(pages: string[][], view: BootstrapProfileView | null): string {
+function buildGeminiManifest(
+  pages: string[][],
+  view: BootstrapProfileView | null,
+  lookup?: ContentLookup | null,
+): string {
   const pageOf = new Map<string, number>();
   pages.forEach((keys, i) => keys.forEach((k) => pageOf.set(k, i + 1)));
   const delivered = pages.flat();
-  const lines = delivered.map((k) => `- \`${k}\` — ${GEMINI_BLURBS[k] ?? ''} (p${pageOf.get(k) ?? 1})`);
+  const lines = delivered.map((k) => `- \`${k}\` — ${resolveGeminiBlurb(k, lookup)} (p${pageOf.get(k) ?? 1})`);
   const out = [
     `## Manifest — ${delivered.length} Gemini/Antigravity topics across ${pages.length} page${pages.length === 1 ? '' : 's'}`,
     'Pull a page with `bootstrap(page=N)`, or read one topic with `guide(topic=...)`.',
@@ -783,20 +1000,23 @@ export function buildGeminiBootstrapPage(
     cachedWebSnapshot?: string;
     cluster?: string;
     view?: BootstrapProfileView | null;
+    lookup?: ContentLookup | null;
     contentBudget?: number;
   } = {},
 ): string {
+  const lookup = opts.lookup ?? null;
   const budget = opts.contentBudget ?? (maxResultBytes() - WRAP_RESERVE);
-  const pages = paginateGemini(GEMINI_BOOTSTRAP_ORDER, budget);
+  const pages = paginateGemini(GEMINI_BOOTSTRAP_ORDER, budget, lookup);
   const n = Number(rawPage);
   const pageNum = Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), pages.length) : 1;
   const idx = pageNum - 1;
-  const sectionText = pages[idx].map((k) => GEMINI_GUIDES[k] ?? '').join(SEP);
+  const sectionText = pages[idx].map((k) => resolveGeminiBody(k, lookup)).join(SEP);
   const footer = geminiFooter(pageNum, pages);
 
   if (idx === 0) {
-    const manifest = buildGeminiManifest(pages, opts.view ?? null);
-    const head = [opts.identity, GEMINI_BOOTSTRAP_HEADER, opts.geminiTasks, opts.recentAntigravity, opts.cachedWebSnapshot, manifest]
+    const header = lookup?.('bootstrap.header')?.contentOverride ?? GEMINI_BOOTSTRAP_HEADER;
+    const manifest = buildGeminiManifest(pages, opts.view ?? null, lookup);
+    const head = [opts.identity, header, opts.geminiTasks, opts.recentAntigravity, opts.cachedWebSnapshot, manifest]
       .filter(Boolean)
       .join('\n\n');
     return head + SEP + sectionText + (opts.cluster || '') + SEP + footer;
@@ -808,17 +1028,17 @@ export function buildGeminiBootstrapPage(
 /** Build the Gemini/Antigravity `guide()` index or topic body. */
 export function buildGeminiGuideResponse(
   rawTopic: string,
-  opts: { ep?: EffectiveProfile | null; view?: BootstrapProfileView | null } = {},
+  opts: { ep?: EffectiveProfile | null; view?: BootstrapProfileView | null; lookup?: ContentLookup | null } = {},
 ): string {
+  const lookup = opts.lookup ?? null;
   const raw = rawTopic.trim().toLowerCase();
   const buildIndex = (): string => {
+    const preamble = lookup?.('guide.index')?.contentOverride ?? GEMINI_INDEX_PREAMBLE_DEFAULT;
     const lines = [
-      '# lm-assist — Gemini & Antigravity playbooks (`gemini` profile)',
-      '',
-      'Call `bootstrap` (no args) ONCE to load all Gemini/Antigravity playbooks, or `guide(topic=...)` for one topic (a tool name also works).',
+      preamble,
       '',
       '## Topics',
-      ...GEMINI_BOOTSTRAP_ORDER.map((k) => `- \`${k}\` — ${GEMINI_BLURBS[k] ?? ''}`),
+      ...GEMINI_BOOTSTRAP_ORDER.map((k) => `- \`${k}\` — ${resolveGeminiBlurb(k, lookup)}`),
     ];
     const hidden = geminiHiddenLine(opts.view ?? null);
     if (hidden) lines.push('', hidden);
@@ -829,10 +1049,12 @@ export function buildGeminiGuideResponse(
     return buildIndex();
   }
   const key = (GEMINI_GUIDES[raw] ? raw : undefined) ?? GEMINI_ALIASES[raw];
-  const body = (k: string): string =>
-    k === 'connectors'
-      ? fleetIdentity(opts.ep ?? undefined) + '\n\n' + GEMINI_GUIDES[k]
-      : GEMINI_GUIDES[k];
+  const body = (k: string): string => {
+    const resolved = resolveGeminiBody(k, lookup);
+    return k === 'connectors'
+      ? fleetIdentity(opts.ep ?? undefined) + '\n\n' + resolved
+      : resolved;
+  };
   if (key && GEMINI_GUIDES[key]) return body(key);
   const sub = GEMINI_BOOTSTRAP_ORDER.find((k) => k.includes(raw) || raw.includes(k));
   if (sub) return body(sub);

@@ -977,6 +977,16 @@ async function contentLookup(): Promise<ContentLookup | null> {
   }
 }
 
+async function geminiContentLookup(): Promise<ContentLookup | null> {
+  try {
+    const { sharedGeminiContentOverlay } = require('../registry/gemini-content-live') as typeof import('../registry/gemini-content-live');
+    const map = await sharedGeminiContentOverlay().get();
+    return map ? (id) => map.get(id) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The guide-tool no-arg preamble (title + intro + golden rules) — content doc `guide.index`.
  *  The `## Topics` list below it is GENERATED and stays code-owned (only the per-topic
  *  one-liners are overridable, via each topic doc's blurbOverride). */
@@ -1616,7 +1626,8 @@ async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolRe
   }
   const view = viewFor(ep);
   if (isGeminiProfile(ep)) {
-    const [cluster, recentAntigravity, geminiTasks] = await Promise.all([
+    const [lookup, cluster, recentAntigravity, geminiTasks] = await Promise.all([
+      geminiContentLookup(),
       clusterBlock(),
       recentAntigravityBlock(5),
       geminiTasksBootstrapBlock(),
@@ -1629,6 +1640,7 @@ async function handleBootstrap(args: Record<string, unknown>): Promise<McpToolRe
       cachedWebSnapshot,
       cluster,
       view,
+      lookup,
     }));
   }
   const [lookup, auth, cluster, surfaces] = await Promise.all([
@@ -1666,7 +1678,8 @@ async function handleGuide(args: Record<string, unknown>): Promise<McpToolResult
   }
   const view = viewFor(ep);
   if (isGeminiProfile(ep)) {
-    return ok(buildGeminiGuideResponse(raw, { ep, view }));
+    const lookup = await geminiContentLookup();
+    return ok(buildGeminiGuideResponse(raw, { ep, view, lookup }));
   }
   const lookup = await contentLookup();
   if (!raw || raw === 'index' || raw === 'help' || raw === 'list' || raw === 'topics') return ok(buildIndex(lookup, view));

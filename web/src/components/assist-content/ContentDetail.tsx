@@ -29,11 +29,13 @@ const MAX_CONTENT_OVERRIDE_BYTES = 16384;
  */
 export function ContentDetail({
   id,
+  apiBasePath = '/assist-content',
   apiFetch,
   onDocChanged,
   onSelectUnit,
 }: {
   id: string;
+  apiBasePath?: string;
   apiFetch: ApiFetch;
   onDocChanged: () => void;
   /** Navigate to another unit — powers the overview's [`unit.id`](#doc:unit.id) chips
@@ -76,7 +78,7 @@ export function ContentDetail({
     setLoading(true);
     setError(null);
     try {
-      const r = await apiFetch<ContentDetailResponse>(`/assist-content/${encodeURIComponent(id)}`);
+      const r = await apiFetch<ContentDetailResponse>(`${apiBasePath}/${encodeURIComponent(id)}`);
       if (seq !== seqRef.current) return;
       applyLoaded(r);
     } catch (e) {
@@ -86,7 +88,7 @@ export function ContentDetail({
     } finally {
       if (seq === seqRef.current) setLoading(false);
     }
-  }, [apiFetch, id, applyLoaded]);
+  }, [apiFetch, apiBasePath, id, applyLoaded]);
 
   useEffect(() => {
     setTab('rendered');
@@ -124,14 +126,14 @@ export function ContentDetail({
     setConflict(null);
     try {
       if (!opts?.skipConflictCheck) {
-        const fresh = await apiFetch<ContentDetailResponse>(`/assist-content/${encodeURIComponent(id)}`);
+        const fresh = await apiFetch<ContentDetailResponse>(`${apiBasePath}/${encodeURIComponent(id)}`);
         const chk = checkRevConflict(loadedRev, fresh.doc ?? null);
         if (chk.conflict) {
           setConflict({ freshRev: chk.freshRev, byKind: fresh.doc?.lastUpdatedBy?.kind });
           return;
         }
       }
-      const r = await apiFetch<{ doc?: ContentDocView }>(`/assist-content/${encodeURIComponent(id)}`, { method: 'POST', body });
+      const r = await apiFetch<{ doc?: ContentDocView }>(`${apiBasePath}/${encodeURIComponent(id)}`, { method: 'POST', body });
       if (!applyDoc(r?.doc)) await load();
       onDocChanged();
     } catch (e) {
@@ -159,7 +161,7 @@ export function ContentDetail({
     setSaving(true);
     setSaveError(null);
     try {
-      const r = await apiFetch<{ doc?: ContentDocView }>(`/assist-content/${encodeURIComponent(id)}/rollback`, {
+      const r = await apiFetch<{ doc?: ContentDocView }>(`${apiBasePath}/${encodeURIComponent(id)}/rollback`, {
         method: 'POST',
         body: { toRev },
       });

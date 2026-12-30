@@ -41,6 +41,7 @@ import { EXPANDED_TOOL_DEFS } from './tools/expanded';
 import { withClaudeLabeling } from './registry/claude-labels';
 import { logToolCall, logToolsList } from './mcp-logger';
 import { applyOverlayToToolDefs, isToolDisabled, disabledResult, type OverlayProvider, type ToolOverlay } from './registry/overlay';
+import { peekCachedGeminiContentOverride } from './registry/gemini-content-live';
 
 /** A third-party plugin tool as advertised on our surface: already namespaced
  *  `ext__<plugin>__<tool>`, described by the plugin's APPROVED manifest. */
@@ -594,7 +595,7 @@ import { capToolResult, type ResultSize } from './result-cap';
 import { getHubConfig } from '../hub-client/hub-config';
 import { hubHostOf, envLabelOf, shouldNameProfile, profilePhrase, type ConnectorEnv } from './fleet-identity';
 import {
-  applyProfileToToolDefs, liveEffectiveProfile, profileNeedsExtTools, type EffectiveProfile,
+  applyProfileToToolDefs, getProfile, liveEffectiveProfile, profileNeedsExtTools, type EffectiveProfile,
 } from './registry/profiles';
 import { GEMINI_INSTRUCTIONS_BODY, isGeminiProfile } from './tools/gemini-guide';
 import { currentEffectiveProfile, currentMcpContext, runWithMcpContext } from './principal-context';
@@ -643,10 +644,18 @@ function profileBanner(env: ConnectorEnv, hub: string | null, p: EffectiveProfil
 }
 
 /** PURE — the instructions for a given hub / hostname / effective profile. Exported for tests. */
-export function formatLmAssistInstructions(hub: string | null, hostname: string, profile?: EffectiveProfile): string {
+export function formatLmAssistInstructions(
+  hub: string | null,
+  hostname: string,
+  profile?: EffectiveProfile,
+  geminiInstructionsOverride?: string | null,
+): string {
   const env = envLabelOf(hub, hostname);
   const banner = shouldNameProfile(profile) ? profileBanner(env, hub, profile) : legacyBanner(env, hub);
-  const body = isGeminiProfile(profile) ? GEMINI_INSTRUCTIONS_BODY : LM_ASSIST_INSTRUCTIONS_BODY;
+  const customInstructions = profile ? getProfile(profile.name)?.instructions : undefined;
+  const body = isGeminiProfile(profile)
+    ? (geminiInstructionsOverride ?? customInstructions ?? GEMINI_INSTRUCTIONS_BODY)
+    : (customInstructions ?? LM_ASSIST_INSTRUCTIONS_BODY);
   return `${banner}\n\n${body}`;
 }
 
@@ -670,7 +679,11 @@ export function getLmAssistInstructions(profile?: EffectiveProfile): string {
   } catch {
     /* config unavailable — fall back to the bare body */
   }
-  return formatLmAssistInstructions(hub, hostname, profile);
+  let geminiInstructionsOverride: string | null = null;
+  if (isGeminiProfile(profile)) {
+    geminiInstructionsOverride = peekCachedGeminiContentOverride('bootstrap.instructions');
+  }
+  return formatLmAssistInstructions(hub, hostname, profile, geminiInstructionsOverride);
 }
 
 /** @deprecated Back-compat alias — prefer getLmAssistInstructions() (env-aware). */

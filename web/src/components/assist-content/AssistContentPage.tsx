@@ -18,14 +18,26 @@ interface ContentListResponse {
   counts?: { units: number; overridden: number; orphans: number };
 }
 
+export interface AssistContentPageProps {
+  /** Core API base path, e.g. '/assist-content' (Claude) or '/gemini-content' (Gemini). */
+  apiBasePath?: string;
+  /** Page header title. */
+  title?: string;
+  /** Page header subtitle. */
+  subtitle?: string;
+}
+
 /**
- * /assist-content — viewer/editor for the assist-content registry: the bootstrap/guide
- * onboarding content the MCP connector serves, editable fleet-wide without a code
- * deploy (the mission-processes treatment). List = code units grouped bootstrap vs
- * guide (+ orphan docs); detail = rendered/raw/edit/history with a rev-conflict-guarded
- * save path and rollback.
+ * Shared viewer/editor for MCP playbook registries (/assist-content for Claude,
+ * /gemini-playbooks for Gemini & Antigravity): fleet-editable without a code deploy.
+ * List = code units grouped overview/bootstrap/guide (+ orphan docs); detail =
+ * rendered/raw/edit/history with a rev-conflict-guarded save path and rollback.
  */
-export function AssistContentPage() {
+export function AssistContentPage({
+  apiBasePath = '/assist-content',
+  title = 'Claude Playbooks',
+  subtitle = 'The Claude MCP bootstrap/guide onboarding playbooks — override any unit fleet-wide, live, no deploy.',
+}: AssistContentPageProps = {}) {
   const { apiClient, proxy } = useAppMode();
   const apiFetch = useCallback(
     async <T,>(path: string, opts?: { method?: string; body?: unknown }): Promise<T> =>
@@ -35,7 +47,7 @@ export function AssistContentPage() {
 
   const [units, setUnits] = useState<ContentUnitRow[]>([]);
   const [orphans, setOrphans] = useState<ContentListResponse['orphanDocs']>([]);
-  const [groupsOrder, setGroupsOrder] = useState<string[]>(['bootstrap', 'guide']);
+  const [groupsOrder, setGroupsOrder] = useState<string[]>(['overview', 'bootstrap', 'guide']);
   const [counts, setCounts] = useState<{ units: number; overridden: number; orphans: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -45,7 +57,7 @@ export function AssistContentPage() {
     setLoading(true);
     setError(null);
     try {
-      const list = await apiFetch<ContentListResponse>('/assist-content');
+      const list = await apiFetch<ContentListResponse>(apiBasePath);
       setUnits(list.units ?? []);
       setOrphans(list.orphanDocs ?? []);
       if (list.groups?.length) setGroupsOrder(list.groups);
@@ -55,15 +67,16 @@ export function AssistContentPage() {
     } finally {
       setLoading(false);
     }
-  }, [apiFetch]);
+  }, [apiFetch, apiBasePath]);
 
   useEffect(() => {
+    setSelectedId(null);
     void fetchAll();
   }, [fetchAll]);
 
   const groups = useMemo(() => groupContentUnits(units, groupsOrder), [units, groupsOrder]);
 
-  // bootstrap.header is the natural entry point: it leads the bootstrap output.
+  // First unit (content.overview / bootstrap.header) is the natural entry point.
   useEffect(() => {
     if (!selectedId && units.length > 0) setSelectedId(units[0].id);
   }, [selectedId, units]);
@@ -76,10 +89,9 @@ export function AssistContentPage() {
         style={{ padding: '16px 20px', borderBottom: '1px solid var(--color-border-default)', gap: 12 }}
       >
         <BookText size={20} style={{ color: 'var(--color-accent)' }} />
-        <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--color-text-primary)' }}>Assist Content</div>
+        <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--color-text-primary)' }}>{title}</div>
         <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
-          The bootstrap/guide onboarding playbooks the MCP connector serves — override any unit fleet-wide, live, no
-          deploy.
+          {subtitle}
         </span>
         <div className="flex items-center gap-2" style={{ marginLeft: 'auto' }}>
           {counts && (
@@ -255,7 +267,7 @@ export function AssistContentPage() {
 
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
           {selectedId ? (
-            <ContentDetail id={selectedId} apiFetch={apiFetch} onDocChanged={() => void fetchAll()} onSelectUnit={setSelectedId} />
+            <ContentDetail id={selectedId} apiBasePath={apiBasePath} apiFetch={apiFetch} onDocChanged={() => void fetchAll()} onSelectUnit={setSelectedId} />
           ) : (
             <div
               style={{

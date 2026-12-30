@@ -29,6 +29,7 @@ export type NavIconId =
   | 'search'
   | 'brain'
   | 'book-open'
+  | 'book-text'
   | 'wand2'
   | 'list-todo'
   | 'database'
@@ -179,6 +180,14 @@ export const NAV_GROUPS: NavGroupMeta[] = [
         groupId: 'google',
         componentId: 'integrations',
       },
+      {
+        href: '/gemini-playbooks',
+        label: 'Gemini Playbooks',
+        iconId: 'scroll-text',
+        shortDescription: 'Editable Gemini & Antigravity MCP bootstrap & guide playbooks',
+        groupId: 'google',
+        componentId: 'data-knowledge',
+      },
     ],
   },
   {
@@ -303,13 +312,21 @@ export const NAV_GROUPS: NavGroupMeta[] = [
         groupId: 'claude',
         componentId: 'sessions-claude',
       },
+      {
+        href: '/assist-content',
+        label: 'Claude Playbooks',
+        iconId: 'book-text',
+        shortDescription: 'Editable Claude MCP bootstrap & guide playbooks',
+        groupId: 'claude',
+        componentId: 'data-knowledge',
+      },
     ],
   },
   {
     id: 'ops',
     label: 'Platform & Ops',
     shortLabel: 'OPS',
-    description: 'Shared cross-AI backlog, datasets, job scheduling, host terminals, and playbooks.',
+    description: 'Shared cross-AI backlog, datasets, job scheduling, host terminals, and resources.',
     accentVar: 'var(--color-status-cyan)',
     accentBg: 'rgba(34, 211, 238, 0.14)',
     items: [
@@ -354,14 +371,6 @@ export const NAV_GROUPS: NavGroupMeta[] = [
         groupId: 'ops',
         componentId: 'terminal',
         linuxOnly: true,
-      },
-      {
-        href: '/assist-content',
-        label: 'Playbooks',
-        iconId: 'scroll-text',
-        shortDescription: 'Editable MCP bootstrap & guide playbooks',
-        groupId: 'ops',
-        componentId: 'data-knowledge',
       },
       {
         href: '/assist-resources',

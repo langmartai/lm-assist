@@ -329,6 +329,17 @@ export async function handleMcpRequest(
     }
   }
 
+  // Pre-warm the Gemini content overlay cache so synchronous initialize instructions
+  // (`bootstrap.instructions`) reflect live overrides on the very first request.
+  if (effective.name === 'gemini') {
+    try {
+      const { sharedGeminiContentOverlay } = require('../../mcp-server/registry/gemini-content-live') as typeof import('../../mcp-server/registry/gemini-content-live');
+      await sharedGeminiContentOverlay().get();
+    } catch {
+      /* fail-open to code default */
+    }
+  }
+
   const server = buildServer(effective);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

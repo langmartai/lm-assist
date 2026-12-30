@@ -19,7 +19,7 @@ export interface ContentUnitRow {
   group: ContentGroup;
   key: string;
   title: string;
-  renderedIn: ReadonlyArray<'bootstrap' | 'guide'>;
+  renderedIn: ReadonlyArray<'bootstrap' | 'guide' | 'initialize'>;
   hasBlurb: boolean;
   defaultBytes: number;
   hasOverride: boolean;
