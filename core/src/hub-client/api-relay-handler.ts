@@ -175,6 +175,7 @@ export class ApiRelayHandler {
     '/lifecycle',     // graceful exit/restart of a node's Core/Web (node_lifecycle → POST /lifecycle/{exit,restart})
     '/whatsapp',      // whatsapp cloud-api connector (send/chats/messages/search/status; webhook is reached directly by Meta, not via the hub)
     '/ui-pages',      // pluggable-UI serving status + lifecycle (assist UI Pages page controls the node via the machine proxy)
+    '/file-preview/sets', // assist-file-preview pane (GET set/item + POST handoff) — narrow so /file-preview/handoff/consume stays unreachable over hub relay
     '/scheduler',     // scheduled-jobs pane (list/detail/logs + run-now) — also missions pane's controller run-now
     '/skills',        // skills pane (list/detail/analytics + reindex/refresh-inventory)
     '/plans',         // sessions pane Plans tab — the whole prefix is two GET reads
