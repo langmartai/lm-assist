@@ -24,6 +24,18 @@
   th{color:var(--dim);text-align:left;font-weight:500;font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;padding:.3rem .45rem;border-bottom:1px solid var(--line)}
   td{padding:.45rem;border-bottom:1px solid rgba(51,65,85,.5);vertical-align:top}
   .sub{color:var(--dim);font-size:.72rem;display:block;margin-top:.15rem}
+  .group-tabs{display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:.85rem}
+  .group-tab{border:1px solid var(--line);background:var(--panel2);color:var(--dim);border-radius:999px;padding:.22rem .65rem;font-size:.73rem;cursor:pointer;display:inline-flex;align-items:center;gap:.35rem;margin:0}
+  .group-tab.active{background:#334155;color:var(--txt);border-color:#60a5fa}
+  body.theme-light .group-tab.active{background:#dbeafe;color:#1e3a8a;border-color:#3b82f6}
+  .group-tab .cnt{font-family:ui-monospace,monospace;font-size:.68rem;opacity:.8}
+  .group-block{margin-bottom:1.1rem}
+  .group-block:last-child{margin-bottom:0}
+  .group-head{display:flex;align-items:center;gap:.45rem;padding:.35rem .55rem;background:var(--panel2);border:1px solid var(--line);border-radius:7px 7px 0 0;font-size:.74rem;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--txt)}
+  .group-dot{width:.5rem;height:.5rem;border-radius:50%;flex:none}
+  .group-desc{font-weight:400;text-transform:none;letter-spacing:0;color:var(--dim);font-size:.72rem;margin-left:.25rem}
+  .group-cnt{margin-left:auto;font-family:ui-monospace,monospace;font-size:.7rem;color:var(--dim);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:.05rem .45rem}
+  .group-block table{border:1px solid var(--line);border-top:0;border-radius:0 0 7px 7px;overflow:hidden}
   #out{font-family:ui-monospace,monospace;font-size:.76rem;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.6rem .8rem;min-height:2rem;white-space:pre-wrap;color:var(--dim);max-height:14rem;overflow:auto}
   aside .g{font-family:ui-monospace,monospace;font-size:.74rem;margin:.15rem 0}
   aside .g.rt{color:var(--amber)}
@@ -170,20 +182,118 @@
       '<td>' + en + st + auto + '</td><td class="mono">' + esc(u.scope || '') + '</td><td>' + btns + '</td></tr>';
   }
 
+  var GROUP_DEFS = [
+    { id: 'core',   label: 'Core & Platform', desc: 'Home, machines, API keys, clusters, MCP & manager', color: '#f59e0b' },
+    { id: 'google', label: 'Gemini & Google AI', desc: 'Gemini, Antigravity & Colab pages', color: '#60a5fa' },
+    { id: 'claude', label: 'Claude', desc: 'Sessions, missions, knowledge, memory, content & skills', color: '#fb923c' },
+    { id: 'ops',    label: 'Platform & Ops', desc: 'Backlog, scheduler, data, file preview & connectors', color: '#22d3ee' },
+    { id: 'other',  label: 'Custom & Other', desc: 'User & third-party pluggable UIs', color: '#a78bfa' },
+  ];
+  var UI_GROUP_MAP = {
+    'assist-home': 'core',
+    'assist-machine': 'core',
+    'assist-api-keys': 'core',
+    'assist-clusters': 'core',
+    'assist-mcp-tools': 'core',
+    'assist-manage': 'core',
+    'assist-sessions': 'claude',
+    'assist-session-dashboard': 'claude',
+    'assist-projects': 'claude',
+    'assist-tasks': 'claude',
+    'assist-missions': 'claude',
+    'assist-mission-graph': 'claude',
+    'assist-mission-processes': 'claude',
+    'assist-search': 'claude',
+    'assist-knowledge': 'claude',
+    'assist-memory': 'claude',
+    'assist-content': 'claude',
+    'assist-skills': 'claude',
+    'assist-backlog': 'ops',
+    'assist-scheduler': 'ops',
+    'assist-data': 'ops',
+    'assist-file-preview': 'ops',
+    'assist-whatsapp': 'ops',
+  };
+  var activeGroup = 'all';
+  var lastUis = [];
+
+  function groupIdFor(u) {
+    var id = String(u.uiId || '').toLowerCase();
+    var cat = String(u.category || '').toLowerCase();
+    if (UI_GROUP_MAP[id]) return UI_GROUP_MAP[id];
+    if (/(gemini|antigravity|colab)/.test(id) || /(gemini|google)/.test(cat)) return 'google';
+    if (/^(core|account|assist|manage)$/.test(cat)) return 'core';
+    if (/^(claude|sessions|missions|knowledge)$/.test(cat)) return 'claude';
+    if (/^(ops|platform|platform & ops|fleet|connectors)$/.test(cat)) return 'ops';
+    return 'other';
+  }
+
+  function sortUis(a, b) {
+    var ao = typeof a.sortOrder === 'number' ? a.sortOrder : 9999;
+    var bo = typeof b.sortOrder === 'number' ? b.sortOrder : 9999;
+    if (ao !== bo) return ao - bo;
+    return String(a.name || a.uiId || '').localeCompare(String(b.name || b.uiId || ''));
+  }
+
+  function renderList(uis) {
+    var el = document.getElementById('list');
+    if (!uis.length) {
+      el.innerHTML = 'No UIs registered from this node.';
+      return;
+    }
+    var buckets = {};
+    GROUP_DEFS.forEach(function (g) { buckets[g.id] = []; });
+    uis.forEach(function (u) {
+      var gid = groupIdFor(u);
+      (buckets[gid] || buckets.other).push(u);
+    });
+    var nonEmpty = GROUP_DEFS.filter(function (g) { return buckets[g.id].length > 0; });
+    if (activeGroup !== 'all' && (!buckets[activeGroup] || !buckets[activeGroup].length)) activeGroup = 'all';
+
+    var tabs = '<div class="group-tabs">' +
+      '<button class="group-tab' + (activeGroup === 'all' ? ' active' : '') + '" data-group="all">All <span class="cnt">' + uis.length + '</span></button>' +
+      nonEmpty.map(function (g) {
+        return '<button class="group-tab' + (activeGroup === g.id ? ' active' : '') + '" data-group="' + esc(g.id) + '">' +
+          '<span class="group-dot" style="background:' + g.color + '"></span>' + esc(g.label) +
+          ' <span class="cnt">' + buckets[g.id].length + '</span></button>';
+      }).join('') +
+      '</div>';
+
+    var visible = activeGroup === 'all' ? nonEmpty : nonEmpty.filter(function (g) { return g.id === activeGroup; });
+    var sections = visible.map(function (g) {
+      var items = buckets[g.id].slice().sort(sortUis);
+      return '<div class="group-block">' +
+        '<div class="group-head">' +
+          '<span class="group-dot" style="background:' + g.color + '"></span>' +
+          '<span>' + esc(g.label) + '</span>' +
+          '<span class="group-desc">' + esc(g.desc) + '</span>' +
+          '<span class="group-cnt">' + items.length + '</span>' +
+        '</div>' +
+        '<table><tr><th>UI</th><th>State</th><th>Scope</th><th>Actions</th></tr>' + items.map(row).join('') + '</table>' +
+      '</div>';
+    }).join('');
+
+    el.innerHTML = tabs + sections;
+  }
+
   function load() {
     Promise.all([api('node', '/ui-pages'), api('node', '/ui-pages/registry')]).then(function (rs) {
       paintGrants();
       if (rs[0].status === 200 && rs[0].body && rs[0].body.data) paintHost(rs[0].body.data);
       var reg = rs[1].body && rs[1].body.data;
       if (rs[1].status !== 200 || !reg) { say('HTTP ' + rs[1].status + ' loading registry: ' + JSON.stringify(rs[1].body)); return; }
-      var uis = reg.uis || [];
-      document.getElementById('list').innerHTML = uis.length
-        ? '<table><tr><th>UI</th><th>State</th><th>Scope</th><th>Actions</th></tr>' + uis.map(row).join('') + '</table>'
-        : 'No UIs registered from this node.';
+      lastUis = reg.uis || [];
+      renderList(lastUis);
     }).catch(function (e) { say(String(e)); });
   }
 
   document.addEventListener('click', function (e) {
+    var tab = e.target.closest ? e.target.closest('[data-group]') : null;
+    if (tab && tab.dataset && tab.dataset.group) {
+      activeGroup = tab.dataset.group;
+      renderList(lastUis);
+      return;
+    }
     var t = e.target;
     if (!t.dataset || !t.dataset.a) return;
     var id = t.dataset.id;
