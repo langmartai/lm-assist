@@ -281,6 +281,24 @@ const PANE_CALLS: Record<string, { must: Array<[string, string]>; mustNot: Array
     mustNot: [['DELETE', '/data/datasets'], ['POST', '/data/datasets/ds-1'], ['DELETE', '/data/access'],
       ['POST', '/data/ds-1/records'], ['POST', '/data/ds-1/sql'], ['POST', '/data/ds-1/admin']],
   },
+  'assist-file-preview': {
+    must: [
+      ['GET', '/file-preview/sets/fp_abc123'],
+      ['GET', '/file-preview/sets/fp_abc123/items/it_def456'],
+      ['POST', '/file-preview/sets/fp_abc123/handoff'],
+    ],
+    mustNot: [
+      ['GET', '/file-preview/sets'],
+      ['POST', '/file-preview/sets'],
+      ['DELETE', '/file-preview/sets/fp_abc123'],
+      ['GET', '/file-preview/sets/fp_abc123/items'],
+      ['GET', '/file-preview/sets/fp_abc123/items/it_def456/extra'],
+      ['GET', '/file-preview/sets/fp_abc123/handoff'],
+      ['POST', '/file-preview/sets/fp_abc123/handoff/extra'],
+      ['POST', '/file-preview/handoff/consume'],
+      ['GET', '/fs/list'],
+    ],
+  },
   'assist-knowledge': {
     must: [['GET', '/knowledge'], ['GET', '/knowledge/search'], ['GET', '/knowledge/K1'],
       ['GET', '/knowledge/review/status'], ['POST', '/knowledge/review']],

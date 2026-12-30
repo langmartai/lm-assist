@@ -316,6 +316,8 @@ export const TOOL_SCOPES: Readonly<Record<string, ToolScope>> = {
   fs_list: 'read',
   fs_stat: 'read',
   fs_read: 'read',
+  preview_files: 'read',
+  preview_consume_handoff: 'read',
   ui_pages: 'read',
   ui_pages_control: 'write',
   ui_register: 'write',

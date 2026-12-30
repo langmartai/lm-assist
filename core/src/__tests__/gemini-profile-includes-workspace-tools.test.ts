@@ -32,9 +32,11 @@ test('gemini profile includes expected non-Claude workspace, node, file/dir, Git
 
   for (const tool of [
     'list_projects',
+    'preview_files',
+    'preview_consume_handoff',
     'terminal_list', 'terminal_capture', 'terminal_send', 'terminal_open_tab', 'windows_terminal_launch',
   ]) {
     assert.ok(keep.has(tool), `gemini must include "${tool}"`);
   }
-  assert.equal(keep.size, 118, `expected 118 tools in gemini profile, got ${keep.size}`);
+  assert.equal(keep.size, 120, `expected 120 tools in gemini profile, got ${keep.size}`);
 });

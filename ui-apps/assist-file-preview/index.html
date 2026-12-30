@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Assist — File Preview</title>
+<!-- Relative refs only: served from both the hub gateway and local tier under different roots. -->
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<header class="fp-header">
+  <div class="fp-brand">
+    <h1 id="set-title">File Preview</h1>
+    <span class="chip">assist-file-preview</span>
+    <span id="set-meta" class="fp-meta" hidden></span>
+  </div>
+  <div class="fp-header-actions">
+    <span id="set-expiry" class="fp-expiry" hidden></span>
+    <div id="filter-bar" class="fp-filters" hidden></div>
+    <button id="btn-select-mode" class="ghost" type="button" title="Toggle multi-select mode">Select</button>
+    <button id="btn-refresh" class="ghost" type="button" title="Reload preview set">Refresh</button>
+  </div>
+</header>
+
+<main id="fp-main" class="fp-main">
+  <div id="state-box" class="fp-state">
+    <div class="fp-spinner" id="state-spinner" aria-hidden="true"></div>
+    <h2 id="state-title">Loading preview set…</h2>
+    <p id="state-msg">Fetching selected files from the node.</p>
+  </div>
+
+  <section id="gallery" class="fp-grid" aria-label="Selected files" hidden></section>
+</main>
+
+<!-- Floating multi-select tray -->
+<div id="select-tray" class="fp-tray" role="region" aria-label="Selected items tray" hidden>
+  <div class="fp-tray-left">
+    <div id="tray-thumbs" class="fp-tray-thumbs"></div>
+    <span id="tray-count" class="fp-tray-count">0 selected</span>
+  </div>
+  <div class="fp-tray-actions">
+    <button id="tray-compare" class="ghost" type="button" title="Compare selected images side by side">Compare</button>
+    <button id="tray-clear" class="ghost" type="button" title="Clear selection">Clear</button>
+    <button id="tray-send" class="primary" type="button" title="Send selected items to AI">Send to AI</button>
+  </div>
+</div>
+
+<!-- Side-by-side comparison modal -->
+<div id="compare-modal" class="fp-compare" role="dialog" aria-modal="true" aria-label="Side-by-side comparison" hidden>
+  <div class="fp-v-top">
+    <div class="fp-v-info">
+      <span class="fp-v-name">Side-by-Side Comparison</span>
+      <span id="cmp-count" class="fp-v-meta"></span>
+    </div>
+    <div class="fp-v-actions">
+      <button id="cmp-send" class="primary" type="button">Send to AI</button>
+      <button id="cmp-close" class="v-btn v-close" type="button" aria-label="Close comparison">✕</button>
+    </div>
+  </div>
+  <div id="cmp-grid" class="fp-cmp-grid"></div>
+</div>
+
+<!-- Full-screen responsive lightbox / multi-format viewer with annotation & chat -->
+<div id="viewer" class="fp-viewer" role="dialog" aria-modal="true" aria-label="File viewer" hidden>
+  <div class="fp-v-top">
+    <div class="fp-v-info">
+      <span id="v-index" class="fp-v-index">1 / 1</span>
+      <span id="v-name" class="fp-v-name"></span>
+      <span id="v-meta" class="fp-v-meta"></span>
+    </div>
+    <div class="fp-v-actions">
+      <div id="ann-toolbar" class="fp-ann-bar" role="toolbar" aria-label="Annotation tools" hidden>
+        <button class="v-btn ann-tool on" type="button" data-tool="pan" title="Zoom / Pan mode (V)">Pan</button>
+        <button class="v-btn ann-tool" type="button" data-tool="rect" title="Rectangle annotation (B)">Rect</button>
+        <button class="v-btn ann-tool" type="button" data-tool="point" title="Point annotation (P)">Point</button>
+        <button class="v-btn ann-tool" type="button" data-tool="lasso" title="Freehand lasso annotation (L)">Lasso</button>
+        <button id="ann-undo" class="v-btn" type="button" title="Undo annotation (Ctrl+Z)" disabled>↶</button>
+        <button id="ann-redo" class="v-btn" type="button" title="Redo annotation (Ctrl+Y)" disabled>↷</button>
+        <button id="ann-toggle-panel" class="v-btn" type="button" title="Toggle annotations list">Notes <span id="ann-count-badge" class="fp-count-pill">0</span></button>
+      </div>
+      <button id="v-zoom-out" class="v-btn" type="button" title="Zoom out (−)" aria-label="Zoom out">−</button>
+      <span id="v-zoom-pct" class="fp-v-zoom">100%</span>
+      <button id="v-zoom-in" class="v-btn" type="button" title="Zoom in (+)" aria-label="Zoom in">+</button>
+      <button id="v-fit" class="v-btn" type="button" title="Fit to screen (0)">Fit</button>
+      <button id="v-rotate" class="v-btn" type="button" title="Rotate 90° (R)">↻</button>
+      <a id="v-download" class="v-btn v-link" href="#" download title="Download file">Download</a>
+      <button id="v-close" class="v-btn v-close" type="button" title="Close (Esc)" aria-label="Close">✕</button>
+    </div>
+  </div>
+
+  <div class="fp-v-body">
+    <div id="v-stage" class="fp-v-stage">
+      <button id="v-prev" class="fp-nav fp-prev" type="button" title="Previous (←)" aria-label="Previous file">‹</button>
+      <div id="v-content" class="fp-v-content"></div>
+      <button id="v-next" class="fp-nav fp-next" type="button" title="Next (→)" aria-label="Next file">›</button>
+    </div>
+
+    <!-- Collapsible annotations & notes side panel -->
+    <aside id="ann-panel" class="fp-ann-panel" aria-label="Annotations and notes" hidden>
+      <div class="fp-ann-panel-head">
+        <strong>Annotations</strong>
+        <button id="ann-clear" class="ghost sm" type="button">Clear all</button>
+      </div>
+      <div id="ann-list" class="fp-ann-list"></div>
+    </aside>
+  </div>
+
+  <!-- In-image chat bar inside viewer -->
+  <div id="v-chat-bar" class="fp-chat-bar">
+    <div id="v-chat-target" class="fp-chat-target"></div>
+    <form id="v-chat-form" class="fp-chat-form">
+      <input id="v-chat-input" type="text" placeholder="Ask AI about this image or annotated regions…" autocomplete="off" maxlength="4000">
+      <button id="v-chat-submit" class="primary" type="submit">Create Handoff</button>
+    </form>
+  </div>
+
+  <div id="v-strip" class="fp-strip" aria-label="Thumbnails"></div>
+</div>
+
+<!-- One-time Handoff Code Modal / Banner -->
+<div id="handoff-modal" class="fp-handoff-modal" role="dialog" aria-modal="true" aria-label="One-time AI handoff" hidden>
+  <div class="fp-handoff-card">
+    <div class="fp-handoff-head">
+      <div>
+        <h2>AI Handoff Ready</h2>
+        <div class="fp-handoff-badges">
+          <span class="fp-badge once">1-time use</span>
+          <span id="ho-ttl" class="fp-badge ttl">Expires in 10m 00s</span>
+          <span id="ho-items" class="fp-badge">1 item</span>
+        </div>
+      </div>
+      <button id="ho-close" class="v-btn v-close" type="button" aria-label="Close handoff">✕</button>
+    </div>
+    <p class="fp-handoff-note">Paste this into your AI chat (Gemini / Antigravity / Claude). The code works once and contains zero filenames or paths.</p>
+    <textarea id="ho-text" class="fp-handoff-text" readonly rows="4"></textarea>
+    <div class="fp-handoff-actions">
+      <button id="ho-copy" class="primary" type="button">Copy Handoff</button>
+      <span id="ho-copied" class="fp-copied" hidden>Copied!</span>
+    </div>
+  </div>
+</div>
+
+<!-- Global batch chat sheet (for multi-select from gallery or compare) -->
+<div id="batch-chat-modal" class="fp-handoff-modal" role="dialog" aria-modal="true" aria-label="Send selected items to AI" hidden>
+  <div class="fp-handoff-card">
+    <div class="fp-handoff-head">
+      <div>
+        <h2>Send Selected to AI</h2>
+        <span id="bc-count" class="fp-badge">0 items</span>
+      </div>
+      <button id="bc-close" class="v-btn v-close" type="button" aria-label="Close">✕</button>
+    </div>
+    <div id="bc-thumbs" class="fp-bc-thumbs"></div>
+    <form id="bc-form" class="fp-bc-form">
+      <textarea id="bc-input" rows="3" placeholder="Ask AI to compare, review, or analyze the selected items…" maxlength="4000"></textarea>
+      <div class="fp-handoff-actions">
+        <button id="bc-submit" class="primary" type="submit">Create One-Time Handoff</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Serving tier injects window.__VIEW_TOKEN__ / __UI_ID__ / __UI_KEY__ before scripts run. -->
+<script src="assets/lmui.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

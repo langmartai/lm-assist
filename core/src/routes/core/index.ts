@@ -64,6 +64,7 @@ import { createTerminalStdRoutes } from './terminal-std.routes';
 import { createPortForwardRoutes } from './port-forward.routes';
 import { createSessionMessagingRoutes } from './session-messaging.routes';
 import { createTransportRoutes } from './transport.routes';
+import { createFilePreviewRoutes } from './file-preview.routes';
 import { createUiPagesRoutes } from './ui-pages.routes';
 import { createRemoteControlRoutes } from './remote-control.routes';
 import { createDataBundleRoutes } from './data-bundle.routes';
@@ -155,6 +156,7 @@ export function createCoreRoutes(ctx: RouteContext): RouteHandler[] {
     ...createPortForwardRoutes(ctx),
     ...createSessionMessagingRoutes(ctx),
     ...createTransportRoutes(ctx),
+    ...createFilePreviewRoutes(ctx),
     ...createUiPagesRoutes(ctx),
     ...createRemoteControlRoutes(ctx),
     // BEFORE the data routes — first match wins, and `/data/:dataset/fetch` would capture

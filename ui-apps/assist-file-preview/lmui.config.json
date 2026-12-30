@@ -1,0 +1,17 @@
+{
+  "uiId": "assist-file-preview",
+  "name": "File Preview",
+  "scope": "lm-assist",
+  "grant": [
+    { "service": "node", "pathPrefix": "/file-preview/sets/*", "verbs": ["GET"], "exact": true },
+    { "service": "node", "pathPrefix": "/file-preview/sets/*/items/*", "verbs": ["GET"], "exact": true },
+    { "service": "node", "pathPrefix": "/file-preview/sets/*/handoff", "verbs": ["POST"], "exact": true }
+  ],
+  "dev": {
+    "port": 5601
+  },
+  "service": "ui-assist-file-preview",
+  "category": "Files",
+  "sortOrder": 58,
+  "managed": true
+}

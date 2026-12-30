@@ -289,6 +289,8 @@ export const MEASURED_BUDGETS: Record<string, ToolBudget> = {
   node_status: { measuredBytes: 331, budgetBytes: 25000, bound: 'SMALL_BY_CONSTRUCTION', verdict: 'SAFE' },
   data_sync_status: { measuredBytes: 263, budgetBytes: 25000, bound: 'SMALL_BY_CONSTRUCTION', verdict: 'SAFE' },
   fs_drives: { measuredBytes: 203, budgetBytes: 25000, bound: 'SMALL_BY_CONSTRUCTION', verdict: 'SAFE' },
+  preview_files: { measuredBytes: 640, budgetBytes: 25000, bound: 'HARD_LIMIT', verdict: 'SAFE', note: 'Capped at 200 items per set; returns compact URL + metadata lines, never raw file bytes.' },
+  preview_consume_handoff: { measuredBytes: 960, budgetBytes: 25000, bound: 'SMALL_BY_CONSTRUCTION', verdict: 'SAFE', note: 'Text = prompt + sanitized labels + normalized annotation coords/notes; images are native MCP image blocks (not counted by text bytes).' },
   elevated_status: { measuredBytes: 168, budgetBytes: 25000, bound: 'SMALL_BY_CONSTRUCTION', verdict: 'SAFE' },
   transfer_stats: { measuredBytes: 156, budgetBytes: 25000, bound: 'SMALL_BY_CONSTRUCTION', verdict: 'SAFE' },
   node_builds: { measuredBytes: 155, budgetBytes: 25000, bound: 'NOTHING', verdict: 'SAFE' },

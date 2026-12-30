@@ -94,6 +94,7 @@ mod('transfer.ts', 'transfer', [
   'transfer_send_file', 'transfer_list_remote', 'transfer_stats', 'transfer_queue', 'transfer_cancel', 'transfer_status',
 ]);
 mod('fs-inspect.ts', 'transfer', ['fs_drives', 'fs_list', 'fs_stat', 'fs_read']);
+mod('file-preview.ts', 'transfer', ['preview_files', 'preview_consume_handoff']);
 mod('port-forward.ts', 'transfer', ['open_port_forward', 'list_port_forwards', 'close_port_forward', 'port_forward_stats']);
 // --- fleet / node ops ---
 mod('list-nodes.ts', 'fleet', ['list_nodes']);

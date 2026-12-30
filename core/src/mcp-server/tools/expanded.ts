@@ -41,6 +41,7 @@ import { COLAB_WEB_TOOL_DEFS, COLAB_WEB_HANDLERS } from './colab-web';
 import { PORT_FORWARD_TOOL_DEFS, PORT_FORWARD_HANDLERS } from './port-forward';
 import { TRANSFER_TOOL_DEFS, TRANSFER_HANDLERS } from './transfer';
 import { FS_INSPECT_TOOL_DEFS, FS_INSPECT_HANDLERS } from './fs-inspect';
+import { FILE_PREVIEW_TOOL_DEFS, FILE_PREVIEW_HANDLERS } from './file-preview';
 import { UI_PAGES_TOOL_DEFS, UI_PAGES_HANDLERS } from './ui-pages';
 import { SESSION_MESSAGING_TOOL_DEFS, SESSION_MESSAGING_HANDLERS } from './session-messaging';
 import { DATA_TOOL_DEFS, DATA_HANDLERS } from './data-tools';
@@ -1293,6 +1294,7 @@ export const EXPANDED_TOOL_DEFS = [
   ...BACKUP_TOOL_DEFS,
   ...TRANSFER_TOOL_DEFS,
   ...FS_INSPECT_TOOL_DEFS,
+  ...FILE_PREVIEW_TOOL_DEFS,
   // pluggable-UI pages (status/list/grants: read; register/control/release/unregister: write)
   ...UI_PAGES_TOOL_DEFS,
   // session-to-session messaging (send: write/admin; list+status: read)
@@ -2627,6 +2629,7 @@ export const EXPANDED_HANDLERS: Record<
   ...BACKUP_HANDLERS,
   ...TRANSFER_HANDLERS,
   ...FS_INSPECT_HANDLERS,
+  ...FILE_PREVIEW_HANDLERS,
   // pluggable-UI pages
   ...UI_PAGES_HANDLERS,
   // session-to-session messaging

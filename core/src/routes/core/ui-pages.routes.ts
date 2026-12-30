@@ -38,7 +38,14 @@ function firstLanIp(): string | null {
   return null;
 }
 
-export function createUiPagesRoutes(_ctx: RouteContext): RouteHandler[] {
+export interface UiPagesRouteDeps {
+  gatewayCallFn?: typeof gatewayCall;
+  gatewayUiRefFn?: typeof gatewayUiRef;
+}
+
+export function createUiPagesRoutes(_ctx: RouteContext, deps?: UiPagesRouteDeps): RouteHandler[] {
+  const callGateway = deps?.gatewayCallFn ?? gatewayCall;
+  const resolveUiRef = deps?.gatewayUiRefFn ?? gatewayUiRef;
   return [
     {
       method: 'GET',
@@ -88,6 +95,73 @@ export function createUiPagesRoutes(_ctx: RouteContext): RouteHandler[] {
             data: {
               url: `http://${ip}:${localUiPort}/ui/${uiId}/?lt=${token}${q.qs ? `&${q.qs}` : ''}`,
               expiresInSec: 600,
+            },
+          };
+        } catch (e) {
+          return { success: false, error: e instanceof Error ? e.message : String(e) };
+        }
+      },
+    },
+    {
+      // Internal Core/MCP surface only — NEVER granted to panes.
+      // Mints a single-use, scoped ui-gateway entry URL bypassing OAuth/OIDC login.
+      // The node's platform API key stays strictly server-side in gatewayCall().
+      method: 'POST',
+      pattern: /^\/ui-pages\/one-time-url$/,
+      handler: async (req: ParsedRequest) => {
+        const b = req.body || {};
+        const uiId = String(b.uiId || '').trim();
+        if (!uiId) return { success: false, httpStatus: 400, error: 'uiId required' };
+        const bad = uiIdError(uiId);
+        if (bad) return { success: false, httpStatus: 400, error: bad };
+        try {
+          // Build safe relative returnTo via navQueryFromObject so reserved keys
+          // (lt/embed/theme/code/token/returnTo) and malformed params are dropped/refused.
+          const q = navQueryFromObject(b.params);
+          if (!q.ok) return { success: false, httpStatus: 400, error: q.reason };
+          const returnTo = q.qs ? `/?${q.qs}` : '/';
+
+          const payload: Record<string, unknown> = { returnTo };
+          if (typeof b.ttlSec === 'number' && Number.isFinite(b.ttlSec)) {
+            payload.ttlSec = Math.trunc(b.ttlSec);
+          }
+          if (typeof b.sessionTtlSec === 'number' && Number.isFinite(b.sessionTtlSec)) {
+            payload.sessionTtlSec = Math.trunc(b.sessionTtlSec);
+          }
+          if (b.grantOverride !== undefined) {
+            if (!Array.isArray(b.grantOverride) || b.grantOverride.length === 0) {
+              return { success: false, httpStatus: 400, error: 'grantOverride must be a non-empty array of grant rules' };
+            }
+            payload.grantOverride = b.grantOverride;
+          }
+
+          const ref = resolveUiRef(uiId);
+          const r = await callGateway('POST', `/registry/uis/${encodeURIComponent(ref)}/one-time-entry`, payload);
+          if (r.status >= 300) {
+            const errObj = r.data as { error?: unknown; code?: unknown; message?: unknown } | null;
+            const errMsg =
+              typeof errObj?.error === 'string'
+                ? errObj.error
+                : typeof errObj?.message === 'string'
+                  ? errObj.message
+                  : `gateway refused (${r.status})`;
+            return {
+              success: false,
+              httpStatus: r.status,
+              error: errMsg,
+            };
+          }
+          const d = (r.data || {}) as { url?: unknown; expiresAt?: unknown; ttlSec?: unknown; singleUse?: unknown };
+          if (typeof d.url !== 'string' || !d.url) {
+            return { success: false, httpStatus: 502, error: 'gateway returned no one-time entry URL' };
+          }
+          return {
+            success: true,
+            data: {
+              url: d.url,
+              expiresAt: typeof d.expiresAt === 'string' ? d.expiresAt : null,
+              ttlSec: typeof d.ttlSec === 'number' ? d.ttlSec : null,
+              singleUse: true,
             },
           };
         } catch (e) {
