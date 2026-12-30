@@ -366,6 +366,7 @@ export interface ConsumedHandoffResponse {
       points?: Array<[number, number]>;
       note?: string;
     }>;
+    comments?: Array<{ id: string; text: string; createdAt: string; updatedAt?: string }>;
     mime: string;
     originalBase64?: string;
     annotatedBase64?: string;
@@ -393,6 +394,13 @@ export function formatConsumedHandoffResult(d: ConsumedHandoffResponse): McpTool
     const it = entry.item;
     const dim = it.width && it.height ? ` · ${it.width}×${it.height}` : '';
     lines.push(`- #${it.index} ${it.label} [${it.kind}${dim}, ${fmtBytes(it.size)}] (itemId: ${it.itemId})`);
+    if (Array.isArray(entry.comments) && entry.comments.length > 0) {
+      lines.push(`    Saved comments (${entry.comments.length}):`);
+      for (const c of entry.comments) {
+        const ts = c.createdAt ? ` (${c.createdAt})` : '';
+        lines.push(`      • ${c.text}${ts}`);
+      }
+    }
     if (entry.annotations.length > 0) {
       for (const ann of entry.annotations) {
         let geom = '';

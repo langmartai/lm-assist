@@ -631,6 +631,14 @@ body.select-mode .fp-check {
   overflow: visible;
 }
 
+.fp-ann-badge-del {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.fp-ann-badge-del:hover rect {
+  fill: #dc2626;
+}
+
 .fp-ann-panel {
   width: 300px;
   flex: 0 0 300px;

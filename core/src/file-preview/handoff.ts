@@ -20,6 +20,7 @@ import {
   type PreviewItemMeta,
 } from './store';
 import { renderAnnotatedOverlay } from './overlay';
+import { loadFileComments, validateComments, type PhotoComment } from './comments';
 
 export type AnnotationKind = 'rect' | 'point' | 'lasso';
 
@@ -60,6 +61,7 @@ export interface ConsumeHandoffOptions {
 export interface ConsumedHandoffItem {
   item: PreviewItemMeta;
   annotations: RegionAnnotation[];
+  comments?: PhotoComment[];
   mime: string;
   originalBase64?: string;
   annotatedBase64?: string;
@@ -79,6 +81,7 @@ export interface ConsumeHandoffResult {
 interface InternalHandoffItem {
   itemId: string;
   annotations: RegionAnnotation[];
+  comments?: PhotoComment[];
 }
 
 interface InternalHandoffRecord {
@@ -337,7 +340,8 @@ export class PreviewHandoffStore {
       seenItems.add(itemId);
 
       const annotations = validateAnnotations(rawItem.annotations);
-      items.push({ itemId, annotations });
+      const comments = rawItem.comments !== undefined ? validateComments(rawItem.comments) : undefined;
+      items.push({ itemId, annotations, ...(comments !== undefined ? { comments } : {}) });
     }
 
     const rawPrompt = typeof input.prompt === 'string' ? input.prompt : '';
@@ -437,9 +441,17 @@ export class PreviewHandoffStore {
     const consumedItems: ConsumedHandoffItem[] = [];
     for (const entry of rec.items) {
       const { buffer, item } = await previewStore.readItem(rec.setId, entry.itemId, { stripMetadata: true });
+      let itemComments = entry.comments;
+      if (itemComments === undefined) {
+        const realPath = previewStore.getItemRealPath(rec.setId, entry.itemId);
+        if (realPath) {
+          itemComments = loadFileComments(realPath).comments;
+        }
+      }
       const out: ConsumedHandoffItem = {
         item,
         annotations: entry.annotations,
+        ...(itemComments && itemComments.length > 0 ? { comments: itemComments } : {}),
         mime: item.mime,
       };
 

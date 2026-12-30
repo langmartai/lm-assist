@@ -77,6 +77,7 @@
   var elAnnPanel = document.getElementById('ann-panel');
   var elAnnSaveStatus = document.getElementById('ann-save-status');
   var elCmtCount = document.getElementById('cmt-count');
+  var elCmtClear = document.getElementById('cmt-clear');
   var elCmtForm = document.getElementById('cmt-form');
   var elCmtInput = document.getElementById('cmt-input');
   var elCmtList = document.getElementById('cmt-list');
@@ -609,20 +610,60 @@
       if (!draft || i < list.length - 1) {
         var label = '#' + ann.index;
         var bw = Math.max(28, label.length * 14 + 12);
+        var delW = 22;
+        var totalW = bw + delW;
+        var rx = Math.max(2, Math.min(1000 - totalW - 2, bx));
+        var ry = Math.max(2, Math.min(970, by));
         var g = svgEl('g', {});
         g.appendChild(svgEl('rect', {
-          x: Math.max(2, Math.min(1000 - bw - 2, bx)).toFixed(1),
-          y: Math.max(2, Math.min(970, by)).toFixed(1),
+          x: rx.toFixed(1),
+          y: ry.toFixed(1),
           width: bw, height: 26, rx: 5, fill: color, stroke: '#fff', 'stroke-width': '1',
         }));
         var t = svgEl('text', {
-          x: (Math.max(2, Math.min(1000 - bw - 2, bx)) + bw / 2).toFixed(1),
-          y: (Math.max(2, Math.min(970, by)) + 18).toFixed(1),
+          x: (rx + bw / 2).toFixed(1),
+          y: (ry + 18).toFixed(1),
           fill: '#fff', 'font-size': '16', 'font-weight': '700',
           'font-family': 'sans-serif', 'text-anchor': 'middle',
         });
         t.textContent = label;
         g.appendChild(t);
+
+        // Inline delete button on the selection tag itself
+        var delG = svgEl('g', { class: 'fp-ann-badge-del' });
+        var delTitle = svgEl('title', {});
+        delTitle.textContent = 'Delete selection tag #' + ann.index;
+        delG.appendChild(delTitle);
+        delG.appendChild(svgEl('rect', {
+          x: (rx + bw - 2).toFixed(1),
+          y: ry.toFixed(1),
+          width: delW + 2, height: 26, rx: 5, fill: 'rgba(14,16,20,0.88)', stroke: '#fff', 'stroke-width': '1',
+        }));
+        var dt = svgEl('text', {
+          x: (rx + bw + delW / 2).toFixed(1),
+          y: (ry + 18).toFixed(1),
+          fill: '#fff', 'font-size': '15', 'font-weight': '700',
+          'font-family': 'sans-serif', 'text-anchor': 'middle',
+        });
+        dt.textContent = '×';
+        delG.appendChild(dt);
+        (function (annIdx) {
+          delG.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });
+          delG.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            var annsList = getAnns(itemId);
+            if (annIdx < 0 || annIdx >= annsList.length) return;
+            pushUndo(itemId);
+            annsList.splice(annIdx, 1);
+            renumberAnns(annsList);
+            renderAnnotationSvg(itemId, null);
+            refreshAnnotationUI(itemId);
+            renderGalleryBadges();
+            saveItemComments(itemId);
+          });
+        })(i);
+        g.appendChild(delG);
+
         activeSvgEl.appendChild(g);
       }
     }
@@ -633,7 +674,9 @@
     var anns = getAnns(itemId);
     var total = cmts.length + anns.length;
     elAnnCountBadge.textContent = String(total);
+    elAnnTogglePanel.classList.toggle('on', annPanelOpen || total > 0);
     if (elCmtCount) elCmtCount.textContent = String(cmts.length);
+    if (elCmtClear) elCmtClear.hidden = cmts.length === 0;
     if (!elCmtList) return;
     elCmtList.innerHTML = '';
     if (cmts.length === 0) {
@@ -824,6 +867,9 @@
       elAnnPanel.hidden = true;
       setTool('pan');
     } else {
+      if (!annPanelOpen && window.innerWidth >= 820 && (getComments(item.itemId).length > 0 || getAnns(item.itemId).length > 0)) {
+        annPanelOpen = true;
+      }
       elAnnPanel.hidden = !annPanelOpen;
       refreshAnnotationUI(item.itemId);
     }
@@ -997,7 +1043,17 @@
         if (a.note && a.note.trim()) out.note = a.note.trim();
         return out;
       });
-      return anns.length > 0 ? { itemId: id, annotations: anns } : { itemId: id };
+      var cmts = getComments(id).map(function (c) {
+        var out = { text: c.text };
+        if (c.id) out.id = c.id;
+        if (c.createdAt) out.createdAt = c.createdAt;
+        if (c.updatedAt) out.updatedAt = c.updatedAt;
+        return out;
+      });
+      var entry = { itemId: id };
+      if (anns.length > 0) entry.annotations = anns;
+      if (cmts.length > 0) entry.comments = cmts;
+      return entry;
     });
 
     var origLabel = submitBtn.textContent;
@@ -1396,6 +1452,19 @@
     });
   }
 
+  if (elCmtClear) {
+    elCmtClear.addEventListener('click', function () {
+      if (activeIdx < 0 || !visibleItems[activeIdx]) return;
+      var itemId = visibleItems[activeIdx].itemId;
+      if (getComments(itemId).length === 0) return;
+      commentsByItem.set(itemId, []);
+      refreshCommentsUI(itemId);
+      updateViewerChatTarget();
+      renderGalleryBadges();
+      saveItemComments(itemId);
+    });
+  }
+
   elAnnUndo.addEventListener('click', function () {
     if (activeIdx < 0) return;
     var itemId = visibleItems[activeIdx].itemId;
@@ -1514,7 +1583,7 @@
   function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 
   elVStage.addEventListener('pointerdown', function (e) {
-    if (e.target.closest('button') || e.target.closest('.fp-text-pane')) return;
+    if (e.target.closest('button') || e.target.closest('.fp-text-pane') || e.target.closest('.fp-ann-badge-del')) return;
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (ptrs.size === 2) {
